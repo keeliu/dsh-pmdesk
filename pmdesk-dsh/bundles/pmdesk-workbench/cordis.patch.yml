@@ -1,0 +1,4 @@
+# pmdesk workbench bundle: page, sidebar entry and proposal card are client-only.
+- insert:
+    - id: pmdesk-workbench
+      name: '@local/pmdesk-workbench'

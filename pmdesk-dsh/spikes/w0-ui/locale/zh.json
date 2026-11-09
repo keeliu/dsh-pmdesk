@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pmdesk 工作台探针",
+    "description": "在主面板注册 Pmdesk 页面并在侧栏提供入口，读取同源宿主运行时探针。"
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "@local/pmdesk-kernel",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "pmdesk kernel host bundle: SQLite repository, deterministic gates, proposal lifecycle and /pmdesk/api.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dependencies": {
+    "@pmdesk/kernel": "file:../../packages/kernel"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

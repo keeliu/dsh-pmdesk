@@ -1,0 +1,22 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      '@pmdesk/kernel':
+        specifier: file:../../packages/kernel
+        version: file:../../packages/kernel
+
+packages:
+
+  '@pmdesk/kernel@file:../../packages/kernel':
+    resolution: {directory: ../../packages/kernel, type: directory}
+
+snapshots:
+
+  '@pmdesk/kernel@file:../../packages/kernel': {}

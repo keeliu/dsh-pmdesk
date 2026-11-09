@@ -1,0 +1,14 @@
+{
+  "name": "@pmdesk/kernel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Deterministic pmdesk domain core: 14-stage status machine, gates, numbering, priority model, milestones and document rendering.",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./server/*": "./src/server/*"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  }
+}

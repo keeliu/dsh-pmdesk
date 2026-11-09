@@ -1,0 +1,3 @@
+- insert:
+    - id: pmdesk-spike-env
+      name: '@local/pmdesk-spike-env'
