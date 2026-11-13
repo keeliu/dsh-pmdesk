@@ -56,7 +56,7 @@ const server = http.createServer(async (req, res) => {
   const result = await handleApi({
     method: req.method,
     pathname: url.pathname.slice('/pmdesk/api'.length) || '/',
-    query: url.searchParams,
+    query: Object.fromEntries(url.searchParams.entries()),
     body,
     role: req.headers['x-pmdesk-role'] || 'pm',
   })

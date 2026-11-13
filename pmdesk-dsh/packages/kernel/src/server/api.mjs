@@ -17,6 +17,7 @@ import {
   proposalView,
   listPendingProposals,
   sessionIdOf,
+  bindSession,
   projectCost,
   createRequirement,
   createProposal,
@@ -24,6 +25,7 @@ import {
   listIterations,
   createIteration,
   listSessions,
+  requirementOfSession,
 } from './repo.mjs'
 import { ACTION_NAMES, applyProposal, discardProposal, registeredActions } from './services/proposals.mjs'
 // Importing the module registers the remaining closed-list handlers.
@@ -192,9 +194,39 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       })
     }
 
+    if (method === 'GET' && parts[0] === 'sessions' && parts.length === 3 && parts[2] === 'requirement') {
+      const bound = requirementOfSession(parts[1])
+      if (!bound) return fail(404, '该会话没有绑定需求')
+      const requirement = getRequirement(bound.requirementId)
+      if (!requirement) return fail(404, '需求不存在')
+      return ok({
+        requirementId: requirement.id,
+        code: requirement.code || null,
+        title: requirement.title,
+        status: requirement.status,
+        projectId: requirement.project_id,
+        statusLabel: statusLabel(requirement.status),
+      })
+    }
+
     if (method === 'GET' && parts[0] === 'sessions') {
       const projectId = query.projectId || null
       return ok({ sessions: listSessions(projectId || undefined) })
+    }
+
+    // Fallback for the dev server: the agent bundle registers a richer
+    // /pmdesk/api/session/open (it also creates the agent). This kernel-level
+    // route only binds the deterministic session id so the UI stays usable
+    // when the agent bundle is not loaded (longest-prefix routing keeps the
+    // agent bundle in charge at runtime).
+    if (method === 'POST' && parts[0] === 'session' && parts[1] === 'open') {
+      const requirementId = body.requirementId
+      const requirement = requirementId ? getRequirement(requirementId) : null
+      if (!requirement) return fail(404, '需求不存在')
+      const existing = sessionIdOf(requirement.id)
+      const sessionId = existing || 'pmdesk-' + requirement.id
+      if (!existing) bindSession(requirement.id, sessionId, actor.id)
+      return ok({ sessionId, reused: Boolean(existing), requirementId: requirement.id })
     }
 
     if (method === 'GET' && parts[0] === 'batches') {
@@ -320,6 +352,9 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       if (!requirement) return fail(404, '需求不存在')
 
       if (method === 'GET' && parts.length === 2) {
+        return ok(requirementDetail(requirement.id, actor.role))
+      }
+      if (method === 'GET' && parts[2] === 'workbench') {
         return ok(requirementDetail(requirement.id, actor.role))
       }
       if (method === 'GET' && parts[2] === 'events') {

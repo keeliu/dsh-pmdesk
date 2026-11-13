@@ -204,6 +204,19 @@ export function sessionIdOf(requirementId) {
   return row ? row.session_id : null
 }
 
+/** Requirement bound to a session, or null. Used by the in-session workbench view. */
+export function requirementOfSession(sessionId) {
+  return (
+    get(
+      `SELECT s.requirement_id AS requirementId, r.code, r.title, r.status, r.project_id AS projectId
+         FROM requirement_sessions s
+         JOIN requirements r ON r.id = s.requirement_id
+        WHERE s.session_id = ?`,
+      sessionId,
+    ) || null
+  )
+}
+
 export function sessionMap(projectId) {
   return all(
     `SELECT rs.* FROM requirement_sessions rs

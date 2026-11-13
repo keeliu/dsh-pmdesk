@@ -37,3 +37,15 @@ pmdesk 现有前端是自带 hash 路由 + 全局 CSS 的独立 SPA。DSH 插件
 - 页面需要重写，但**信息架构可保留**：两池 + 五环节 + 左会话右只读。
 - 无法在本会话肉眼看渲染效果（`read_browser` 只对团队成员 Bot 开放），像素级验收必须由用户在 GUI 里做，
   插件侧只保证"注册 active + 路由 200 + 数据契约"。
+
+## 追加（2026-11-13）：主界面迁到 conversation.view
+
+用户要求工作台"作为 DSH 插件直接在 DSH 中打开，而不是单独作为一个网站页面"。据此修订落点：
+
+| 面 | 旧 | 新 |
+| --- | --- | --- |
+| 工作台本体 | `main[pmdesk]` 全量页面（六页签 + 左列表右详情） | `conversation.view[pmdesk]`：一个需求会话内的只读工作台 |
+| 侧栏入口 | 同上，点开即整站 | `main[pmdesk]` 退化为需求导航器（列表 + 登记 + 打开会话） |
+| 提案确认 | 页面按钮 | 视图按钮 + 聊天卡片按钮，均二次确认，共用 `kernel.applyProposal` |
+
+`conversation.view` 注册契约（实测）：kind=list、scope=session、ownerProps 含 `viewRequest/openView/completeViewRequest`，标准 props 含 `sessionId/useSession/useChat/...`。详见 SPEC-0001。

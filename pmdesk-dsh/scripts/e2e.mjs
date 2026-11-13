@@ -254,6 +254,20 @@ if (sessionRouteAvailable) {
 
   const detailAgain = await call('GET', `/requirements/${requirementId}`)
   record('detail exposes the conversation id', detailAgain.body?.sessionId === `pmdesk-${requirementId}`, `sessionId=${text(detailAgain.body?.sessionId)}`)
+
+  const bound = await call('GET', `/sessions/${sessionId}/requirement`)
+  record(
+    'the session view resolves its requirement',
+    bound.status === 200 && bound.body?.requirementId === requirementId,
+    `requirementId=${text(bound.body?.requirementId ?? bound.body)}`,
+  )
+
+  const workbench = await call('GET', `/requirements/${requirementId}/workbench`)
+  record(
+    'the workbench aggregate is served',
+    workbench.status === 200 && Array.isArray(workbench.body?.transitions) && Array.isArray(workbench.body?.proposals),
+    `status=${text(workbench.status)}`,
+  )
 } else {
   console.log('SKIP conversation checks — /session/open is served by the DSH agent bundle, not by the kernel')
 }
