@@ -74,7 +74,7 @@ window.__ModuleLoader__.load({
       whiteSpace: 'nowrap',
     }
 
-    /** Capsule segmented tabs: muted track, active tab inverted (black on light). */
+    /** Capsule segmented tabs: white pill track on a hairline border, active tab inverted. */
     function SegmentedTabs({ items, value, onChange, extra }) {
       return h(
         'div',
@@ -84,8 +84,9 @@ window.__ModuleLoader__.load({
             alignItems: 'center',
             gap: 2,
             padding: 3,
-            borderRadius: T.radius.box,
-            background: C.layer2,
+            borderRadius: T.radius.pill,
+            border: '1px solid ' + C.border,
+            background: C.layer1,
             maxWidth: '100%',
             overflowX: 'auto',
           },
@@ -99,8 +100,9 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 onClick: () => onChange(item.key),
                 style: Object.assign({}, pill, {
-                  height: T.control.tab - 6,
-                  padding: '0 12px',
+                  height: T.control.tab - 8,
+                  padding: '0 14px',
+                  borderRadius: T.radius.pill,
                   background: value === item.key ? C.text : 'transparent',
                   color: value === item.key ? C.bg : C.sub,
                 }),
@@ -2882,24 +2884,35 @@ window.__ModuleLoader__.load({
             flexShrink: 0,
           },
         }, [
-          h('div', { key: 'brand', style: { display: 'flex', alignItems: 'baseline', gap: 8, flexShrink: 0 } }, [
-            h('strong', { key: 'n', style: { fontSize: T.font.sub, fontWeight: 600 } }, 'Pmdesk'),
-            h('span', { key: 's', style: { fontSize: T.font.meta, color: C.sub } }, '产品经理工作台'),
-          ]),
-          h('div', { key: 'tabs', style: { display: 'flex', flexShrink: 0 } }, [
+          h('div', { key: 'tabs', style: { display: 'flex', flexShrink: 0, minWidth: 0 } }, [
             h(SegmentedTabs, { items: tabs, value: section, onChange: (next) => { setSection(next); setView(null) } }),
           ]),
           h('span', { key: 'sp', style: { flex: 1 } }),
           h('div', { key: 'right', style: { display: 'flex', alignItems: 'center', gap: T.space.sm, flexShrink: 0, position: 'relative' } }, [
             projects.data
-              ? h('select', {
+              ? h('label', {
                   key: 'p',
-                  value: projectId,
-                  onChange: (e) => pickProject(e.target.value),
-                  style: Object.assign({ height: T.control.input, maxWidth: 240 }, inputCss),
-                }, [h('option', { key: '', value: '' }, '选择项目')]
-                  .concat((projects.data.projects || []).map((item) => h('option', { key: item.id, value: item.id }, item.name + ' · ' + item.code)))
-                  .concat([h('option', { key: '__new__', value: '__new__' }, '＋ 新建项目')]))
+                  title: '切换项目',
+                  style: {
+                    display: 'inline-flex', alignItems: 'center', gap: 4, height: T.control.button,
+                    padding: '0 8px 0 12px', borderRadius: T.radius.pill, border: '1px solid ' + C.border,
+                    background: C.layer1, color: C.text,
+                  },
+                }, [
+                  h('select', {
+                    key: 's',
+                    value: projectId,
+                    onChange: (e) => pickProject(e.target.value),
+                    style: {
+                      appearance: 'none', border: 'none', outline: 'none', background: 'transparent',
+                      color: C.text, fontSize: T.font.body, maxWidth: 200, height: T.control.button - 2, cursor: 'pointer',
+                    },
+                  }, [h('option', { key: '', value: '' }, '选择项目')]
+                    .concat((projects.data.projects || []).map((item) => h('option', { key: item.id, value: item.id }, item.name + ' · ' + item.code)))
+                    .concat([h('option', { key: '__new__', value: '__new__' }, '＋ 新建项目')])),
+                  h('svg', { key: 'c', width: 12, height: 12, viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' },
+                    h('path', { d: 'M3 4.5 6 7.5 9 4.5', stroke: C.sub, strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round' })),
+                ])
               : null,
             h('button', {
               key: 'refresh',
@@ -2909,7 +2922,7 @@ window.__ModuleLoader__.load({
               onClick: refreshAll,
               style: {
                 width: T.control.icon, height: T.control.icon, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-                border: '1px solid ' + C.border, borderRadius: T.radius.control, background: C.layer1, color: C.sub, cursor: 'pointer',
+                border: '1px solid ' + C.border, borderRadius: '50%', background: C.layer1, color: C.text, cursor: 'pointer',
               },
             }, refreshIcon),
             h('button', {
@@ -2919,10 +2932,21 @@ window.__ModuleLoader__.load({
               'aria-label': '个人中心',
               onClick: () => setMenu((prev) => !prev),
               style: {
-                width: T.control.avatar, height: T.control.avatar, borderRadius: '50%', border: '1px solid ' + C.border,
-                background: C.layer2, color: C.text, cursor: 'pointer', fontSize: T.font.small, fontWeight: 600,
+                display: 'inline-flex', alignItems: 'center', gap: 6, height: T.control.button,
+                padding: '0 10px 0 4px', borderRadius: T.radius.pill, border: '1px solid ' + C.border,
+                background: C.layer1, color: C.text, cursor: 'pointer', fontSize: T.font.body,
               },
-            }, role.slice(0, 1).toUpperCase()),
+            }, [
+              h('span', {
+                key: 'a',
+                style: {
+                  width: T.control.avatar, height: T.control.avatar, borderRadius: '50%',
+                  background: C.layer2, color: C.text, display: 'inline-flex', alignItems: 'center',
+                  justifyContent: 'center', fontSize: T.font.meta, fontWeight: 600,
+                },
+              }, role.slice(0, 1).toUpperCase()),
+              h('span', { key: 'r', style: { fontSize: T.font.small, color: C.sub } }, role),
+            ]),
             menu
               ? h('div', {
                   key: 'menu',
