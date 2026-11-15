@@ -18,7 +18,7 @@ test('health bootstraps the local operator and one demo project', async () => {
 test('meta exposes the fourteen stages and the closed action list', async () => {
   const res = await call('GET', '/meta')
   assert.equal(res.body.stages.length, 14)
-  assert.equal(res.body.actions.length, 16)
+  assert.equal(res.body.actions.length, 20)
   assert.ok(res.body.migratedActions.includes('update_clarification'))
   assert.equal(res.body.transitions['需求调研中']['待需求分析'], 'confirm')
 })
@@ -65,7 +65,7 @@ test('an unknown action is refused instead of being written', async () => {
 test('every action in the closed list reports as migrated', async () => {
   const meta = await call('GET', '/meta')
   assert.deepEqual(meta.body.actions.slice().sort(), meta.body.migratedActions.slice().sort())
-  assert.equal(meta.body.migratedActions.length, 16)
+  assert.equal(meta.body.migratedActions.length, 20)
 })
 
 test('confirmation still enforces the role even on the local operator', async () => {

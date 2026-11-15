@@ -18,7 +18,7 @@ function resolveDataDir() {
   return process.env.PMDESK_DATA_DIR || path.join(os.homedir(), '.dsh', 'pmdesk')
 }
 
-function readBody(req, limit = 4 * 1024 * 1024) {
+function readBody(req, limit = 64 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let size = 0
@@ -52,6 +52,12 @@ export function apply(ctx) {
 
   const ready = import('@pmdesk/kernel').then((kernel) => {
     kernel.identity.ensureBootstrap()
+    try {
+      const seeded = kernel.skills.ensureSeedSkills()
+      if (seeded.imported) ctx.logger?.info?.(`pmdesk seed skills imported: ${seeded.count}`)
+    } catch (error) {
+      ctx.logger?.warn?.(`pmdesk seed skills failed: ${error.message}`)
+    }
     ctx.logger?.info?.(`pmdesk kernel ready at ${dataDir}`)
     return kernel
   })

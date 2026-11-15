@@ -11,6 +11,9 @@ import { recordAudit, requireAction } from '../core.mjs'
 import { ProposalError, registerAction } from './proposals.mjs'
 import { transitionRequirement } from './status.mjs'
 import { renderSpecTemplate, assertSpecSafety, DEFAULT_SPEC_TEMPLATE } from './spec-template.mjs'
+import { createProject } from './projects.mjs'
+import { createIteration, assignRequirement } from './iterations.mjs'
+import { exportDeliverable } from './deliverables.mjs'
 
 const ANALYSIS_STATUSES = ['待需求分析', '需求分析中']
 const REVIEW_STATUSES = ['需求评审中']
@@ -482,4 +485,37 @@ registerAction('schedule', ({ payload, req, user, project }) => {
   })
   recordAudit({ user, projectId: project.id }, 'planning.schedule', 'requirement', req.id, { iterationId: req.iteration_id || null }, { iterationId })
   return { iterationId, iterationName: iteration.name }
+})
+
+// --- project / iteration / deliverable actions ------------------------------
+
+registerAction('create_project', ({ payload, user, role }) => {
+  requireAction(role, 'project.create')
+  const created = createProject(payload, user)
+  return { projectId: created.project.id, code: created.project.code, name: created.project.name }
+})
+
+registerAction('create_iteration', ({ payload, project, user, role }) => {
+  requireAction(role, 'iteration.create')
+  const projectId = project?.id || payload.projectId
+  if (!projectId) throw new ProposalError('创建迭代需要指定项目', { code: 'PROJECT_REQUIRED' })
+  const detail = createIteration(projectId, payload, user)
+  return { iterationId: detail.iteration.id, code: detail.iteration.code, name: detail.iteration.name }
+})
+
+registerAction('assign_iteration', ({ payload, req, user, role }) => {
+  requireAction(role, 'iteration.assign')
+  if (!req) throw new ProposalError('分配迭代需要需求上下文', { code: 'REQUIREMENT_REQUIRED' })
+  const iterationId = nonEmpty(payload.iterationId, '分配迭代需要指定迭代', 'ITERATION_REQUIRED')
+  const detail = assignRequirement(iterationId, req.id, user)
+  return { iterationId, requirementId: req.id, plannedDays: detail.plannedDays }
+})
+
+registerAction('export_deliverable', ({ payload, project, user, role }) => {
+  requireAction(role, 'deliverable.export')
+  if (!project) throw new ProposalError('导出交付物需要项目上下文', { code: 'PROJECT_REQUIRED' })
+  const kind = nonEmpty(payload.kind, '导出需要指定交付物类型', 'DELIVERABLE_KIND_REQUIRED')
+  const id = nonEmpty(payload.id, '导出需要指定交付物', 'DELIVERABLE_ID_REQUIRED')
+  const exported = exportDeliverable(project.id, kind, id, { format: payload.format || 'markdown' }, user)
+  return { exportId: exported.export.id, fileName: exported.export.fileName, sha256: exported.export.sha256 }
 })

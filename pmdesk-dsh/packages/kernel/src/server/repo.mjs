@@ -93,18 +93,20 @@ export function requirementBundle(requirementId) {
 
 export const PROPOSAL_STATUS = ['pending', 'applied', 'discarded', 'failed']
 
-export function createProposal({ requirementId, action, payload, summary = '', actorId, sessionId = null, callId = null, source = 'page' }) {
+export function createProposal({ requirementId = null, action, payload, summary = '', actorId, sessionId = null, callId = null, source = 'page' }) {
   if (!ACTION_NAMES.includes(action)) {
     const error = new Error(`动作不在封闭清单中：${action}`)
     error.statusCode = 400
     error.code = 'ACTION_NOT_ALLOWED'
     throw error
   }
-  const req = getRequirement(requirementId)
-  if (!req) {
-    const error = new Error('需求不存在')
-    error.statusCode = 404
-    throw error
+  if (requirementId) {
+    const req = getRequirement(requirementId)
+    if (!req) {
+      const error = new Error('需求不存在')
+      error.statusCode = 404
+      throw error
+    }
   }
   const id = uid('PROP-')
   run(
@@ -324,6 +326,7 @@ export function createIteration({ projectId, name, goal = '', startDate = '', en
 export function createRequirement({ projectId, title, sourceText = '', description = '', originType = '会话', actorId = null }) {
   const project = getProject(projectId)
   if (!project) throw Object.assign(new Error('项目不存在'), { statusCode: 404, code: 'PROJECT_NOT_FOUND' })
+  if (project.status === 'archived') throw Object.assign(new Error('项目已归档，数据只读；请先恢复项目'), { statusCode: 409, code: 'PROJECT_ARCHIVED' })
   const clean = String(title || '').trim()
   if (!clean) throw Object.assign(new Error('需求标题不能为空'), { statusCode: 400, code: 'TITLE_REQUIRED' })
   const id = uid('R-')

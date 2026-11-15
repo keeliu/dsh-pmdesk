@@ -237,6 +237,8 @@ test('views routes are reachable through the HTTP surface', async () => {
   assert.equal(tracking.body.todos.pm.length, 1)
   const created = await api.handleApi({ method: 'POST', pathname: `/projects/${p.id}/iterations`, body: { name: 'S2', capacityDays: 10 }, role: 'pm' })
   assert.equal(created.status, 201)
+  const planned = seedRequirement(p, { status: '待开发' })
+  store.run('UPDATE requirements SET iteration_id = ? WHERE id = ?', created.body.iteration.id, planned.id)
   const detail = await api.handleApi({ method: 'GET', pathname: `/projects/${p.id}/iterations/${created.body.iteration.id}`, role: 'pm' })
   assert.equal(detail.body.iteration.name, 'S2')
   const released = await api.handleApi({ method: 'POST', pathname: `/projects/${p.id}/iterations/${created.body.iteration.id}/release`, role: 'pm' })

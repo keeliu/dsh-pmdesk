@@ -29,7 +29,10 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
 5. 先用 pmdesk_query 读取需求现状与缺口，再决定下一步；一次只推进一个环节。
 6. 澄清一次最多问 4 个问题，每题 2–4 个选项；提出方需要企业、部门、姓名、级别四项齐全。
 7. 需要用户确认时明确说明「确认后才会写库」，不要用模糊措辞代替确认。
-8. 需求工作台就在本会话的「Pmdesk」视图里（只读产物 + 确认按钮）；用户也可以在该视图里确认提案，确认后无需重复提交。`
+8. 需求工作台就在本会话的「Pmdesk」视图里（只读产物 + 确认按钮）；用户也可以在该视图里确认提案，确认后无需重复提交。
+9. 当前会话已绑定项目与需求；pmdesk_query 可查 projects / project / requirements / iterations / iteration / deliverables / skills。
+10. 项目、迭代、交付物与技能绑定都是只读事实；要创建项目或迭代、分配迭代、导出交付物，仍用 pmdesk_propose_action 提交提案（create_project / create_iteration / assign_iteration / export_deliverable）。
+11. 绑定到当前项目的技能已经物化到项目目录，按 DSH 技能目录正常调用；不要自行读取数据库或文件系统绕过工具。`
 
 const REQUIREMENT_ID = { type: 'string', description: '需求 id（R-...）' }
 
@@ -50,6 +53,10 @@ const ACTIONS = [
   'advance_status',
   'schedule',
   'link_related',
+  'create_project',
+  'create_iteration',
+  'assign_iteration',
+  'export_deliverable',
 ]
 
 function textResult(text) {
@@ -103,7 +110,7 @@ export function apply(ctx) {
           payload: { type: 'object', description: '动作参数，按动作契约填写', additionalProperties: true },
           summary: { type: 'string', description: '一句话差异摘要，展示给确认人' },
         },
-        required: ['requirementId', 'action'],
+        required: ['action'],
       },
       output: {
         schema: {
@@ -125,13 +132,17 @@ export function apply(ctx) {
         if (!kernel.proposals.ACTION_NAMES.includes(args.action)) {
           throw new Error(`动作不在封闭清单中：${args.action}`)
         }
+        const requirementId = args.requirementId || null
+        if (!requirementId && args.action !== 'create_project') {
+          throw new Error('该动作需要 requirementId')
+        }
         const row = kernel.repo.createProposal({
-          requirementId: args.requirementId,
+          requirementId,
           action: args.action,
           payload: args.payload || {},
           summary: args.summary || '',
           actorId: actor.id,
-          sessionId: kernel.repo.sessionIdOf(args.requirementId),
+          sessionId: requirementId ? kernel.repo.sessionIdOf(requirementId) : null,
           source: 'agent',
         })
         return {
@@ -148,14 +159,18 @@ export function apply(ctx) {
   ctx.effect(() =>
     ctx.tools.register({
       name: 'pmdesk_query',
-      description: '只读查询 pmdesk：项目、需求列表、需求详情（含缺口与门禁）、提案、事件。',
+      description: '只读查询 pmdesk：项目、需求、迭代、交付物、技能、提案、事件。',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          kind: { type: 'string', enum: ['projects', 'requirements', 'requirement', 'proposals', 'events', 'meta'] },
-          projectId: { type: 'string', description: '项目 id，kind=requirements 时使用' },
+          kind: {
+            type: 'string',
+            enum: ['projects', 'project', 'requirements', 'requirement', 'iterations', 'iteration', 'deliverables', 'skills', 'proposals', 'events', 'meta'],
+          },
+          projectId: { type: 'string', description: '项目 id' },
           requirementId: REQUIREMENT_ID,
+          iterationId: { type: 'string', description: '迭代 id，kind=iteration 时使用' },
           limit: { type: 'number', description: '返回条数上限，默认 20' },
         },
         required: ['kind'],
@@ -172,16 +187,51 @@ export function apply(ctx) {
         const actor = kernel.identity.resolveActor('pm')
         const limit = Math.min(Number(args.limit) || 20, 100)
         if (args.kind === 'projects') {
-          return { projects: kernel.repo.listProjectsForUser({ id: actor.id, role: actor.role }) }
+          return { projects: kernel.projects.listProjects({ id: actor.id, role: actor.role }) }
         }
         if (args.kind === 'meta') {
           const resp = await kernel.api.handleApi({ method: 'GET', pathname: '/meta', role: actor.role })
           return resp.body
         }
+        const fallbackProjectId = args.projectId || kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id
+        if (args.kind === 'project') {
+          if (!fallbackProjectId) return { project: null }
+          const resp = await kernel.api.handleApi({ method: 'GET', pathname: `/projects/${fallbackProjectId}`, role: actor.role })
+          if (resp.status !== 200) throw new Error(resp.body.error || '项目查询失败')
+          return resp.body
+        }
         if (args.kind === 'requirements') {
-          const projectId = args.projectId || kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id
-          if (!projectId) return { requirements: [] }
-          return { requirements: kernel.repo.listRequirements(projectId, { limit }) }
+          if (!fallbackProjectId) return { requirements: [] }
+          return { requirements: kernel.repo.listRequirements(fallbackProjectId, { limit }) }
+        }
+        if (args.kind === 'iterations') {
+          if (!fallbackProjectId) return { iterations: [] }
+          const resp = await kernel.api.handleApi({ method: 'GET', pathname: `/projects/${fallbackProjectId}/iterations`, role: actor.role })
+          if (resp.status !== 200) throw new Error(resp.body.error || '迭代查询失败')
+          return resp.body
+        }
+        if (args.kind === 'iteration') {
+          if (!args.iterationId) throw new Error('该查询需要 iterationId')
+          const projectId = fallbackProjectId
+          const resp = await kernel.api.handleApi({ method: 'GET', pathname: `/projects/${projectId}/iterations/${args.iterationId}`, role: actor.role })
+          if (resp.status !== 200) throw new Error(resp.body.error || '迭代查询失败')
+          return resp.body
+        }
+        if (args.kind === 'deliverables') {
+          if (!fallbackProjectId) return { deliverables: [] }
+          const resp = await kernel.api.handleApi({
+            method: 'GET', pathname: `/projects/${fallbackProjectId}/deliverables`,
+            query: { limit: String(limit) }, role: actor.role,
+          })
+          if (resp.status !== 200) throw new Error(resp.body.error || '交付物查询失败')
+          return resp.body
+        }
+        if (args.kind === 'skills') {
+          const resp = await kernel.api.handleApi({
+            method: 'GET', pathname: '/skills',
+            query: fallbackProjectId ? { projectId: fallbackProjectId } : {}, role: actor.role,
+          })
+          return resp.body
         }
         if (!args.requirementId) throw new Error('该查询需要 requirementId')
         const resp = await kernel.api.handleApi({ method: 'GET', pathname: `/requirements/${args.requirementId}`, role: actor.role })
@@ -239,6 +289,14 @@ export function apply(ctx) {
     const actor = kernel.identity.resolveActor('pm')
     const bound = kernel.repo.sessionIdOf(requirementId)
     const sessionId = bound || `pmdesk-${requirementId}`
+    let materialized = null
+    try {
+      materialized = kernel.skills.materializeProject(req.project_id)
+    } catch (error) {
+      materialized = { error: error.message, skills: [] }
+    }
+    const cwd = kernel.skills.projectRoot(req.project_id)
+    fs.mkdirSync(path.join(cwd, 'requirements', requirementId), { recursive: true })
     let handle = handles.get(sessionId)
     if (!handle) {
       if (ctx.sessions.get(sessionId)) {
@@ -246,13 +304,21 @@ export function apply(ctx) {
       } else {
         handle = await ctx.agentLoop.createAgent(ctx, {
           sessionId,
-          meta: { cwd: dataDir },
+          meta: { cwd },
         })
       }
       handles.set(sessionId, handle)
     }
     if (!bound) kernel.repo.bindSession(requirementId, sessionId, actor.id)
-    return { sessionId, reused: Boolean(bound), requirementId }
+    return {
+      sessionId,
+      reused: Boolean(bound),
+      requirementId,
+      projectId: req.project_id,
+      cwd,
+      skillCount: Array.isArray(materialized?.materialized) ? materialized.materialized.length : 0,
+      materializeError: materialized?.error || null,
+    }
   }
 
   function send(res, status, payload) {
@@ -273,6 +339,26 @@ export function apply(ctx) {
           if (req.method === 'GET' && (op === '' || op === 'list')) {
             const kernel = await ready
             send(res, 200, { sessions: kernel.repo.listSessions ? kernel.repo.listSessions() : [] })
+            return
+          }
+          if (req.method === 'GET' && op === 'skills') {
+            const kernel = await ready
+            const requirementId = url.searchParams.get('requirementId')
+            if (!requirementId) {
+              send(res, 400, { error: '缺少 requirementId' })
+              return
+            }
+            const requirement = kernel.repo.getRequirement(requirementId)
+            if (!requirement) {
+              send(res, 404, { error: '需求不存在' })
+              return
+            }
+            send(res, 200, {
+              requirementId,
+              projectId: requirement.project_id,
+              cwd: kernel.skills.projectRoot(requirement.project_id),
+              skills: kernel.skills.sessionSkillFiles(requirement.project_id),
+            })
             return
           }
           if (req.method === 'POST' && (op === 'open' || op === '')) {

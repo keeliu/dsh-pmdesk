@@ -2,7 +2,7 @@
 
 - 文档编号：SPEC-0001
 - 日期：2026-11-13
-- 状态：已确认，实施中（P0-1 ~ P1-1 已落地）
+- 状态：已确认，实施中（P0-1 ~ P1-1 已落地）；2026-11-14 由 `openspec/changes/2026-11-14-dsh-pm-workbench/` 扩展，`main[pmdesk]` 由导航器升级为六分区工作台，见 §11
 - 决策记录：主界面迁移到 `conversation.view[pmdesk]`（用户 2026-11-13 确认"按规范执行"）；提案确认需二次确认（用户 2026-11-13 确认）
 - 关联：ADR-0001 运行时与存储、ADR-0002 提案闸门、ADR-0003 会话绑定、ADR-0004 UI 落点、ADR-0005 工具化提案卡片
 
@@ -192,3 +192,24 @@ ctx.slots.inject('conversation.view', () =>
 - 本规范只改"界面落点与导航"，不改 ADR-0001~0005 的运行时、闸门、会话绑定决策。
 - ADR-0004 的 UI 落点结论需要追加一条：主界面由 `main[pmdesk]` 迁移到 `conversation.view[pmdesk]`，`main` 降级为导航器。
 - 完成后更新 `docs/m1-report.md` 的 1.4 节，并新增 `docs/m2-report.md`。
+
+## 11. 2026-11-14 扩展：从导航器到六分区工作台
+
+`openspec/changes/2026-11-14-dsh-pm-workbench/` 在 SPEC-0001 的槽位与写闸门基础上扩展了业务范围，本节的结论覆盖 SPEC-0001 §5.2、§5.3 与 §5.5 中与之冲突的部分：
+
+| 主题 | SPEC-0001 | 2026-11-14 起 |
+| --- | --- | --- |
+| `main[pmdesk]` | 需求导航器 | 六分区工作台（概览/项目/需求/迭代/交付物/技能）+ 项目切换 + 角色切换 + 全局搜索 |
+| `conversation.view[pmdesk]` | 需求工作台 | 保持，仍按 `sessionId` 反查需求；增加「对话」按钮调用 `openView('chat','')` |
+| `settings.section` | 未使用 | 新增 `pmdesk` 设置页（技能库、默认绑定、数据目录） |
+| 打开会话 | `host.sessions.open`（Client 服务中不存在） | `ctx.get('uiWorkspace').openSession(sessionId)` + `layout.selectPanel('conversation')` |
+| 会话工作目录 | 数据目录 `~/.dsh/pmdesk` | 项目根 `<dataDir>/projects/<projectId>`，使 `.dsh/skills/` 被文件系统技能提供方发现 |
+| 技能注册 | 13 个 runtime 技能硬编码 | 13 个内置 + zip 导入；项目绑定后物化整目录到 `<项目根>/.dsh/skills/<slug>/` |
+| 封闭动作 | 16 个 | 20 个（新增项目创建/归档、迭代创建/分配、技能绑定、交付物导出） |
+| 交付物 | 知识库只聚合三类产物 | 统一读模型 + 导出文件落盘 + sha256 下载校验 |
+| 迭代说明书 | 无 | 确定性模板生成 HTML/Markdown，草稿/发布两态，stale 标记 |
+| 角色 | pm/reviewer/developer/admin 模拟 | 保持，成员表只记录不鉴权 |
+
+新增能力目录与增量规格见 `openspec/changes/2026-11-14-dsh-pm-workbench/specs/`，实施任务见同目录 `tasks.md`；完成后由 `docs/m3-report.md` 记录验收结果。
+
+截至 2026-11-15，§11 所述扩展已落地：内核数据层、项目/迭代/交付物/技能服务、REST 接口、20 个封闭动作、Agent 提示与查询工具、六分区客户端全部完成；单测 131/131、e2e 87/87 通过。宿主侧仍需重启 DSH 使三个 bundle 生效，之后在 Pmdesk 面板做一次人工验收。

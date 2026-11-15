@@ -4,8 +4,8 @@
  * The DSH host bundle only adapts Node's `IncomingMessage` to this shape, so
  * every route stays testable with `node --test` and no sockets.
  */
-import { get, all } from './db.mjs'
-import { STAGES, EXCEPTION_STATES, STATES, TRANSITIONS, can, statusLabel } from './core.mjs'
+import { get, all, dataRoot } from './db.mjs'
+import { STAGES, EXCEPTION_STATES, STATES, TRANSITIONS, can, statusLabel, ROLE_ACTIONS } from './core.mjs'
 import {
   CLARIFY_LABELS,
   gapsOf,
@@ -23,11 +23,56 @@ import {
   createProposal,
   getProposal,
   listIterations,
-  createIteration,
   listSessions,
   requirementOfSession,
 } from './repo.mjs'
+import {
+  createProject,
+  listProjects,
+  projectDetail,
+  updateProjectBasics,
+  archiveProject,
+  restoreProject,
+  touchProject,
+} from './services/projects.mjs'
+import {
+  createIteration,
+  updateIteration,
+  iterationSummaries,
+  iterationDetail as iterationDetailFull,
+  candidates,
+  assignRequirement,
+  unassignRequirement,
+  closeIteration,
+} from './services/iterations.mjs'
+import {
+  generateIterationSpec,
+  publishIterationSpec,
+  iterationSpecContent,
+  specView,
+} from './services/iteration-spec.mjs'
+import {
+  listDeliverables,
+  deliverablesSummary,
+  deliverableDetail,
+  exportDeliverable,
+  downloadExport,
+  flowchartContent,
+} from './services/deliverables.mjs'
+import {
+  listSkills,
+  importSkillPack,
+  saveProjectSkills,
+  projectBindings,
+  materializeProject,
+  sessionSkillFiles,
+  skillImportHistory,
+  toggleSkill,
+  STAGE_KEYS,
+  STAGE_LABELS,
+} from './services/skills.mjs'
 import { ACTION_NAMES, applyProposal, discardProposal, registeredActions } from './services/proposals.mjs'
+import { renderPrototypePage } from './services/prototype-html.mjs'
 // Importing the module registers the remaining closed-list handlers.
 import './services/actions.mjs'
 import { nextStatuses, gateIssues } from './services/status.mjs'
@@ -83,6 +128,26 @@ function viewEvents(requirementId, limit = 60) {
     }))
 }
 
+function impactOf(text, analysis) {
+  const haystack = String(text || '').toLowerCase()
+  const impacts = []
+  if (!haystack) return impacts
+  const functions = analysis && Array.isArray(analysis.functions) ? analysis.functions : []
+  for (const entry of functions) {
+    const name = typeof entry === 'string' ? entry : entry && entry.name
+    if (!name) continue
+    if (haystack.includes(String(name).toLowerCase())) impacts.push({ kind: 'function', label: String(name) })
+  }
+  const rules = analysis && Array.isArray(analysis.rules) ? analysis.rules : []
+  for (const entry of rules) {
+    const label = typeof entry === 'string' ? entry : entry && (entry.name || entry.title || entry.rule)
+    if (!label) continue
+    const head = String(label).slice(0, 6).toLowerCase()
+    if (head && haystack.includes(head)) impacts.push({ kind: 'rule', label: String(label) })
+  }
+  return impacts
+}
+
 function requirementDetail(id, role) {
   const bundle = requirementBundle(id)
   if (!bundle) return null
@@ -128,11 +193,21 @@ function requirementDetail(id, role) {
     conclusion: row.conclusion,
     createdAt: row.created_at,
   }))
+  const latestAnalysis = versions.length ? versions[0].analysis : null
   const suggestions = all('SELECT * FROM suggestions WHERE requirement_id = ? ORDER BY created_at DESC LIMIT 20', id).map((row) => ({
     id: row.id,
     title: row.title,
+    detail: row.detail || '',
+    expected: row.expected || '',
     status: row.status,
     resolutionVersion: row.resolution_version,
+    createdAt: row.created_at,
+    impact: impactOf([row.title, row.detail, row.expected].filter(Boolean).join(' '), latestAnalysis),
+  }))
+  const flowcharts = all('SELECT id, analysis_version, renderer, created_at FROM flowcharts WHERE requirement_id = ? ORDER BY created_at DESC', id).map((row) => ({
+    id: row.id,
+    analysisVersion: row.analysis_version,
+    renderer: row.renderer,
     createdAt: row.created_at,
   }))
   const changes = all('SELECT * FROM changes WHERE requirement_id = ? ORDER BY created_at DESC LIMIT 20', id).map((row) => ({
@@ -165,6 +240,7 @@ function requirementDetail(id, role) {
     specs,
     reviews,
     suggestions,
+    flowcharts,
     changes,
     relations,
     iter: requirement.iteration_id || null,
@@ -178,7 +254,12 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
   try {
     if (method === 'GET' && parts[0] === 'health') {
       ensureBootstrap()
-      return ok({ ok: true, version: 1, user: actor, roles: ROLES, roleLabels: ROLE_LABELS })
+      return ok({
+        ok: true, version: 1, user: actor, roles: ROLES, roleLabels: ROLE_LABELS,
+        dataDir: dataRoot,
+        skillCount: get('SELECT COUNT(*) AS n FROM skills')?.n || 0,
+        exportCount: get('SELECT COUNT(*) AS n FROM exports')?.n || 0,
+      })
     }
 
     if (method === 'GET' && parts[0] === 'meta') {
@@ -253,17 +334,73 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       })
     }
 
-    if (method === 'GET' && parts[0] === 'projects' && parts.length === 1) {
-      const projects = listProjectsForUser({ id: actor.id, role: actor.role })
-      return ok({ projects, cost: projects.map((project) => projectCost(project.id)) })
+    if (parts[0] === 'projects' && parts.length === 1) {
+      if (method === 'GET') {
+        const projects = listProjects({ id: actor.id, role: actor.role }, {
+          keyword: query.keyword || '',
+          includeArchived: query.includeArchived === '1' || query.includeArchived === 'true',
+          sort: query.sort || 'recent',
+        })
+        return ok({ projects, cost: projects.map((project) => projectCost(project.id)) })
+      }
+      if (method === 'POST') {
+        const created = createProject(body, actor)
+        return { status: 201, body: created }
+      }
+    }
+
+    if (method === 'GET' && parts[0] === 'skills' && parts.length === 1) {
+      return ok({
+        skills: listSkills(query.projectId || null),
+        stages: STAGE_KEYS,
+        stageLabels: STAGE_LABELS,
+        imports: skillImportHistory(10),
+      })
+    }
+
+    if (method === 'POST' && parts[0] === 'skills' && parts[1] === 'import') {
+      const fileName = String(body.fileName || 'skills.zip')
+      const base64 = String(body.base64 || body.contentBase64 || '')
+      if (!base64) return fail(400, '缺少技能包内容（base64）')
+      const buffer = Buffer.from(base64, 'base64')
+      if (!buffer.length) return fail(400, '技能包内容为空')
+      if (buffer.length > 50 * 1024 * 1024) return fail(413, '技能包超过 50MB 限制')
+      const result = importSkillPack(buffer, { fileName, actor })
+      return { status: 201, body: result }
+    }
+
+    if (parts[0] === 'skills' && parts.length === 2 && method === 'PATCH') {
+      return ok({ skill: toggleSkill(parts[1], body, actor) })
+    }
+
+    if (method === 'GET' && parts[0] === 'session' && parts[1] === 'skills') {
+      const requirementId = body?.requirementId || query.requirementId
+      if (!requirementId) return fail(400, '缺少 requirementId')
+      const requirement = getRequirement(requirementId)
+      if (!requirement) return fail(404, '需求不存在')
+      return ok({ requirementId: requirement.id, projectId: requirement.project_id, skills: sessionSkillFiles(requirement.project_id) })
     }
 
     if (parts[0] === 'projects' && parts.length >= 2) {
       const project = getProject(parts[1])
       if (!project) return fail(404, '项目不存在')
 
-      if (method === 'GET' && parts.length === 2) {
-        return ok({ project, requirements: listRequirements(project.id, { limit: 200 }), cost: projectCost(project.id) })
+      if (parts.length === 2) {
+        if (method === 'GET') {
+          touchProject(project.id, actor)
+          return ok(projectDetail(project.id))
+        }
+        if (method === 'PUT' || method === 'PATCH') {
+          return ok({ project: updateProjectBasics(project.id, body, actor) })
+        }
+      }
+
+      if (parts[2] === 'archive' && method === 'POST') {
+        return ok({ project: archiveProject(project.id, actor) })
+      }
+
+      if (parts[2] === 'restore' && method === 'POST') {
+        return ok({ project: restoreProject(project.id, actor) })
       }
 
       if (parts[2] === 'cost' && method === 'GET') {
@@ -307,19 +444,101 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         return ok(batchAdvance(project.id, body, actor))
       }
 
+      if (parts[2] === 'skills') {
+        if (method === 'GET' && parts.length === 3) {
+          return ok({
+            projectId: project.id,
+            skills: listSkills(project.id),
+            bindings: projectBindings(project.id),
+            stages: STAGE_KEYS,
+            stageLabels: STAGE_LABELS,
+          })
+        }
+        if ((method === 'PUT' || method === 'POST') && parts.length === 3) {
+          const saved = saveProjectSkills(project.id, body.bindings || [], actor)
+          return ok({ skills: listSkills(project.id), bindings: saved.bindings, materialize: saved.materialize })
+        }
+        if (method === 'POST' && parts[3] === 'materialize') {
+          return ok(materializeProject(project.id))
+        }
+      }
+
+      if (parts[2] === 'deliverables') {
+        if (method === 'GET' && parts.length === 3) {
+          return ok(listDeliverables(project.id, {
+            kind: query.kind || undefined,
+            keyword: query.keyword || undefined,
+            requirementId: query.requirementId || undefined,
+            iterationId: query.iterationId || undefined,
+            limit: query.limit,
+            offset: query.offset,
+          }))
+        }
+        if (method === 'GET' && parts[3] === 'summary') {
+          return ok(deliverablesSummary(project.id))
+        }
+        if (method === 'GET' && parts.length === 5) {
+          return ok(deliverableDetail(project.id, parts[3], parts[4]))
+        }
+        if (method === 'POST' && parts.length === 6 && parts[5] === 'export') {
+          const exported = exportDeliverable(project.id, parts[3], parts[4], body, actor)
+          return {
+            status: 201,
+            body: {
+              exportId: exported.export.id,
+              fileName: exported.export.fileName,
+              sha256: exported.export.sha256,
+              export: exported.export,
+            },
+          }
+        }
+      }
+
+      if (parts[2] === 'exports' && parts.length === 5 && parts[4] === 'download' && method === 'GET') {
+        const file = downloadExport(parts[3], project.id)
+        return {
+          status: 200,
+          raw: file.headers['content-type'],
+          headers: {
+            'content-disposition': file.headers['content-disposition'],
+            'x-checksum-sha256': file.headers['x-checksum-sha256'],
+          },
+          body: file.body,
+        }
+      }
+
       if (parts[2] === 'iterations') {
         if (method === 'GET' && parts.length === 3) {
-          return ok({ iterations: listIterations(project.id) })
+          return ok({ iterations: iterationSummaries(project.id) })
         }
         if (method === 'POST' && parts.length === 3) {
-          const created = createIteration({ projectId: project.id, ...body, actorId: actor.id })
-          return { status: 201, body: { iteration: created } }
+          return { status: 201, body: { iteration: createIteration(project.id, body, actor).iteration } }
         }
         if (method === 'GET' && parts.length === 4) {
-          return ok(iterationDetail(parts[3]))
+          return ok(iterationDetailFull(parts[3]))
         }
-        if (method === 'POST' && parts.length === 5 && parts[4] === 'release') {
-          return ok(releaseIteration(parts[3], actor))
+        if (method === 'PUT' && parts.length === 4) {
+          return ok({ iteration: updateIteration(parts[3], body, actor).iteration })
+        }
+        if (parts.length === 5) {
+          if (method === 'GET' && parts[4] === 'candidates') {
+            return ok({ candidates: candidates(project.id, parts[3]) })
+          }
+          if (method === 'GET' && parts[4] === 'spec') {
+            return ok({ spec: iterationDetailFull(parts[3]).specs?.[0] || null })
+          }
+          if (method === 'POST' && parts[4] === 'spec') {
+            return { status: 201, body: { spec: generateIterationSpec(parts[3], actor) } }
+          }
+          if (method === 'POST' && parts[4] === 'release') {
+            return ok(releaseIteration(parts[3], actor))
+          }
+          if (method === 'POST' && parts[4] === 'close') {
+            return ok({ iteration: closeIteration(parts[3], actor).iteration })
+          }
+          if (method === 'POST' && parts[4] === 'assign') {
+            return ok({ detail: assignRequirement(parts[3], body.requirementId, actor) })
+          }
         }
       }
 
@@ -411,6 +630,16 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       if (parts[2] === 'priority' && method === 'POST') {
         return ok(computePriorityFor(requirement.id, body, actor))
       }
+
+      if (parts[2] === 'iteration' && method === 'POST') {
+        if (body.iterationId) {
+          assignRequirement(body.iterationId, requirement.id, actor)
+          return ok({ requirement: getRequirement(requirement.id) })
+        }
+        if (!requirement.iteration_id) return fail(409, '需求未分配迭代')
+        unassignRequirement(requirement.iteration_id, requirement.id, actor)
+        return ok({ requirement: getRequirement(requirement.id) })
+      }
     }
 
     if (parts[0] === 'specs' && parts.length === 3 && parts[2] === 'html' && method === 'GET') {
@@ -423,6 +652,64 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         raw: 'text/html; charset=utf-8',
         headers: { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'" },
         body: spec.html || '<!doctype html><html><body><p>说明书正文为空</p></body></html>',
+      }
+    }
+
+    if (parts[0] === 'iteration-specs' && parts.length >= 2) {
+      if (method === 'GET' && parts[2] === 'html') {
+        const content = iterationSpecContent(parts[1])
+        return {
+          status: 200,
+          raw: 'text/html; charset=utf-8',
+          headers: { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'" },
+          body: content.html,
+        }
+      }
+      if (method === 'GET' && parts[2] === 'markdown') {
+        const content = iterationSpecContent(parts[1])
+        return { status: 200, raw: 'text/markdown; charset=utf-8', body: content.markdown }
+      }
+      if (method === 'POST' && parts[2] === 'publish') {
+        return ok({ spec: publishIterationSpec(parts[1], actor) })
+      }
+      if (method === 'GET' && parts.length === 2) {
+        return ok({ spec: specView(get('SELECT * FROM iteration_specs WHERE id = ?', parts[1])) })
+      }
+    }
+
+    if (parts[0] === 'flowcharts' && parts.length === 3 && parts[2] === 'html' && method === 'GET') {
+      const content = flowchartContent(parts[1])
+      return {
+        status: 200,
+        raw: 'text/html; charset=utf-8',
+        headers: { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'" },
+        body: content.html || '<!doctype html><html><body><p>流程图内容为空</p></body></html>',
+      }
+    }
+
+    if (parts[0] === 'prototypes' && parts.length === 3 && parts[2] === 'html' && method === 'GET') {
+      const row = get('SELECT * FROM prototypes WHERE id = ?', parts[1])
+      if (!row) return { status: 404, body: { error: '原型不存在' } }
+      const rendered = renderPrototypePage({ pages: parseJsonSafe(row.pages_json, []) }, Number((query && query.page) || 0))
+      if (rendered.status !== 200) return { status: rendered.status, body: { error: rendered.body, code: rendered.code } }
+      return {
+        status: 200,
+        raw: rendered.raw,
+        headers: { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'" },
+        body: rendered.body,
+      }
+    }
+
+    if (parts[0] === 'exports' && parts.length === 3 && parts[2] === 'download' && method === 'GET') {
+      const file = downloadExport(parts[1], null)
+      return {
+        status: 200,
+        raw: file.headers['content-type'],
+        headers: {
+          'content-disposition': file.headers['content-disposition'],
+          'x-checksum-sha256': file.headers['x-checksum-sha256'],
+        },
+        body: file.body,
       }
     }
 
@@ -440,6 +727,31 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       if (method === 'GET' && parts[2] === 'view') return ok({ proposal: proposalView(row) })
       if (method === 'POST' && parts[2] === 'apply') return ok(applyProposal({ proposalId: row.id, user: actor, role: actor.role }))
       if (method === 'POST' && parts[2] === 'discard') return ok(discardProposal({ proposalId: row.id, user: actor, role: actor.role }))
+    }
+
+    if (method === 'GET' && parts[0] === 'users' && parts.length === 1) {
+      const users = all('SELECT id, name, role, title FROM users ORDER BY id')
+      return ok({ users, roles: ROLES, roleLabels: ROLE_LABELS, permissions: ROLE_ACTIONS })
+    }
+
+    if (method === 'GET' && parts[0] === 'projects' && parts[2] === 'audits') {
+      const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200)
+      const action = query.action ? String(query.action) : ''
+      const rows = action
+        ? all('SELECT * FROM audits WHERE project_id = ? AND action = ? ORDER BY created_at DESC LIMIT ?', parts[1], action, limit)
+        : all('SELECT * FROM audits WHERE project_id = ? ORDER BY created_at DESC LIMIT ?', parts[1], limit)
+      return ok({
+        audits: rows.map((row) => ({
+          id: row.id,
+          action: row.action,
+          objectType: row.object_type,
+          objectId: row.object_id,
+          userId: row.user_id,
+          before: parseJsonSafe(row.before_json, null),
+          after: parseJsonSafe(row.after_json, null),
+          createdAt: row.created_at,
+        })),
+      })
     }
 
     if (method === 'GET' && parts[0] === 'requirements' && parts.length === 1) {

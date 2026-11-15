@@ -40,8 +40,8 @@ const analysis = {
   acceptance: ['一次导入 500 条'],
 }
 
-test('all sixteen closed-list actions now have a handler', () => {
-  assert.equal(proposals.registeredActions().length, 16)
+test('all twenty closed-list actions now have a handler', () => {
+  assert.equal(proposals.registeredActions().length, 20)
   const pending = proposals.pendingActions()
   assert.deepEqual(pending, [])
 })

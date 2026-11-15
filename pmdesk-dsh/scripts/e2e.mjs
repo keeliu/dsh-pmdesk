@@ -12,8 +12,13 @@
  *
  * Every step prints PASS/FAIL and the script exits non-zero on the first failure.
  */
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 const BASE = process.env.PMDESK_BASE || 'http://127.0.0.1:53855/pmdesk/api'
 const ROLE = process.env.PMDESK_ROLE || 'pm'
+const SEED_ZIP = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'seed', 'qoder-prd-skill-pack-v1.3.1.zip')
 
 let passed = 0
 const failures = []
@@ -45,6 +50,12 @@ async function call(method, path, body, role = ROLE) {
     parsed = { raw: text }
   }
   return { status: response.status, body: parsed }
+}
+
+async function callRaw(method, path, role = ROLE) {
+  const response = await fetch(BASE + path, { method, headers: { 'x-pmdesk-role': role } })
+  const buffer = Buffer.from(await response.arrayBuffer())
+  return { status: response.status, headers: response.headers, body: buffer }
 }
 
 function text(value) {
@@ -271,6 +282,160 @@ if (sessionRouteAvailable) {
 } else {
   console.log('SKIP conversation checks — /session/open is served by the DSH agent bundle, not by the kernel')
 }
+
+// --- project, iteration, deliverable and skill domains -------------------
+const freshName = `E2E 项目 ${suffix}`
+const created = await call('POST', '/projects', { name: freshName, description: '端到端验证项目', ownerOrg: '测试组织' })
+const newProjectId = created.body?.project?.id
+record('a project can be created', created.status === 201 && Boolean(newProjectId), `status=${created.status} ${text(created.body?.project?.id ?? created.body)}`)
+record('a PRJ code is assigned', /^PRJ-\d{3,}$/.test(created.body?.project?.code || ''), `code=${created.body?.project?.code ?? 'null'}`)
+
+const searched = await call('GET', `/projects?keyword=${encodeURIComponent(freshName)}`)
+record('the project list searches by name', (searched.body?.projects || []).some((item) => item.id === newProjectId), `count=${(searched.body?.projects || []).length}`)
+
+const projectCard = await call('GET', `/projects/${newProjectId}`)
+record(
+  'project detail exposes members and iterations',
+  projectCard.status === 200 && (projectCard.body?.members || []).length >= 1 && Array.isArray(projectCard.body?.iterations),
+  `members=${(projectCard.body?.members || []).length}`,
+)
+
+const renamed = await call('PUT', `/projects/${newProjectId}`, { name: `${freshName} 更名` })
+record('project basics can be edited', renamed.status === 200 && /更名/.test(renamed.body?.project?.name || ''), `name=${text(renamed.body?.project?.name)}`)
+
+const duplicate = await call('POST', '/projects', { name: `${freshName} 更名` })
+record('duplicate project names are rejected', duplicate.status === 409, `status=${duplicate.status}`)
+
+const archived = await call('POST', `/projects/${newProjectId}/archive`)
+record('a project can be archived', archived.status === 200 && archived.body?.project?.status === 'archived', `status=${text(archived.body?.project?.status)}`)
+
+const hidden = await call('GET', `/projects?keyword=${encodeURIComponent(freshName)}`)
+record('archived projects leave the default list', !(hidden.body?.projects || []).some((item) => item.id === newProjectId), `count=${(hidden.body?.projects || []).length}`)
+
+const withArchived = await call('GET', `/projects?keyword=${encodeURIComponent(freshName)}&includeArchived=1`)
+record('archived projects appear on request', (withArchived.body?.projects || []).some((item) => item.id === newProjectId), `count=${(withArchived.body?.projects || []).length}`)
+
+const restored = await call('POST', `/projects/${newProjectId}/restore`)
+record('a project can be restored', restored.status === 200 && restored.body?.project?.status === 'active', `status=${text(restored.body?.project?.status)}`)
+
+const forbiddenProject = await call('POST', '/projects', { name: `E2E 角色 ${suffix}` }, 'reviewer')
+record('reviewers cannot create projects', forbiddenProject.status === 403, `status=${forbiddenProject.status}`)
+
+const freshRequirement = await call('POST', `/projects/${newProjectId}/requirements`, { title: `E2E 需求 ${suffix}` })
+const freshRequirementId = freshRequirement.body?.requirement?.id
+record('a requirement can be registered in the new project', freshRequirement.status === 201 && Boolean(freshRequirementId), `id=${text(freshRequirementId ?? freshRequirement.body)}`)
+
+const freshIteration = await call('POST', `/projects/${newProjectId}/iterations`, { name: `E2E 迭代 ${suffix}`, startDate: '2026-02-01', endDate: '2026-02-14', capacityDays: 10 })
+const freshIterationId = freshIteration.body?.iteration?.id
+record('an iteration receives an ITR code', freshIteration.status === 201 && /^ITR-\d{3,}$/.test(freshIteration.body?.iteration?.code || ''), `code=${text(freshIteration.body?.iteration?.code ?? freshIteration.body)}`)
+
+const freshCandidates = await call('GET', `/projects/${newProjectId}/iterations/${freshIterationId}/candidates`)
+record('an unclarified requirement is not a candidate', freshCandidates.status === 200 && (freshCandidates.body?.candidates || []).every((item) => item.id !== freshRequirementId), `candidates=${(freshCandidates.body?.candidates || []).length}`)
+
+const earlyAssign = await call('POST', `/projects/${newProjectId}/iterations/${freshIterationId}/assign`, { requirementId: freshRequirementId })
+record('assigning before 待开发 is refused', earlyAssign.status === 400, `status=${earlyAssign.status} ${text(earlyAssign.body?.error ?? '')}`)
+
+const editedIteration = await call('PUT', `/projects/${newProjectId}/iterations/${freshIterationId}`, { capacityDays: 12, goal: '端到端目标' })
+record('a planning iteration can be edited', editedIteration.status === 200 && Number(editedIteration.body?.iteration?.capacityDays) === 12, `capacity=${text(editedIteration.body?.iteration?.capacityDays)}`)
+
+const emptyIteration = await call('GET', `/projects/${newProjectId}/iterations/${freshIterationId}`)
+record('iteration detail reports an empty plan', emptyIteration.status === 200 && emptyIteration.body?.plannedDays === 0 && emptyIteration.body?.canRelease === false, `planned=${text(emptyIteration.body?.plannedDays)}`)
+
+const earlyRelease = await call('POST', `/projects/${newProjectId}/iterations/${freshIterationId}/release`)
+record('an empty iteration cannot be released', earlyRelease.status === 409, `status=${earlyRelease.status} ${text(earlyRelease.body?.error ?? '')}`)
+
+const earlyClose = await call('POST', `/projects/${newProjectId}/iterations/${freshIterationId}/close`)
+record('an unreleased iteration cannot be closed', earlyClose.status === 409, `status=${earlyClose.status}`)
+
+const specDraft = await call('POST', `/projects/${newProjectId}/iterations/${freshIterationId}/spec`)
+const specDraftId = specDraft.body?.spec?.id
+record('an iteration spec draft is generated', specDraft.status === 201 && Boolean(specDraftId), `id=${text(specDraftId ?? specDraft.body)}`)
+record('an empty iteration spec records missing fields', (specDraft.body?.spec?.missing || []).length > 0, `missing=${(specDraft.body?.spec?.missing || []).length}`)
+
+const publishDraft = await call('POST', `/iteration-specs/${specDraftId}/publish`)
+record('an incomplete iteration spec cannot be published', publishDraft.status === 409, `status=${publishDraft.status}`)
+
+const specHtml = await callRaw('GET', `/iteration-specs/${specDraftId}/html`)
+record('the iteration spec HTML is served raw', specHtml.status === 200 && /text\/html/.test(specHtml.headers.get('content-type') || ''), `type=${specHtml.headers.get('content-type')}`)
+
+const freshClarify = await call('POST', `/requirements/${freshRequirementId}/actions`, { action: 'update_clarification', payload: clarifyPayload })
+record('the new requirement clarification is applied', freshClarify.status === 200 && freshClarify.body?.proposal?.status === 'applied', `status=${text(freshClarify.body?.proposal?.status ?? freshClarify.body)}`)
+
+const freshConfirm = await call('POST', `/requirements/${freshRequirementId}/actions`, { action: 'confirm_requirement', payload: {} })
+const freshCode = freshConfirm.status === 200 ? (await call('GET', `/requirements/${freshRequirementId}`)).body?.requirement?.code : null
+record('the new requirement gets a REQ code', /^REQ-[A-Z0-9-]+-\d{4}$/.test(freshCode || ''), `code=${freshCode ?? 'null'}`)
+
+const freshAdvance = await call('POST', `/requirements/${freshRequirementId}/actions`, { action: 'advance_status', payload: { to: '需求分析中' } })
+record('the new requirement moves into analysis', freshAdvance.status === 200 && freshAdvance.body?.proposal?.status === 'applied', `status=${text(freshAdvance.body?.proposal?.status ?? freshAdvance.body)}`)
+
+const freshAnalysis = await call('POST', `/requirements/${freshRequirementId}/actions`, {
+  action: 'generate_analysis',
+  payload: { analysis: { description: '端到端分析', flows: ['录入', '校验'], functions: [{ name: '导入' }], integration: ['CRM'], acceptance: ['可导入'] } },
+})
+record('the new requirement writes an analysis version', freshAnalysis.status === 200 && freshAnalysis.body?.proposal?.status === 'applied', `status=${text(freshAnalysis.body?.proposal?.status ?? freshAnalysis.body)}`)
+
+const freshDeliverables = await call('GET', `/projects/${newProjectId}/deliverables?kind=analysis`)
+const analysisItem = (freshDeliverables.body?.items || []).find((item) => item.kind === 'analysis' && item.requirementId === freshRequirementId)
+record('the analysis appears as a deliverable', freshDeliverables.status === 200 && Boolean(analysisItem), `total=${text(freshDeliverables.body?.total)}`)
+
+const freshSummary = await call('GET', `/projects/${newProjectId}/deliverables/summary`)
+record('the deliverable summary counts analysis', (freshSummary.body?.counts?.analysis || 0) >= 1, `analysis=${text(freshSummary.body?.counts?.analysis)}`)
+
+const analysisDetail = await call('GET', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}`)
+record('the analysis deliverable previews as JSON', analysisDetail.status === 200 && analysisDetail.body?.preview?.type === 'json', `type=${text(analysisDetail.body?.preview?.type)}`)
+
+const analysisExport = await call('POST', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/export`, { format: 'json' })
+record('a deliverable exports to a hashed file', analysisExport.status === 201 && /^[a-f0-9]{64}$/.test(analysisExport.body?.sha256 || ''), `status=${analysisExport.status}`)
+
+const analysisDownload = await callRaw('GET', `/projects/${newProjectId}/exports/${analysisExport.body?.exportId}/download`)
+record('the exported file downloads with a checksum header', analysisDownload.status === 200 && analysisDownload.headers.get('x-checksum-sha256') === analysisExport.body?.sha256, `status=${analysisDownload.status}`)
+
+const badFormat = await call('POST', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/export`, { format: 'pdf' })
+record('unsupported export formats are refused', badFormat.status === 400, `status=${badFormat.status}`)
+
+const guestExport = await call('POST', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/export`, { format: 'json' }, 'guest')
+record('guests cannot export deliverables', guestExport.status === 403, `status=${guestExport.status}`)
+
+if (fs.existsSync(SEED_ZIP)) {
+  const importedPack = await call('POST', '/skills/import', { fileName: path.basename(SEED_ZIP), base64: fs.readFileSync(SEED_ZIP).toString('base64') })
+  record('the seed skill pack imports', importedPack.status === 201 && (importedPack.body?.skills || []).length === 13, `status=${importedPack.status} skills=${(importedPack.body?.skills || []).length}`)
+
+  const library = await call('GET', '/skills')
+  record('the skill library lists the pack', (library.body?.skills || []).length >= 13, `skills=${(library.body?.skills || []).length}`)
+
+  const projectSkills = await call('GET', `/projects/${newProjectId}/skills`)
+  record('project skills expose five stages', projectSkills.status === 200 && (projectSkills.body?.stages || []).length === 5, `stages=${(projectSkills.body?.stages || []).length}`)
+
+  const bound = await call('PUT', `/projects/${newProjectId}/skills`, {
+    bindings: [
+      { slug: 'prd-pipeline', stages: ['clarify', 'analysis', 'prototype', 'review', 'spec'] },
+      { slug: 'prd-analysis', stages: ['analysis'] },
+      { slug: 'prd-discovery', stages: ['clarify'] },
+    ],
+  })
+  record('project skill bindings can be saved', bound.status === 200 && (bound.body?.skills || []).length >= 3, `bound=${(bound.body?.skills || []).length}`)
+
+  const materialized = await call('POST', `/projects/${newProjectId}/skills/materialize`)
+  record(
+    'bound skills materialize into the project',
+    materialized.status === 200 && Array.isArray(materialized.body?.materialized) && materialized.body.materialized.length >= 3,
+    `materialized=${text(materialized.body?.materialized)}`,
+  )
+
+  const sessionSkills = await call('GET', `/session/skills?requirementId=${freshRequirementId}`)
+  record('the session exposes materialized skills', sessionSkills.status === 200 && (sessionSkills.body?.skills || []).some((skill) => skill.slug === 'prd-analysis'), `count=${(sessionSkills.body?.skills || []).length}`)
+
+  const skillProbe = await call('GET', '/session/skills')
+  record('the session skill probe needs a requirement', skillProbe.status === 400, `status=${skillProbe.status}`)
+
+  const badPack = await call('POST', '/skills/import', { fileName: 'broken.zip', base64: Buffer.from('not a zip').toString('base64') })
+  record('a corrupt skill pack is refused', badPack.status === 400, `status=${badPack.status}`)
+} else {
+  console.log(`SKIP skill checks — seed zip not found at ${SEED_ZIP}`)
+}
+
+const freshOverview = await call('GET', `/projects/${newProjectId}/overview`)
+record('the fresh project overview renders 17 cards', freshOverview.status === 200 && (freshOverview.body?.cards || []).length === 17, `cards=${(freshOverview.body?.cards || []).length}`)
 
 console.log(`\n${passed} passed, ${failures.length} failed`)
 if (failures.length > 0) {

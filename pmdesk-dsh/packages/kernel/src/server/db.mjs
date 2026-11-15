@@ -217,7 +217,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE TABLE IF NOT EXISTS proposals (
   id TEXT PRIMARY KEY,
-  requirement_id TEXT NOT NULL,
+  requirement_id TEXT,
   action TEXT NOT NULL,
   payload_json TEXT,
   diff_json TEXT,
@@ -351,6 +351,17 @@ CREATE TABLE IF NOT EXISTS batch_operations (
   created_by TEXT,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS skill_imports (
+  id TEXT PRIMARY KEY,
+  pack_name TEXT,
+  pack_version TEXT,
+  file_name TEXT,
+  file_size INTEGER,
+  skill_count INTEGER DEFAULT 0,
+  detail_json TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS project_messages (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL,
@@ -381,6 +392,13 @@ CREATE INDEX IF NOT EXISTS idx_sugg_review ON suggestions(review_id, status);
 CREATE INDEX IF NOT EXISTS idx_messages_req ON chat_messages(requirement_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_project_skills_project ON project_skills(project_id);
 CREATE INDEX IF NOT EXISTS idx_project_skills_skill ON project_skills(skill_id);
+CREATE INDEX IF NOT EXISTS idx_req_iteration ON requirements(iteration_id);
+CREATE INDEX IF NOT EXISTS idx_events_project ON events(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_exports_project ON exports(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_iterations_project ON iterations(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_iteration_specs_iteration ON iteration_specs(iteration_id, version);
+CREATE INDEX IF NOT EXISTS idx_skills_slug ON skills(slug);
+CREATE INDEX IF NOT EXISTS idx_projects_status ON projects(status, updated_at);
 `)
 
 try { db.exec('ALTER TABLE suggestions ADD COLUMN annotation_ids_json TEXT') } catch { /* 已存在 */ }
@@ -520,6 +538,36 @@ const KERNEL_COLUMNS = [
   ['proposals', 'source', "TEXT DEFAULT 'page'"],
   ['proposals', 'decided_by', 'TEXT'],
   ['proposals', 'decided_at', 'TEXT'],
+  ['projects', 'type', "TEXT DEFAULT 'product'"],
+  ['projects', 'archived_at', 'TEXT'],
+  ['projects', 'last_opened_at', 'TEXT'],
+  ['iterations', 'updated_at', 'TEXT'],
+  ['iterations', 'released_at', 'TEXT'],
+  ['iterations', 'closed_at', 'TEXT'],
+  ['iterations', 'owner_id', 'TEXT'],
+  ['skills', 'content', 'TEXT'],
+  ['skills', 'stages_json', "TEXT DEFAULT '[]'"],
+  ['skills', 'pack', 'TEXT'],
+  ['skills', 'pack_version', 'TEXT'],
+  ['skills', 'resource_dir', 'TEXT'],
+  ['skills', 'metadata_json', 'TEXT'],
+  ['skills', 'source', "TEXT DEFAULT 'builtin'"],
+  ['skills', 'updated_at', 'TEXT'],
+  ['project_skills', 'updated_at', 'TEXT'],
+  ['project_skills', 'materialized_version', 'TEXT'],
+  ['project_skills', 'materialized_at', 'TEXT'],
+  ['exports', 'title', 'TEXT'],
+  ['exports', 'kind', 'TEXT'],
+  ['exports', 'requirement_id', 'TEXT'],
+  ['exports', 'iteration_id', 'TEXT'],
+  ['exports', 'file_path', 'TEXT'],
+  ['exports', 'size', 'INTEGER'],
+  ['exports', 'sha256', 'TEXT'],
+  ['exports', 'status', 'TEXT'],
+  ['exports', 'error', 'TEXT'],
+  ['exports', 'updated_at', 'TEXT'],
+  ['iteration_specs', 'published_at', 'TEXT'],
+  ['iteration_specs', 'stale_reason', 'TEXT'],
 ]
 
 for (const [table, column, type] of KERNEL_COLUMNS) {
@@ -528,6 +576,49 @@ for (const [table, column, type] of KERNEL_COLUMNS) {
   } catch {
     // column already present
   }
+}
+
+db.exec(`
+UPDATE projects SET type = 'product' WHERE type IS NULL OR type = '';
+UPDATE projects SET status = 'active' WHERE status IS NULL OR status = '';
+UPDATE iterations SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE skills SET source = CASE WHEN is_builtin = 1 THEN 'builtin' ELSE 'imported' END WHERE source IS NULL OR source = '';
+UPDATE skills SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE project_skills SET updated_at = created_at WHERE updated_at IS NULL;
+UPDATE exports SET status = 'ready' WHERE status IS NULL OR status = '';
+UPDATE exports SET updated_at = created_at WHERE updated_at IS NULL;
+`)
+
+try {
+  db.exec('CREATE INDEX IF NOT EXISTS idx_exports_requirement ON exports(requirement_id, created_at)')
+} catch {
+  // column or index already present
+}
+
+// Older databases created proposals.requirement_id as NOT NULL. Project-level
+// actions (create project) have no requirement, so rebuild the table once.
+const proposalRequirementColumn = all('PRAGMA table_info(proposals)').find((column) => column.name === 'requirement_id')
+if (proposalRequirementColumn && proposalRequirementColumn.notnull) {
+  db.exec('ALTER TABLE proposals RENAME TO proposals_legacy_notnull')
+  db.exec(`
+    CREATE TABLE proposals (
+      id TEXT PRIMARY KEY,
+      requirement_id TEXT,
+      action TEXT NOT NULL,
+      payload_json TEXT,
+      diff_json TEXT,
+      status TEXT DEFAULT 'pending',
+      created_by TEXT,
+      created_at TEXT NOT NULL,
+      applied_at TEXT
+    )
+  `)
+  db.exec(`
+    INSERT INTO proposals (id, requirement_id, action, payload_json, diff_json, status, created_by, created_at, applied_at, session_id, call_id, source, decided_by, decided_at)
+    SELECT id, requirement_id, action, payload_json, diff_json, status, created_by, created_at, applied_at, session_id, call_id, source, decided_by, decided_at
+    FROM proposals_legacy_notnull
+  `)
+  db.exec('DROP TABLE proposals_legacy_notnull')
 }
 
 export function tableColumns(table) {

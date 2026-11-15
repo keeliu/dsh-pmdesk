@@ -102,6 +102,13 @@ export const STATUS_TONE = {
 
 export const STATUS_FILTERS = [...STATES]
 
+// The workbench lets a requirement enter an iteration once it is ready for
+// development. The PRD says "开发中及之后"; the approved design relaxes this to
+// "待开发" (index 4) so planning can happen before development starts.
+export const ITERATION_ELIGIBLE_INDEX = STATUS_INDEX['待开发']
+export const ITERATION_ELIGIBLE_STATUSES = STAGES.filter(s => s.index >= ITERATION_ELIGIBLE_INDEX).map(s => s.name)
+export const NON_PLANNABLE_STATES = EXCEPTION_STATES
+
 
 export function canTransition(from, to) {
   if (from === to) return false
@@ -109,7 +116,7 @@ export function canTransition(from, to) {
   return Boolean(map[to] || map['*'])
 }
 
-const ROLE_ACTIONS = {
+export const ROLE_ACTIONS = {
   admin: ['*'],
   pm: [
     'project.edit', 'member.manage', 'requirement.view', 'requirement.intake', 'requirement.clarify',
@@ -117,14 +124,18 @@ const ROLE_ACTIONS = {
     'prototype.generate', 'prototype.confirm', 'spec.publish', 'review.create',
     'review.decide', 'review.start', 'suggestion.close', 'change.create', 'change.resolve', 'status.advance',
     'batch.status', 'milestone.edit', 'iteration.spec.generate', 'iteration.spec.publish', 'iteration.publish',
-    'planning.schedule', 'export', 'share', 'chat', 'skill.manage', 'model.manage'
+    'planning.schedule', 'export', 'share', 'chat', 'skill.manage', 'model.manage',
+    'project.create', 'project.archive', 'iteration.create', 'iteration.edit', 'iteration.assign',
+    'iteration.close', 'iteration.view', 'skill.import', 'skill.bind', 'deliverable.view', 'deliverable.export'
   ],
   reviewer: [
     'requirement.view', 'requirement.annotate', 'suggestion.reject_confirm',
-    'review.decide', 'review.start', 'export', 'chat', 'status.review_submit', 'model.manage'
+    'review.decide', 'review.start', 'export', 'chat', 'status.review_submit', 'model.manage',
+    'deliverable.view'
   ],
   developer: [
-    'requirement.view', 'change.create', 'status.submit_acceptance', 'batch.status', 'milestone.edit', 'chat'
+    'requirement.view', 'change.create', 'status.submit_acceptance', 'batch.status', 'milestone.edit', 'chat',
+    'deliverable.view'
   ],
   guest: ['requirement.view.shared']
 }

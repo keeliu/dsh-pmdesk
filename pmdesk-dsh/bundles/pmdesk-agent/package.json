@@ -11,7 +11,7 @@
   },
   "files": ["index.js", "skills.mjs", "cordis.patch.yml", "locale/*.json", "icon.svg"],
   "dependencies": {
-    "@pmdesk/kernel": "file:../../packages/kernel"
+    "@pmdesk/kernel": "link:../../packages/kernel"
   },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" }

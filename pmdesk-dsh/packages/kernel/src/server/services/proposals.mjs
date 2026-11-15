@@ -227,17 +227,22 @@ export function applyProposal({ proposalId, user, role }) {
   if (row.created_by && row.created_by !== user.id && role !== 'admin') {
     throw new ProposalError('只能确认自己发起的提案', { statusCode: 403, code: 'PROPOSAL_FORBIDDEN' })
   }
-  const req = getRequirement(row.requirement_id)
-  if (!req) throw new ProposalError('需求不存在', { statusCode: 404 })
-  const project = getProject(req.project_id)
-  if (!project) throw new ProposalError('项目不存在', { statusCode: 404 })
+  const req = row.requirement_id ? getRequirement(row.requirement_id) : null
+  if (row.requirement_id && !req) throw new ProposalError('需求不存在', { statusCode: 404 })
+  const payload = parseJson(row.payload_json, {}) || {}
+  const project = req
+    ? getProject(req.project_id)
+    : (payload.projectId ? getProject(payload.projectId) : null)
+  if (req && !project) throw new ProposalError('项目不存在', { statusCode: 404 })
+  if (project && project.status === 'archived') {
+    throw new ProposalError('项目已归档，数据只读；请先恢复项目', { statusCode: 409, code: 'PROJECT_ARCHIVED' })
+  }
 
   const handler = handlers.get(row.action)
   if (!handler) {
     throw new ProposalError(`动作「${row.action}」尚未迁移到内核`, { statusCode: 501, code: 'ACTION_NOT_MIGRATED' })
   }
 
-  const payload = parseJson(row.payload_json, {}) || {}
   let result
   try {
     result = handler({ payload, req, project, user, role, proposal: proposalView(row) })
@@ -250,14 +255,14 @@ export function applyProposal({ proposalId, user, role }) {
 
   const decided = markProposal(proposalId, { status: 'applied', decidedBy: user.id, appliedAt: now(), diff: { result } })
   logEvent({
-    projectId: project.id,
-    requirementId: req.id,
+    projectId: project ? project.id : null,
+    requirementId: req ? req.id : null,
     type: 'proposal-apply',
     message: `确认提案：${row.action}`,
     payload: { action: row.action, proposalId, result },
     actorId: user.id,
   })
-  recordAudit({ user, projectId: project.id }, 'proposal.apply', 'proposal', proposalId,
+  recordAudit({ user, projectId: project ? project.id : null }, 'proposal.apply', 'proposal', proposalId,
     { status: 'pending' }, { status: 'applied', action: row.action, sessionId: row.session_id || null, callId: row.call_id || null })
   return { proposal: proposalView(decided), result }
 }
@@ -271,12 +276,22 @@ export function discardProposal({ proposalId, user, role }) {
   if (row.created_by && row.created_by !== user.id && role !== 'admin') {
     throw new ProposalError('只能放弃自己发起的提案', { statusCode: 403, code: 'PROPOSAL_FORBIDDEN' })
   }
-  const req = getRequirement(row.requirement_id)
+  const req = row.requirement_id ? getRequirement(row.requirement_id) : null
   const decided = markProposal(proposalId, { status: 'discarded', decidedBy: user.id })
   if (req) {
     logEvent({
       projectId: req.project_id,
       requirementId: req.id,
+      type: 'proposal-discard',
+      message: `放弃提案：${row.action}`,
+      payload: { action: row.action, proposalId },
+      actorId: user.id,
+    })
+  } else {
+    const payload = parseJson(row.payload_json, {}) || {}
+    logEvent({
+      projectId: payload.projectId || null,
+      requirementId: null,
       type: 'proposal-discard',
       message: `放弃提案：${row.action}`,
       payload: { action: row.action, proposalId },

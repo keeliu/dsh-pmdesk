@@ -21,4 +21,8 @@ export const ACTION_NAMES = [
   'advance_status',
   'schedule',
   'link_related',
+  'create_project',
+  'create_iteration',
+  'assign_iteration',
+  'export_deliverable',
 ]

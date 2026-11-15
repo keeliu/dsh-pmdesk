@@ -52,6 +52,83 @@ export function overview(projectId) {
     stalledItems: stalled.slice(0, 10),
     upcoming,
     weekly: weeklyReport(projectId),
+    dimensions: dimensions(projectId),
+  }
+}
+
+/**
+ * The four dimensions used by the PM console: project → iterations →
+ * requirements → deliverables. Everything is counted in SQL so the UI never
+ * derives business numbers on the client.
+ */
+export function dimensions(projectId) {
+  const requirements = all('SELECT id, status, priority_json, iteration_id FROM requirements WHERE project_id = ?', projectId)
+  const byStage = { clarify: 0, analysis: 0, review: 0, delivered: 0 }
+  const byPriority = { P0: 0, P1: 0, P2: 0, P3: 0 }
+  const plannedByIteration = {}
+  for (const row of requirements) {
+    if (row.status === '需求调研中' || row.status === '待需求分析') byStage.clarify += 1
+    else if (row.status === '需求分析中') byStage.analysis += 1
+    else if (row.status === '需求评审中') byStage.review += 1
+    else if (row.status !== '已丢弃') byStage.delivered += 1
+    const priority = parseJson(row.priority_json, {}) || {}
+    if (priority.grade && byPriority[priority.grade] !== undefined) byPriority[priority.grade] += 1
+    if (row.iteration_id) {
+      const days = Number(priority.estimateDays) || 0
+      plannedByIteration[row.iteration_id] = (plannedByIteration[row.iteration_id] || 0) + days
+    }
+  }
+  const iterations = all(
+    'SELECT id, name, status, capacity_days, end_date FROM iterations WHERE project_id = ? ORDER BY created_at DESC',
+    projectId,
+  ).map((row) => ({
+    id: row.id,
+    name: row.name,
+    status: row.status,
+    capacityDays: row.capacity_days,
+    endDate: row.end_date,
+    plannedDays: Math.round((plannedByIteration[row.id] || 0) * 10) / 10,
+    overCapacity: (plannedByIteration[row.id] || 0) > Number(row.capacity_days || 0),
+  }))
+  const pendingProposals = get(
+    `SELECT COUNT(*) AS c FROM proposals p JOIN requirements r ON r.id = p.requirement_id
+     WHERE p.status = 'pending' AND r.project_id = ?`,
+    projectId,
+  )
+  const deliverables = {
+    analysisVersions: get(
+      'SELECT COUNT(*) AS c FROM requirement_versions v JOIN requirements r ON r.id = v.requirement_id WHERE r.project_id = ?',
+      projectId,
+    ).c,
+    prototypes: get(
+      'SELECT COUNT(*) AS c FROM prototypes p JOIN requirements r ON r.id = p.requirement_id WHERE r.project_id = ?',
+      projectId,
+    ).c,
+    prototypePages: all(
+      'SELECT p.pages_json FROM prototypes p JOIN requirements r ON r.id = p.requirement_id WHERE r.project_id = ?',
+      projectId,
+    ).reduce((sum, row) => sum + (Array.isArray(parseJson(row.pages_json, [])) ? parseJson(row.pages_json, []).length : 0), 0),
+    specs: get(
+      'SELECT COUNT(*) AS c FROM specs s JOIN requirements r ON r.id = s.requirement_id WHERE r.project_id = ?',
+      projectId,
+    ).c,
+    flowcharts: get(
+      'SELECT COUNT(*) AS c FROM flowcharts f JOIN requirements r ON r.id = f.requirement_id WHERE r.project_id = ?',
+      projectId,
+    ).c,
+    exports: get('SELECT COUNT(*) AS c FROM exports WHERE project_id = ?', projectId).c,
+  }
+  return {
+    project: { requirements: requirements.length },
+    iterations: {
+      total: iterations.length,
+      planning: iterations.filter((item) => item.status === 'planning').length,
+      released: iterations.filter((item) => item.status === 'released').length,
+      overCapacity: iterations.filter((item) => item.overCapacity).length,
+      recent: iterations.slice(0, 5),
+    },
+    requirements: { byStage, byPriority, pendingProposals: pendingProposals.c },
+    deliverables,
   }
 }
 
@@ -322,6 +399,7 @@ export function iterationDetail(iterationId) {
     iteration: {
       id: iteration.id,
       projectId: iteration.project_id,
+      code: iteration.code,
       name: iteration.name,
       goal: iteration.goal || '',
       startDate: iteration.start_date,
@@ -332,7 +410,7 @@ export function iterationDetail(iterationId) {
     requirements: requirements.map((row) => ({ id: row.id, code: row.code, title: row.title, status: row.status })),
     plannedDays: planned,
     remainingDays: Math.max(capacity - planned, 0),
-    overCapacity: capacity > 0 && planned > capacity,
+    overCapacity: planned > capacity,
     blockers,
   }
 }
@@ -341,13 +419,16 @@ export function releaseIteration(iterationId, actor) {
   const detail = iterationDetail(iterationId)
   requireAction(actor.role, 'iteration.publish')
   if (detail.iteration.status === 'released') throw new ViewError('迭代已发布，不能再修改', 409, 'ITERATION_RELEASED')
+  if (!detail.requirements.length) {
+    throw new ViewError('迭代还没有需求，不能发布', 409, 'ITERATION_EMPTY')
+  }
   if (detail.overCapacity) {
     throw new ViewError(`计划 ${detail.plannedDays} 人日超出容量 ${detail.iteration.capacityDays} 人日，不能发布`, 409, 'ITERATION_OVER_CAPACITY')
   }
   if (detail.blockers.length) {
     throw new ViewError(`迭代内有 ${detail.blockers.length} 条需求已关闭或丢弃，请先移出`, 409, 'ITERATION_BLOCKERS', { blockers: detail.blockers })
   }
-  run("UPDATE iterations SET status='released' WHERE id=?", iterationId)
+  run("UPDATE iterations SET status='released', released_at=?, updated_at=? WHERE id=?", now(), now(), iterationId)
   logEvent({ projectId: detail.iteration.projectId, type: 'iteration-release', message: `发布迭代 ${detail.iteration.name}`, actorId: actor.id, payload: { iterationId } })
   recordAudit({ projectId: detail.iteration.projectId, user: actor }, 'iteration.release', 'iteration', iterationId, 'planning', 'released')
   return { iterationId, status: 'released', plannedDays: detail.plannedDays }
