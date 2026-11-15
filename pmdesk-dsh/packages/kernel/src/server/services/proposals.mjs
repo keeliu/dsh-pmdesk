@@ -20,6 +20,7 @@ import {
 import { normalizeRequester, requesterIssues } from './requester.mjs'
 import { confirmRequirement } from './confirm-core.mjs'
 import { transitionRequirement } from './status.mjs'
+import { syncRequirementOutputs } from './outputs.mjs'
 
 export { ACTION_NAMES } from './actions-list.mjs'
 import { ACTION_NAMES } from './actions-list.mjs'
@@ -254,6 +255,21 @@ export function applyProposal({ proposalId, user, role }) {
   }
 
   const decided = markProposal(proposalId, { status: 'applied', decidedBy: user.id, appliedAt: now(), diff: { result } })
+  // Artifacts must exist on disk to be previewable from the DSH Sidebar: writing them
+  // here keeps every write path (page, tool, agent) producing the same files.
+  if (req) {
+    try {
+      syncRequirementOutputs(req.id)
+    } catch (error) {
+      // A preview file failing must never fail the confirmed write.
+      logEvent({
+        projectId: project ? project.id : null,
+        requirementId: req.id,
+        type: 'output-sync-failed',
+        message: `产物落盘失败：${error && error.message ? error.message : error}`,
+      })
+    }
+  }
   logEvent({
     projectId: project ? project.id : null,
     requirementId: req ? req.id : null,

@@ -528,6 +528,21 @@ CREATE TABLE IF NOT EXISTS legacy_chat (
   proposal_id TEXT,
   created_at TEXT
 );
+CREATE TABLE IF NOT EXISTS output_files (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  requirement_id TEXT,
+  kind TEXT NOT NULL,
+  ref_id TEXT NOT NULL,
+  version INTEGER,
+  label TEXT,
+  rel_path TEXT NOT NULL,
+  abs_path TEXT NOT NULL,
+  session_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS output_files_ref ON output_files (kind, ref_id, rel_path);
 `
 
 db.exec(KERNEL_TABLES)

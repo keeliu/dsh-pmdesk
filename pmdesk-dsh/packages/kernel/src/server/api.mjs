@@ -73,6 +73,7 @@ import {
 } from './services/skills.mjs'
 import { ACTION_NAMES, applyProposal, discardProposal, registeredActions } from './services/proposals.mjs'
 import { renderPrototypePage } from './services/prototype-html.mjs'
+import { listOutputs, listProjectOutputs, syncRequirementOutputs } from './services/outputs.mjs'
 // Importing the module registers the remaining closed-list handlers.
 import './services/actions.mjs'
 import { nextStatuses, gateIssues } from './services/status.mjs'
@@ -180,6 +181,7 @@ function requirementDossier(id, role) {
     milestones: detail.milestones,
     events: detail.events,
     proposals: detail.proposals,
+    outputs: detail.outputs,
   }
 }
 
@@ -279,6 +281,7 @@ function requirementDetail(id, role) {
     changes,
     relations,
     iter: requirement.iteration_id || null,
+    outputs: listOutputs(id),
   }
 }
 
@@ -440,6 +443,10 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
 
       if (parts[2] === 'cost' && method === 'GET') {
         return ok({ cost: projectCost(project.id), sessions: listSessions(project.id) })
+      }
+
+      if (parts[2] === 'outputs' && method === 'GET') {
+        return ok({ outputs: listProjectOutputs(project.id) })
       }
 
       if (parts[2] === 'overview' && method === 'GET') {
@@ -616,6 +623,15 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       }
       if (method === 'GET' && parts[2] === 'events') {
         return ok({ events: viewEvents(requirement.id) })
+      }
+      if (parts[2] === 'outputs') {
+        if (method === 'GET' && parts.length === 3) {
+          return ok({ outputs: listOutputs(requirement.id), sessionId: sessionIdOf(requirement.id) })
+        }
+        if (method === 'POST' && parts[3] === 'sync') {
+          const outputs = syncRequirementOutputs(requirement.id)
+          return ok({ outputs, sessionId: sessionIdOf(requirement.id) })
+        }
       }
       if (method === 'GET' && parts[2] === 'proposals') {
         return ok({ proposals: all('SELECT * FROM proposals WHERE requirement_id = ? ORDER BY created_at DESC LIMIT 50', requirement.id).map(proposalView) })

@@ -396,6 +396,15 @@ record('unsupported export formats are refused', badFormat.status === 400, `stat
 const guestExport = await call('POST', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/export`, { format: 'json' }, 'guest')
 record('guests cannot export deliverables', guestExport.status === 403, `status=${guestExport.status}`)
 
+const syncedOutputs = await call('POST', `/requirements/${freshRequirementId}/outputs/sync`, {})
+const outputRows = syncedOutputs.body?.outputs || []
+record('artifacts are materialized as real files', syncedOutputs.status === 200 && outputRows.length >= 1, `files=${outputRows.length}`)
+const analysisFile = outputRows.find((item) => item.kind === 'analysis')
+record('the analysis markdown lands under outputs/analysis', Boolean(analysisFile && /^outputs\/analysis\//.test(analysisFile.relPath)), `path=${text(analysisFile?.relPath)}`)
+record('every artifact row carries the workspace path used by the sidebar', outputRows.every((item) => item.relPath && item.absPath), `files=${outputRows.length}`)
+const projectOutputs = await call('GET', `/projects/${newProjectId}/outputs`)
+record('the project lists every artifact file', projectOutputs.status === 200 && (projectOutputs.body?.outputs || []).length >= outputRows.length, `files=${(projectOutputs.body?.outputs || []).length}`)
+
 if (fs.existsSync(SEED_ZIP)) {
   const importedPack = await call('POST', '/skills/import', { fileName: path.basename(SEED_ZIP), base64: fs.readFileSync(SEED_ZIP).toString('base64') })
   record('the seed skill pack imports', importedPack.status === 201 && (importedPack.body?.skills || []).length === 13, `status=${importedPack.status} skills=${(importedPack.body?.skills || []).length}`)

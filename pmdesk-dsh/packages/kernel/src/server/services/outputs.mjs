@@ -1,0 +1,205 @@
+// Materialize requirement artifacts as real files inside the Session workspace.
+//
+// Why: the DSH right Sidebar previews files by `dsh-resource://file/session/<sid>/<path>`
+// addresses, and the Host reads them through the Session's workspace root. So every
+// HTML/Markdown artifact we want previewable must exist on disk, under the directory we
+// handed the Agent as its cwd (`<dataRoot>/projects/<projectId>`), with a
+// workspace-relative path we can turn into an address.
+import fs from 'node:fs'
+import path from 'node:path'
+import { all, dataRoot, get, now, run, uid } from '../db.mjs'
+import { renderPrototypePage } from './prototype-html.mjs'
+
+/** The workspace root this project's Sessions run in; outputs/ lives under it. */
+export function projectWorkspace(projectId) {
+  return path.join(dataRoot, 'projects', String(projectId))
+}
+
+/** Filesystem-safe single path segment. */
+function safeName(value, fallback) {
+  const cleaned = String(value == null ? '' : value)
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 80)
+  return cleaned || fallback
+}
+
+function writeFile(absPath, content) {
+  fs.mkdirSync(path.dirname(absPath), { recursive: true })
+  fs.writeFileSync(absPath, content, 'utf8')
+}
+
+/**
+ * Write one artifact file and record it. Same (kind, refId, relPath) updates in place so
+ * regenerating a version does not pile up duplicate rows.
+ */
+export function writeOutput({ projectId, requirementId, kind, refId, version, label, relPath, content }) {
+  const root = projectWorkspace(projectId)
+  const absPath = path.join(root, relPath.split('/').join(path.sep))
+  writeFile(absPath, content)
+  const at = now()
+  const existing = get('SELECT * FROM output_files WHERE kind = ? AND ref_id = ? AND rel_path = ?', kind, String(refId), relPath)
+  if (existing) {
+    run('UPDATE output_files SET updated_at = ?, abs_path = ?, label = ?, version = ?, requirement_id = ? WHERE id = ?',
+      at, absPath, label || '', version == null ? null : Number(version), requirementId || null, existing.id)
+    return { id: existing.id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version) }
+  }
+  const id = uid('OUT-')
+  run('INSERT INTO output_files (id, project_id, requirement_id, kind, ref_id, version, label, rel_path, abs_path, session_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+    id, projectId, requirementId || null, kind, String(refId), version == null ? null : Number(version), label || '', relPath, absPath, null, at, at)
+  return { id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version) }
+}
+
+/** Everything recorded for one requirement, newest first. */
+export function listOutputs(requirementId) {
+  return all('SELECT * FROM output_files WHERE requirement_id = ? ORDER BY updated_at DESC', requirementId).map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    label: row.label,
+    relPath: row.rel_path,
+    absPath: row.abs_path,
+    version: row.version,
+    updatedAt: row.updated_at,
+  }))
+}
+
+/** Everything recorded for one project, newest first (Knowledge / 输出物 views). */
+export function listProjectOutputs(projectId) {
+  return all(
+    `SELECT o.*, r.code AS req_code, r.title AS req_title, s.session_id AS bound_session
+       FROM output_files o
+       LEFT JOIN requirements r ON r.id = o.requirement_id
+       LEFT JOIN requirement_sessions s ON s.requirement_id = o.requirement_id
+      WHERE o.project_id = ?
+      ORDER BY o.updated_at DESC
+      LIMIT 200`,
+    projectId,
+  ).map((row) => ({
+    id: row.id,
+    requirementId: row.requirement_id,
+    code: row.req_code || null,
+    title: row.req_title || null,
+    kind: row.kind,
+    label: row.label,
+    relPath: row.rel_path,
+    absPath: row.abs_path,
+    version: row.version,
+    sessionId: row.bound_session || null,
+    updatedAt: row.updated_at,
+  }))
+}
+
+function bullet(value) {
+  return typeof value === 'string' ? value : ''
+}
+
+/** A readable Markdown rendering of one analysis version (the PRD text the chat produced). */
+export function analysisMarkdown(requirement, version, analysis) {
+  const data = analysis && typeof analysis === 'object' ? analysis : {}
+  const lines = []
+  lines.push('# ' + (requirement.code ? requirement.code + ' ' : '') + (requirement.title || '未命名需求'))
+  lines.push('')
+  lines.push('> 需求分析 v' + version + ' · 由 pmdesk 生成')
+  lines.push('')
+  const sections = [
+    ['业务描述', [bullet(data.description)]],
+    ['业务流程', Array.isArray(data.flows) ? data.flows.map((f) => '- ' + (typeof f === 'string' ? f : f.name || f.title || '')) : []],
+    ['功能清单', Array.isArray(data.functions) ? data.functions.map((f) => '- ' + (typeof f === 'string' ? f : f.name || f.title || '')) : []],
+    ['业务规则', Array.isArray(data.rules) ? data.rules.map((r) => '- ' + (typeof r === 'string' ? r : r.name || r.title || r.rule || '')) : []],
+    ['支撑功能', Array.isArray(data.supportFunctions) ? data.supportFunctions.map((f) => '- ' + (typeof f === 'string' ? f : f.name || '')) : []],
+    ['集成与接口', [bullet(data.integration)]],
+    ['验收口径', [bullet(data.acceptance)]],
+  ]
+  for (const [title, body] of sections) {
+    const content = body.filter((line) => line && line.trim() && line.trim() !== '- ')
+    if (!content.length) continue
+    lines.push('## ' + title)
+    lines.push('')
+    for (const line of content) lines.push(line)
+    lines.push('')
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Regenerate every artifact file for one requirement.
+ * Idempotent: the same versions rewrite the same paths.
+ */
+export function syncRequirementOutputs(requirementId) {
+  const requirement = get('SELECT * FROM requirements WHERE id = ?', requirementId)
+  if (!requirement) return []
+  const projectId = requirement.project_id
+  const code = requirement.code || requirement.id
+  for (const row of all('SELECT * FROM requirement_versions WHERE requirement_id = ? ORDER BY version', requirementId)) {
+    const analysis = row.analysis_json ? JSON.parse(row.analysis_json) : {}
+    writeOutput({
+      projectId,
+      requirementId,
+      kind: 'analysis',
+      refId: row.id,
+      version: row.version,
+      label: '需求分析 v' + row.version,
+      relPath: 'outputs/analysis/v' + row.version + '/' + safeName(code, requirementId) + '-需求分析-v' + row.version + '.md',
+      content: analysisMarkdown(requirement, row.version, analysis),
+    })
+  }
+  for (const row of all('SELECT * FROM specs WHERE requirement_id = ? ORDER BY version', requirementId)) {
+    if (row.html) {
+      writeOutput({
+        projectId,
+        requirementId,
+        kind: 'spec',
+        refId: row.id + ':html',
+        version: row.version,
+        label: '需求分析说明书 v' + row.version,
+        relPath: 'outputs/spec/v' + row.version + '/' + safeName(code, requirementId) + '-说明书-v' + row.version + '.html',
+        content: row.html,
+      })
+    }
+    if (row.markdown) {
+      writeOutput({
+        projectId,
+        requirementId,
+        kind: 'spec-md',
+        refId: row.id + ':md',
+        version: row.version,
+        label: '需求分析说明书 v' + row.version + '（Markdown）',
+        relPath: 'outputs/spec/v' + row.version + '/' + safeName(code, requirementId) + '-说明书-v' + row.version + '.md',
+        content: row.markdown,
+      })
+    }
+  }
+  for (const row of all('SELECT * FROM prototypes WHERE requirement_id = ? ORDER BY version', requirementId)) {
+    const pages = row.pages_json ? JSON.parse(row.pages_json) : []
+    pages.forEach((page, index) => {
+      const rendered = renderPrototypePage({ pages }, index)
+      if (!rendered || rendered.status !== 200 || !rendered.body) return
+      writeOutput({
+        projectId,
+        requirementId,
+        kind: 'prototype',
+        refId: row.id + ':' + index,
+        version: row.version,
+        label: '界面原型 v' + row.version + ' · ' + (page.name || '页面 ' + (index + 1)),
+        relPath: 'outputs/prototype/v' + row.version + '/p' + (index + 1) + '-' + safeName(page.name, 'page') + '.html',
+        content: rendered.body,
+      })
+    })
+  }
+  for (const row of all('SELECT * FROM flowcharts WHERE requirement_id = ?', requirementId)) {
+    if (!row.html) continue
+    writeOutput({
+      projectId,
+      requirementId,
+      kind: 'flowchart',
+      refId: row.id,
+      version: null,
+      label: '流程图 · ' + (row.renderer || 'html'),
+      relPath: 'outputs/flowchart/' + safeName(row.id, 'flowchart') + '.html',
+      content: row.html,
+    })
+  }
+  return listOutputs(requirementId)
+}

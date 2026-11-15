@@ -28,6 +28,49 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Right-Sidebar controller (client service `sidebarRight`, provided by
+     * `@deepseek-ai/dsh-client-ui-sidebar-right`). Resolved once in apply();
+     * `openResource` is what turns a file address into a preview tab.
+     */
+    let sidebarRight = null
+    function resolveSidebarRight(ctx) {
+      if (sidebarRight) return sidebarRight
+      try {
+        sidebarRight = ctx.sidebarRight || ctx.get('sidebarRight') || null
+      } catch (error) {
+        sidebarRight = null
+      }
+      return sidebarRight
+    }
+
+    /**
+     * Build `dsh-resource://file/session/<sessionId>/<path>` exactly as the Host
+     * parses it (`dsh-util-workspace-path`): every segment component-encoded, `:`
+     * kept literal for drive letters, backslashes normalized.
+     */
+    function sessionFileAddress(sessionId, relPath) {
+      const encode = (segment) => encodeURIComponent(segment).replace(/%3A/gi, ':')
+      const normalized = String(relPath == null ? '' : relPath).replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+      const path = normalized.split('/').map(encode).join('/')
+      return 'dsh-resource://file/session/' + encode(String(sessionId || '')) + '/' + path
+    }
+
+    /**
+     * Open one artifact file in the DSH right Sidebar. Returns false when the
+     * service is unavailable or no tab type claims the address, so callers can
+     * fall back to the inline preview instead of failing the click.
+     */
+    function openInSidebar(sessionId, relPath) {
+      if (!sidebarRight || !sessionId || !relPath) return false
+      try {
+        sidebarRight.openResource(sessionFileAddress(sessionId, relPath))
+        return true
+      } catch (error) {
+        return false
+      }
+    }
+
+    /**
      * Two palettes lifted from the reference screenshots: warm near-white
      * canvas with near-black ink, and its dark counterpart. The active one
      * follows the theme the user picks in DSH (`theme` service), not the OS.
@@ -894,11 +937,13 @@ window.__ModuleLoader__.load({
 
     function KnowledgePanel({ projectId }) {
       const data = useApi(projectId ? '/projects/' + projectId + '/knowledge' : '')
+      const files = useApi(projectId ? '/projects/' + projectId + '/outputs' : '')
       const [preview, setPreview] = useState(null)
       const [error, setError] = useState('')
       if (data.error) return h(Notice, { text: data.error, tone: 'error' })
       if (!data.data) return h('div', { style: { color: C.sub } }, '加载中…')
       const view = data.data
+      const outputs = (files.data && files.data.outputs) || []
       async function openSpec(item) {
         setError('')
         try {
@@ -909,9 +954,15 @@ window.__ModuleLoader__.load({
           setError(err.message)
         }
       }
+      function openFile(item) {
+        setError('')
+        if (!openInSidebar(item.sessionId, item.relPath)) {
+          setError(item.sessionId ? '侧栏没有接受这个文件地址：' + item.relPath : '该需求的会话还没建立，先在需求管理里打开一次会话')
+        }
+      }
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, [
         h('div', { key: 'counts', style: { fontSize: 12, color: C.sub } },
-          '原型 ' + view.counts.prototype + ' · 说明书 ' + view.counts.spec + ' · 流程图 ' + view.counts.flowchart),
+          '原型 ' + view.counts.prototype + ' · 说明书 ' + view.counts.spec + ' · 流程图 ' + view.counts.flowchart + ' · 产物文件 ' + outputs.length),
         error ? h(Notice, { key: 'e', text: error, tone: 'error' }) : null,
         h('div', { key: 'items', style: { display: 'flex', flexDirection: 'column', gap: 4 } }, view.items.map((item) =>
           h('div', { key: item.id, style: { fontSize: 12, display: 'flex', gap: 8, alignItems: 'center' } }, [
@@ -921,6 +972,18 @@ window.__ModuleLoader__.load({
             item.kind === 'spec' ? h(Btn, { key: 'v', onClick: () => openSpec(item) }, '预览') : null,
           ]),
         )),
+        h(Section, { key: 'files', title: '产物文件（DSH 侧栏预览）' }, [
+          outputs.length
+            ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 4 } }, outputs.map((item) =>
+                h('div', { key: item.id, style: { fontSize: 12, display: 'flex', gap: 8, alignItems: 'center' } }, [
+                  h(Chip, { key: 'k', tone: C.idle }, item.kind),
+                  h('code', { key: 'c', style: { color: C.sub } }, item.code || '未编号'),
+                  h('span', { key: 't', style: { flex: 1 } }, item.label || item.relPath),
+                  h(Btn, { key: 'v', small: true, onClick: () => openFile(item) }, '侧栏预览'),
+                ]),
+              ))
+            : h(Empty, { key: 'e', text: '还没有产物文件。生成分析、原型或说明书后会自动落盘。' }),
+        ]),
         preview
           ? h('div', { key: 'preview', style: Object.assign({}, card, { maxHeight: 520, overflow: 'auto' }) }, [
               h('div', { key: 'h', style: { display: 'flex', justifyContent: 'space-between' } }, [
@@ -998,6 +1061,58 @@ window.__ModuleLoader__.load({
               : null,
           ])),
         ),
+      ])
+    }
+
+    /**
+     * Artifact files materialized under the Session workspace, opened through
+     * the DSH right Sidebar. This is the preview path that survives reloads and
+     * does not depend on our own HTTP route being reachable from the WebView.
+     */
+    function OutputsCard({ detail, onError, compact }) {
+      const [busy, setBusy] = useState('')
+      const [local, setLocal] = useState(null)
+      const requirementId = detail && detail.requirement ? detail.requirement.id : ''
+      const outputs = (local && local.outputs) || (detail && detail.outputs) || []
+      const sessionId = (local && local.sessionId) || (detail && detail.sessionId) || ''
+
+      async function sync() {
+        if (!requirementId) return
+        setBusy('sync')
+        try {
+          const body = await api('/requirements/' + requirementId + '/outputs/sync', { method: 'POST', body: {} })
+          setLocal(body)
+        } catch (error) {
+          onError(error.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      function preview(item) {
+        if (openInSidebar(sessionId, item.relPath)) return
+        if (!sidebarRight) {
+          onError('侧栏预览不可用：没有拿到 DSH 的 sidebarRight 服务')
+          return
+        }
+        onError('侧栏没有接受这个文件地址：' + item.relPath)
+      }
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+        h('div', { key: 'head', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
+          h('span', { key: 'n', style: { fontSize: 12, color: C.sub } }, '产物文件 ' + outputs.length + ' 个 · 存放在会话工作区'),
+          h('span', { key: 's', style: { fontSize: 11, color: sessionId ? C.ok : C.warn } }, sessionId ? '会话已绑定' : '未绑定会话，无法预览'),
+          h(Btn, { key: 'sync', small: true, busy: busy === 'sync', onClick: sync }, '同步产物文件'),
+        ]),
+        outputs.length
+          ? h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+              outputs.map((item) => h('div', { key: item.id, style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
+                h(Chip, { key: 'k', tone: C.idle }, item.kind),
+                h('span', { key: 'l', style: { fontSize: 12, flex: 1, minWidth: 160 } }, item.label || item.relPath),
+                compact ? null : h('span', { key: 'p', style: { fontSize: 11, color: C.sub } }, item.relPath),
+                h(Btn, { key: 'v', small: true, onClick: () => preview(item) }, '侧栏预览'),
+              ])))
+          : h(Empty, { key: 'e', text: '还没有产物文件。生成分析、原型或说明书后会自动落盘。' }),
       ])
     }
 
@@ -1668,6 +1783,13 @@ window.__ModuleLoader__.load({
                         ]),
                         h(Section, { key: 'stage-progress', title: '产物与进展' }, [
                           h(StageProgress, { key: 'sp', detail: data }),
+                        ]),
+                        h(Section, { key: 'outputs', title: '产物文件（DSH 侧栏预览）' }, [
+                          h(OutputsCard, {
+                            key: 'out',
+                            detail: data,
+                            onError: (message) => setNotice({ text: message, tone: 'error' }),
+                          }),
                         ]),
                         h(Section, { key: 'artifacts', title: '操作（优先级 / 说明书 / 评审 / 变更）' }, [
                           h(Artifacts, {
@@ -3059,6 +3181,15 @@ window.__ModuleLoader__.load({
                 ])))
             : h(Empty, { key: 'e', text: '还没有界面原型' }),
         ]),
+        h('div', { key: 'files', style: card }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '产物文件（DSH 侧栏预览）'),
+          h(OutputsCard, {
+            key: 'o',
+            detail: d,
+            compact: false,
+            onError: (message) => setPreview({ label: '侧栏预览', html: '<p>' + message + '</p>' }),
+          }),
+        ]),
         h('div', { key: 'log', style: card }, [
           h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '操作日志（' + (d.events || []).length + '）'),
           h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: T.font.small } },
@@ -3364,6 +3495,7 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx) {
         host = ctx
+        resolveSidebarRight(ctx)
 
         // Follow the theme the user picks in DSH (`theme` service; the same
         // idiom dshmarket uses). Optional: without it the light palette stays.
