@@ -1990,8 +1990,9 @@ window.__ModuleLoader__.load({
           key: 'root',
           style: {
             height: '100%',
-            minHeight: 520,
+            minHeight: 0,
             minWidth: 0,
+            boxSizing: 'border-box',
             overflow: 'hidden',
             display: 'flex',
             flexDirection: 'column',
@@ -3601,6 +3602,35 @@ window.__ModuleLoader__.load({
       const [menu, setMenu] = useState(false)
       const [notice, setNotice] = useState(null)
       const [tick, setTick] = useState(0)
+      const rootRef = useRef(null)
+      const [fitHeight, setFitHeight] = useState(0)
+
+      // The Host panel that owns `main[pmdesk]` has an auto-height wrapper, so a
+      // percentage height resolves to "auto" and nothing below can pin the header.
+      // Measure the viewport instead: the panel starts at the root's top offset and
+      // must end at the window bottom.
+      useEffect(() => {
+        let frame = 0
+        const measure = () => {
+          const el = rootRef.current
+          if (!el) return
+          const top = el.getBoundingClientRect().top
+          const next = Math.max(360, Math.round(window.innerHeight - top))
+          setFitHeight((previous) => (Math.abs(previous - next) > 1 ? next : previous))
+        }
+        const schedule = () => {
+          cancelAnimationFrame(frame)
+          frame = requestAnimationFrame(measure)
+        }
+        schedule()
+        window.addEventListener('resize', schedule)
+        const timer = setTimeout(schedule, 120)
+        return () => {
+          cancelAnimationFrame(frame)
+          clearTimeout(timer)
+          window.removeEventListener('resize', schedule)
+        }
+      }, [])
       useEffect(() => { setActRole(role) }, [role])
       useEffect(() => {
         if (!projectId && projects.data && projects.data.projects.length) setProjectId(projects.data.projects[0].id)
@@ -3683,7 +3713,8 @@ window.__ModuleLoader__.load({
               projectId && !showProjects ? listBody : null,
             ])
 
-      return h('div', { style: { height: '100%', display: 'flex', flexDirection: 'column', background: C.bg, color: C.text, fontSize: T.font.body } }, [
+      const bodyHidden = Boolean(view && view.mode === 'manage')
+      return h('div', { ref: rootRef, style: { height: fitHeight || '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: C.bg, color: C.text, fontSize: T.font.body } }, [
         h('header', {
           key: 'head',
           style: {
@@ -3788,10 +3819,12 @@ window.__ModuleLoader__.load({
               : null,
           ]),
         ]),
-        h('div', { key: 'body', style: Object.assign({ flex: 1, minHeight: 0, overflow: 'auto', background: C.bg }, dotGrid()) }, [
+        h('div', { key: 'body', style: Object.assign({ flex: 1, minHeight: 0, overflow: bodyHidden ? 'hidden' : 'auto', background: C.bg }, bodyHidden ? {} : dotGrid()) }, [
           h('div', {
             key: 'inner',
-            style: { maxWidth: T.contentMax, margin: '0 auto', padding: T.space.page, display: 'flex', flexDirection: 'column', gap: T.space.lg },
+            style: bodyHidden
+              ? { width: '100%', maxWidth: T.contentMax, margin: '0 auto', height: '100%', minHeight: 0, boxSizing: 'border-box', padding: 16, display: 'flex', flexDirection: 'column', overflow: 'hidden' }
+              : { maxWidth: T.contentMax, margin: '0 auto', padding: T.space.page, display: 'flex', flexDirection: 'column', gap: T.space.lg },
           }, [
             notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
             !projectId && !showProjects ? h(Empty, { key: 'e', text: '先选择一个项目，或点「＋ 新建项目」创建一个。' }) : null,
