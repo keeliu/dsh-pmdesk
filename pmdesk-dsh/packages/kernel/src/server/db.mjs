@@ -548,6 +548,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS output_files_ref ON output_files (kind, ref_id
 db.exec(KERNEL_TABLES)
 
 const KERNEL_COLUMNS = [
+  ['output_files', 'edited_at', 'TEXT'],
+  ['output_files', 'edited_by', 'TEXT'],
   ['proposals', 'session_id', 'TEXT'],
   ['proposals', 'call_id', 'TEXT'],
   ['proposals', 'source', "TEXT DEFAULT 'page'"],

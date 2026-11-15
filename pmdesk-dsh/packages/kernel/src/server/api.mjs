@@ -4,8 +4,8 @@
  * The DSH host bundle only adapts Node's `IncomingMessage` to this shape, so
  * every route stays testable with `node --test` and no sockets.
  */
-import { get, all, dataRoot } from './db.mjs'
-import { STAGES, EXCEPTION_STATES, STATES, TRANSITIONS, can, statusLabel, ROLE_ACTIONS } from './core.mjs'
+import { get, all, dataRoot, logEvent } from './db.mjs'
+import { STAGES, EXCEPTION_STATES, STATES, TRANSITIONS, can, statusLabel, ROLE_ACTIONS, recordAudit } from './core.mjs'
 import {
   CLARIFY_LABELS,
   gapsOf,
@@ -73,7 +73,7 @@ import {
 } from './services/skills.mjs'
 import { ACTION_NAMES, applyProposal, discardProposal, registeredActions } from './services/proposals.mjs'
 import { renderPrototypePage } from './services/prototype-html.mjs'
-import { listOutputs, listProjectOutputs, syncRequirementOutputs } from './services/outputs.mjs'
+import { listOutputs, listProjectOutputs, syncRequirementOutputs, readOutput, saveOutput, getOutput } from './services/outputs.mjs'
 // Importing the module registers the remaining closed-list handlers.
 import './services/actions.mjs'
 import { nextStatuses, gateIssues } from './services/status.mjs'
@@ -773,6 +773,40 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
 
     if (parts[0] === 'changes' && parts.length === 3 && parts[2] === 'handle' && method === 'POST') {
       return ok(changeHandle(parts[1], body, actor))
+    }
+
+    if (parts[0] === 'outputs' && parts.length === 2) {
+      const row = getOutput(parts[1])
+      if (!row) return fail(404, '产物文件不存在', { code: 'OUTPUT_MISSING' })
+      if (method === 'GET') {
+        const doc = readOutput(row.id)
+        if (!doc) return fail(404, '产物文件不存在', { code: 'OUTPUT_MISSING' })
+        return ok({ output: doc })
+      }
+      if (method === 'PUT' || method === 'PATCH') {
+        if (actor.role !== 'pm' && actor.role !== 'admin') {
+          return fail(403, '当前角色无权修改产物文件', { code: 'OUTPUT_FORBIDDEN' })
+        }
+        const result = saveOutput(row.id, body && body.content, actor)
+        if (!result.ok) return fail(result.code === 'OUTPUT_READONLY' ? 400 : 400, result.message, { code: result.code })
+        logEvent({
+          projectId: row.project_id,
+          requirementId: row.requirement_id || undefined,
+          type: 'output-edit',
+          message: '手动编辑产物：' + (row.label || row.rel_path),
+          payload: { outputId: row.id, relPath: row.rel_path, bytes: Buffer.byteLength(String(body.content || ''), 'utf8') },
+          actorId: actor.id,
+        })
+        recordAudit(
+          { projectId: row.project_id, user: actor },
+          'output.edit',
+          'output',
+          row.id,
+          { updatedAt: row.updated_at, bytes: null },
+          { updatedAt: result.output.updatedAt, bytes: Buffer.byteLength(String(body.content || ''), 'utf8') },
+        )
+        return ok({ output: result.output })
+      }
     }
 
     if (parts[0] === 'proposals' && parts.length === 3) {

@@ -1,4 +1,4 @@
-﻿import test from 'node:test'
+import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -147,4 +147,72 @@ test('an unknown requirement has nothing to sync', async () => {
   assert.deepEqual(outputs.syncRequirementOutputs('R-missing'), [])
   const missing = await api.handleApi({ method: 'GET', pathname: 'requirements/R-missing/outputs', query: {}, body: null, role: 'pm' })
   assert.equal(missing.status, 404)
+})
+
+function fileOf(kind) {
+  return outputs.listOutputs(requirement.id).find((item) => item.kind === kind)
+}
+
+test('the markdown artifact can be read back verbatim', async () => {
+  const file = fileOf('analysis')
+  const read = await api.handleApi({ method: 'GET', pathname: 'outputs/' + file.id, query: {}, body: null, role: 'pm' })
+  assert.equal(read.status, 200)
+  assert.equal(read.body.output.editable, true)
+  assert.match(read.body.output.content, /^# REQ-WP-0001 客户资料导出/)
+  assert.equal(read.body.output.relPath, file.relPath)
+})
+
+test('html artifacts are readable but not editable', async () => {
+  const file = fileOf('spec')
+  const read = await api.handleApi({ method: 'GET', pathname: 'outputs/' + file.id, query: {}, body: null, role: 'pm' })
+  assert.equal(read.status, 200)
+  assert.equal(read.body.output.editable, false)
+
+  const write = await api.handleApi({ method: 'PUT', pathname: 'outputs/' + file.id, query: {}, body: { content: '<html></html>' }, role: 'pm' })
+  assert.equal(write.status, 400)
+  assert.equal(write.body.code, 'OUTPUT_READONLY')
+})
+
+test('saving a markdown edit rewrites the file and records an event and an audit', async () => {
+  const file = fileOf('analysis')
+  const next = '# REQ-WP-0001 客户资料导出\n\n## 业务规则\n\n- 手工补充：仅导出本部门数据\n'
+  const saved = await api.handleApi({ method: 'PUT', pathname: 'outputs/' + file.id, query: {}, body: { content: next }, role: 'pm' })
+  assert.equal(saved.status, 200)
+  assert.equal(saved.body.output.edited, true)
+
+  assert.equal(fs.readFileSync(file.absPath, 'utf8'), next)
+  const event = store.get("SELECT * FROM events WHERE type = 'output-edit' ORDER BY rowid DESC LIMIT 1")
+  assert.ok(event)
+  assert.equal(event.requirement_id, requirement.id)
+  const audit = store.get("SELECT * FROM audits WHERE action = 'output.edit' ORDER BY rowid DESC LIMIT 1")
+  assert.ok(audit)
+  assert.equal(audit.object_id, file.id)
+})
+
+test('editing requires the pm or admin role', async () => {
+  const file = fileOf('analysis')
+  const denied = await api.handleApi({ method: 'PUT', pathname: 'outputs/' + file.id, query: {}, body: { content: '# x' }, role: 'developer' })
+  assert.equal(denied.status, 403)
+  assert.equal(denied.body.code, 'OUTPUT_FORBIDDEN')
+
+  const admin = await api.handleApi({ method: 'PUT', pathname: 'outputs/' + file.id, query: {}, body: { content: '# x' }, role: 'admin' })
+  assert.equal(admin.status, 200)
+  assert.equal(admin.body.output.edited, true)
+})
+
+test('the edited flag survives a resync of the same version', async () => {
+  const file = fileOf('analysis')
+  outputs.syncRequirementOutputs(requirement.id)
+  const after = outputs.listOutputs(requirement.id).find((item) => item.id === file.id)
+  assert.equal(after.edited, true)
+  const read = await api.handleApi({ method: 'GET', pathname: 'outputs/' + after.id, query: {}, body: null, role: 'pm' })
+  assert.match(read.body.output.content, /^# REQ-WP-0001/)
+})
+
+test('oversized documents are refused', async () => {
+  const file = fileOf('analysis')
+  const huge = 'x'.repeat(513 * 1024)
+  const refused = await api.handleApi({ method: 'PUT', pathname: 'outputs/' + file.id, query: {}, body: { content: huge }, role: 'pm' })
+  assert.equal(refused.status, 400)
+  assert.equal(refused.body.code, 'OUTPUT_TOO_LARGE')
 })

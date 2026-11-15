@@ -70,6 +70,139 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /* ---- split pane ------------------------------------------------------ */
+
+    const SPLIT_DEFAULT = 380
+    const SPLIT_MIN = 280
+    const SPLIT_MAX = 640
+    const SPLIT_KEY = 'pmdesk.splitWidth'
+
+    function clampSplit(value) {
+      const num = Number(value)
+      if (!Number.isFinite(num)) return SPLIT_DEFAULT
+      return Math.max(SPLIT_MIN, Math.min(SPLIT_MAX, Math.round(num)))
+    }
+
+    function loadSplit() {
+      try {
+        const raw = window.localStorage.getItem(SPLIT_KEY)
+        return raw ? clampSplit(raw) : SPLIT_DEFAULT
+      } catch (error) {
+        return SPLIT_DEFAULT
+      }
+    }
+
+    function storeSplit(value) {
+      try {
+        window.localStorage.setItem(SPLIT_KEY, String(clampSplit(value)))
+      } catch (error) {
+        /* private mode: keep the in-memory value only */
+      }
+    }
+
+    /* ---- tiny markdown renderer (no third-party dependency) -------------- */
+
+    function escapeHtml(value) {
+      return String(value == null ? '' : value)
+        .split('&').join('&amp;')
+        .split('<').join('&lt;')
+        .split('>').join('&gt;')
+        .split('"').join('&quot;')
+        .split("'").join('&#39;')
+    }
+
+    function inlineMarkdown(text) {
+      return escapeHtml(text)
+        .split('`').map((part, index) => (index % 2 === 1 ? '<code>' + part + '</code>' : part)).join('')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    }
+
+    /** Headings, lists, quotes, fenced code, inline code and bold. Enough for PRD 文档。 */
+    function markdownToHtml(source) {
+      const lines = String(source == null ? '' : source).replace(/\r\n/g, '\n').split('\n')
+      const out = []
+      let inCode = false
+      let listTag = ''
+      const closeList = () => {
+        if (listTag) {
+          out.push('</' + listTag + '>')
+          listTag = ''
+        }
+      }
+      for (const raw of lines) {
+        if (/^```/.test(raw)) {
+          closeList()
+          if (inCode) {
+            out.push('</code></pre>')
+            inCode = false
+          } else {
+            out.push('<pre><code>')
+            inCode = true
+          }
+          continue
+        }
+        if (inCode) {
+          out.push(escapeHtml(raw))
+          continue
+        }
+        if (!raw.trim()) {
+          closeList()
+          continue
+        }
+        const heading = /^(#{1,6})\s+(.*)$/.exec(raw)
+        if (heading) {
+          closeList()
+          const level = heading[1].length
+          out.push('<h' + level + '>' + inlineMarkdown(heading[2]) + '</h' + level + '>')
+          continue
+        }
+        if (/^>\s?/.test(raw)) {
+          closeList()
+          out.push('<blockquote>' + inlineMarkdown(raw.replace(/^>\s?/, '')) + '</blockquote>')
+          continue
+        }
+        const bullet = /^\s*[-*+]\s+(.*)$/.exec(raw)
+        if (bullet) {
+          if (listTag !== 'ul') {
+            closeList()
+            out.push('<ul>')
+            listTag = 'ul'
+          }
+          out.push('<li>' + inlineMarkdown(bullet[1]) + '</li>')
+          continue
+        }
+        const ordered = /^\s*\d+[.)]\s+(.*)$/.exec(raw)
+        if (ordered) {
+          if (listTag !== 'ol') {
+            closeList()
+            out.push('<ol>')
+            listTag = 'ol'
+          }
+          out.push('<li>' + inlineMarkdown(ordered[1]) + '</li>')
+          continue
+        }
+        closeList()
+        out.push('<p>' + inlineMarkdown(raw) + '</p>')
+      }
+      if (inCode) out.push('</code></pre>')
+      closeList()
+      return out.join('\n')
+    }
+
+    const DOC_STYLE = {
+      fontSize: 13,
+      lineHeight: 1.75,
+      color: 'inherit',
+    }
+
+    function renderDocument(content) {
+      const html = markdownToHtml(content)
+      return h('div', {
+        style: DOC_STYLE,
+        dangerouslySetInnerHTML: { __html: html },
+      })
+    }
+
     /**
      * Two palettes lifted from the reference screenshots: warm near-white
      * canvas with near-black ink, and its dark counterpart. The active one
@@ -1069,7 +1202,7 @@ window.__ModuleLoader__.load({
      * the DSH right Sidebar. This is the preview path that survives reloads and
      * does not depend on our own HTTP route being reachable from the WebView.
      */
-    function OutputsCard({ detail, onError, compact }) {
+    function OutputsCard({ detail, onError, compact, onOpen }) {
       const [busy, setBusy] = useState('')
       const [local, setLocal] = useState(null)
       const requirementId = detail && detail.requirement ? detail.requirement.id : ''
@@ -1109,7 +1242,11 @@ window.__ModuleLoader__.load({
               outputs.map((item) => h('div', { key: item.id, style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
                 h(Chip, { key: 'k', tone: C.idle }, item.kind),
                 h('span', { key: 'l', style: { fontSize: 12, flex: 1, minWidth: 160 } }, item.label || item.relPath),
+                item.edited ? h(Chip, { key: 'e', tone: C.warn }, '已编辑') : null,
                 compact ? null : h('span', { key: 'p', style: { fontSize: 11, color: C.sub } }, item.relPath),
+                onOpen && String(item.relPath || '').toLowerCase().endsWith('.md')
+                  ? h(Btn, { key: 'o', small: true, onClick: () => onOpen(item) }, '查看/编辑')
+                  : null,
                 h(Btn, { key: 'v', small: true, onClick: () => preview(item) }, '侧栏预览'),
               ])))
           : h(Empty, { key: 'e', text: '还没有产物文件。生成分析、原型或说明书后会自动落盘。' }),
@@ -1289,7 +1426,187 @@ window.__ModuleLoader__.load({
       ))
     }
 
-    function SessionPane({ requirementId, stage, onActivity }) {
+    /** Draggable divider between the session pane and the structured column. */
+    function Splitter({ onStart, onReset, onStep }) {
+      return h('div', {
+        role: 'separator',
+        'aria-orientation': 'vertical',
+        'aria-label': '调整会话栏宽度',
+        tabIndex: 0,
+        title: '拖动调整宽度 · 双击复位 · ←/→ 微调',
+        onPointerDown: (event) => {
+          event.preventDefault()
+          if (onStart) onStart()
+        },
+        onDoubleClick: onReset,
+        onKeyDown: (event) => {
+          if (event.key === 'ArrowLeft') {
+            event.preventDefault()
+            onStep(-16)
+          } else if (event.key === 'ArrowRight') {
+            event.preventDefault()
+            onStep(16)
+          } else if (event.key === 'Home') {
+            event.preventDefault()
+            onReset()
+          }
+        },
+        style: {
+          width: 6,
+          flexShrink: 0,
+          alignSelf: 'stretch',
+          cursor: 'col-resize',
+          background: C.border,
+          outlineOffset: '-3px',
+        },
+      })
+    }
+
+    /**
+     * Read/Edit one Markdown artifact next to the conversation. The file is the
+     * source of truth: the agent writes it through its workspace tools, humans
+     * write it through `PUT /outputs/:id`, and both show up here within a poll.
+     */
+    function DocPanel({ outputId, sessionId, onClose, onError, onSaved }) {
+      const [doc, setDoc] = useState(null)
+      const [draft, setDraft] = useState('')
+      const [mode, setMode] = useState('preview')
+      const [dirty, setDirty] = useState(false)
+      const [stale, setStale] = useState(false)
+      const [busy, setBusy] = useState('')
+      const dirtyRef = useRef(false)
+      const docRef = useRef(null)
+
+      useEffect(() => {
+        dirtyRef.current = dirty
+      }, [dirty])
+
+      useEffect(() => {
+        let alive = true
+        setDoc(null)
+        docRef.current = null
+        setDraft('')
+        setDirty(false)
+        setStale(false)
+        api('/outputs/' + outputId)
+          .then((body) => {
+            if (!alive) return
+            setDoc(body.output)
+            docRef.current = body.output
+            setDraft(body.output.content || '')
+          })
+          .catch((err) => {
+            if (alive) onError(err.message)
+          })
+        return () => {
+          alive = false
+        }
+      }, [outputId])
+
+      useEffect(() => {
+        const timer = setInterval(async () => {
+          try {
+            const body = await api('/outputs/' + outputId)
+            const next = body.output
+            const previous = docRef.current
+            docRef.current = next
+            setDoc(next)
+            if (previous && next.content !== previous.content) {
+              if (dirtyRef.current) {
+                setStale(true)
+              } else {
+                setDraft(next.content || '')
+                setStale(false)
+              }
+            }
+          } catch (error) {
+            /* transient polling failure */
+          }
+        }, 2500)
+        return () => clearInterval(timer)
+      }, [outputId])
+
+      async function save() {
+        setBusy('save')
+        try {
+          const body = await api('/outputs/' + outputId, { method: 'PUT', body: { content: draft } })
+          setDoc(body.output)
+          docRef.current = body.output
+          setDirty(false)
+          setStale(false)
+          if (onSaved) onSaved()
+        } catch (error) {
+          onError(error.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      function openSidebar() {
+        if (!doc) return
+        if (!openInSidebar(sessionId, doc.relPath)) onError('侧栏预览不可用：' + doc.relPath)
+      }
+
+      return h('section', {
+        style: {
+          border: '1px solid ' + C.border,
+          borderRadius: 12,
+          background: C.layer1,
+          display: 'flex',
+          flexDirection: 'column',
+          flexShrink: 0,
+          overflow: 'hidden',
+        },
+      }, [
+        h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderBottom: '1px solid ' + C.border, flexWrap: 'wrap' } }, [
+          h('strong', { key: 't', style: { fontSize: 12 } }, doc ? doc.label || doc.relPath : '文档'),
+          doc && doc.edited ? h(Chip, { key: 'e', tone: C.warn }, '已手动编辑') : null,
+          stale ? h(Chip, { key: 's', tone: C.warn }, '有新版本，未覆盖') : null,
+          dirty ? h(Chip, { key: 'd', tone: C.idle }, '未保存') : null,
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          h(SegmentedTabs, {
+            key: 'mode',
+            items: [{ key: 'preview', label: '预览' }, { key: 'source', label: '源码' }],
+            value: mode,
+            onChange: setMode,
+          }),
+          h(Btn, { key: 'save', small: true, tone: 'primary', disabled: !doc || !dirty, busy: busy === 'save', onClick: save }, '保存'),
+          h(Btn, { key: 'side', small: true, disabled: !doc, onClick: openSidebar }, '在侧栏打开'),
+          h(Btn, { key: 'x', small: true, onClick: onClose }, '关闭'),
+        ]),
+        h('div', { key: 'body', style: { maxHeight: '46vh', overflow: 'auto', padding: '10px 14px' } }, [
+          !doc
+            ? h('div', { key: 'l', style: { color: C.sub, fontSize: 12 } }, '加载中…')
+            : mode === 'preview'
+              ? h('div', { key: 'p' }, [renderDocument(draft)])
+              : h('textarea', {
+                  key: 'ta',
+                  value: draft,
+                  spellCheck: false,
+                  onChange: (event) => {
+                    setDraft(event.target.value)
+                    setDirty(true)
+                  },
+                  style: {
+                    width: '100%',
+                    minHeight: 360,
+                    resize: 'vertical',
+                    border: '1px solid ' + C.border,
+                    borderRadius: 8,
+                    padding: 10,
+                    fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
+                    fontSize: 12,
+                    lineHeight: 1.6,
+                    background: C.bg,
+                    color: C.text,
+                  },
+                }),
+        ]),
+        doc ? h('div', { key: 'path', style: { padding: '6px 12px', borderTop: '1px solid ' + C.border, fontSize: 11, color: C.sub } }, doc.relPath) : null,
+      ])
+    }
+
+    function SessionPane({ requirementId, stage, onActivity, width }) {
       const [session, setSession] = useState(null)
       const [messages, setMessages] = useState([])
       const [usage, setUsage] = useState(null)
@@ -1366,8 +1683,9 @@ window.__ModuleLoader__.load({
 
       return h('section', {
         style: {
-          width: 380,
-          minWidth: 320,
+          width: width ? clampSplit(width) : SPLIT_DEFAULT,
+          minWidth: SPLIT_MIN,
+          maxWidth: SPLIT_MAX,
           flexShrink: 0,
           borderRight: '1px solid ' + C.border,
           background: C.layer1,
@@ -1375,6 +1693,7 @@ window.__ModuleLoader__.load({
           flexDirection: 'column',
           minHeight: 0,
           height: '100%',
+          overflow: 'hidden',
         },
       }, [
         h('div', { key: 'head', style: { padding: '10px 12px', borderBottom: '1px solid ' + C.border, display: 'flex', alignItems: 'center', gap: 8 } }, [
@@ -1458,6 +1777,42 @@ window.__ModuleLoader__.load({
       const [stage, setStage] = useState('')
       const [preview, setPreview] = useState(null)
       const [cost, setCost] = useState(null)
+      const [doc, setDoc] = useState(null)
+      const [split, setSplit] = useState(loadSplit())
+      const [dragging, setDragging] = useState(false)
+      const panesRef = useRef(null)
+      const splitRef = useRef(split)
+      const docOpenRef = useRef(false)
+
+      useEffect(() => {
+        splitRef.current = split
+        docOpenRef.current = Boolean(doc)
+      }, [split, doc])
+
+      useEffect(() => {
+        if (!dragging) return undefined
+        const move = (event) => {
+          const box = panesRef.current ? panesRef.current.getBoundingClientRect() : null
+          const left = box ? box.left : 0
+          const available = box ? box.width : window.innerWidth
+          const max = Math.min(SPLIT_MAX, Math.max(SPLIT_MIN, available - 360))
+          setSplit(Math.max(SPLIT_MIN, Math.min(max, Math.round(event.clientX - left))))
+        }
+        const up = () => {
+          setDragging(false)
+          storeSplit(splitRef.current)
+        }
+        document.addEventListener('pointermove', move)
+        document.addEventListener('pointerup', up)
+        document.body.style.userSelect = 'none'
+        document.body.style.cursor = 'col-resize'
+        return () => {
+          document.removeEventListener('pointermove', move)
+          document.removeEventListener('pointerup', up)
+          document.body.style.userSelect = ''
+          document.body.style.cursor = ''
+        }
+      }, [dragging])
 
       useEffect(() => {
         let alive = true
@@ -1635,7 +1990,9 @@ window.__ModuleLoader__.load({
           key: 'root',
           style: {
             height: '100%',
-            minHeight: 0,
+            minHeight: 520,
+            minWidth: 0,
+            overflow: 'hidden',
             display: 'flex',
             flexDirection: 'column',
             background: 'transparent',
@@ -1646,7 +2003,7 @@ window.__ModuleLoader__.load({
         [
           h(
             'div',
-            { key: 'right', style: { minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 } },
+            { key: 'right', style: { minWidth: 0, flex: 1, minHeight: 0, height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' } },
             [
               notice ? h(Notice, { key: 'notice', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
               !requirementId
@@ -1655,8 +2012,8 @@ window.__ModuleLoader__.load({
                   ? h(Notice, { key: 'err', text: detail.error, tone: 'error' })
                   : !requirement
                     ? h('div', { key: 'loading', style: { color: C.sub } }, '加载中…')
-                    : h('div', { key: 'shell', style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 } }, [
-                        h('header', { key: 'head', style: { padding: '12px 16px', borderBottom: '1px solid ' + C.border, background: C.layer1, display: 'flex', flexDirection: 'column', gap: 8 } }, [
+                    : h('div', { key: 'shell', style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, height: '100%', overflow: 'hidden' } }, [
+                        h('header', { key: 'head', style: { padding: '12px 16px', borderBottom: '1px solid ' + C.border, background: C.layer1, display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 } }, [
                           h('div', { key: 'r1', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
                             onBack ? h(Btn, { key: 'back', small: true, onClick: onBack }, '← 返回') : null,
                             onDossier ? h(Btn, { key: 'dossier', small: true, onClick: onDossier }, '需求详情') : null,
@@ -1700,16 +2057,45 @@ window.__ModuleLoader__.load({
                               : null,
                           ]),
                         ]),
-                        h('div', { key: 'panes', style: { display: 'flex', flex: 1, minHeight: 0 } }, [
+                        h('div', { key: 'panes', ref: panesRef, style: { display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' } }, [
                           h(SessionPane, {
                             key: 'sess',
                             requirementId,
                             stage: stageKey,
+                            width: split,
                             onActivity: () => {
                               detail.reload()
                             },
                           }),
-                          h('main', { key: 'out', style: { flex: 1, minWidth: 0, overflow: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 16 } }, [
+                          h(Splitter, {
+                            key: 'split',
+                            onStart: () => setDragging(true),
+                            onReset: () => {
+                              setSplit(SPLIT_DEFAULT)
+                              storeSplit(SPLIT_DEFAULT)
+                            },
+                            onStep: (delta) => {
+                              setSplit((current) => {
+                                const next = clampSplit(current + delta)
+                                storeSplit(next)
+                                return next
+                              })
+                            },
+                          }),
+                          h('main', { key: 'out', style: { flex: 1, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', padding: 16, display: 'flex', flexDirection: 'column', gap: 16 } }, [
+                            doc
+                              ? h(DocPanel, {
+                                  key: 'doc',
+                                  outputId: doc.id,
+                                  sessionId: (data && data.sessionId) || '',
+                                  onClose: () => setDoc(null),
+                                  onError: (message) => setNotice({ text: message, tone: 'error' }),
+                                  onSaved: () => {
+                                    detail.reload()
+                                    setNotice({ text: '产物文件已保存', tone: 'ok' })
+                                  },
+                                })
+                              : null,
                             preview
                               ? h('section', { key: 'preview', style: { border: '1px solid ' + C.border, borderRadius: 12, overflow: 'hidden', background: '#ffffff', flexShrink: 0 } }, [
                                   h('div', { key: 'ph', style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderBottom: '1px solid ' + C.border, background: C.layer1 } }, [
@@ -1788,6 +2174,7 @@ window.__ModuleLoader__.load({
                           h(OutputsCard, {
                             key: 'out',
                             detail: data,
+                            onOpen: (item) => setDoc({ id: item.id, label: item.label }),
                             onError: (message) => setNotice({ text: message, tone: 'error' }),
                           }),
                         ]),

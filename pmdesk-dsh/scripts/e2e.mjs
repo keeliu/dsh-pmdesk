@@ -405,6 +405,15 @@ record('every artifact row carries the workspace path used by the sidebar', outp
 const projectOutputs = await call('GET', `/projects/${newProjectId}/outputs`)
 record('the project lists every artifact file', projectOutputs.status === 200 && (projectOutputs.body?.outputs || []).length >= outputRows.length, `files=${(projectOutputs.body?.outputs || []).length}`)
 
+const readBack = await call('GET', `/outputs/${analysisFile?.id}`)
+record('an artifact file reads back as markdown', readBack.status === 200 && String(readBack.body?.output?.content || '').startsWith('#'), `status=${readBack.status}`)
+const edited = await call('PUT', `/outputs/${analysisFile?.id}`, { content: String(readBack.body?.output?.content || '') + '\n\n- 手工补充：导出仅限本部门\n' })
+record('a markdown artifact saves a human edit', edited.status === 200 && edited.body?.output?.edited === true, `status=${edited.status}`)
+const afterEdit = await call('GET', `/outputs/${analysisFile?.id}`)
+record('the saved edit is what the reader sees', String(afterEdit.body?.output?.content || '').includes('手工补充'), `edited=${afterEdit.body?.output?.edited}`)
+const forbiddenEdit = await call('PUT', `/outputs/${analysisFile?.id}`, { content: '# x' }, 'guest')
+record('guests cannot edit artifacts', forbiddenEdit.status === 403, `status=${forbiddenEdit.status}`)
+
 if (fs.existsSync(SEED_ZIP)) {
   const importedPack = await call('POST', '/skills/import', { fileName: path.basename(SEED_ZIP), base64: fs.readFileSync(SEED_ZIP).toString('base64') })
   record('the seed skill pack imports', importedPack.status === 201 && (importedPack.body?.skills || []).length === 13, `status=${importedPack.status} skills=${(importedPack.body?.skills || []).length}`)

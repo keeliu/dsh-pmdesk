@@ -40,7 +40,9 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
 8. 需求工作台就在本会话的「Pmdesk」视图里（只读产物 + 确认按钮）；用户也可以在该视图里确认提案，确认后无需重复提交。
 9. 当前会话已绑定项目与需求；pmdesk_query 可查 projects / project / requirements / iterations / iteration / deliverables / skills。
 10. 项目、迭代、交付物与技能绑定都是只读事实；要创建项目或迭代、分配迭代、导出交付物，仍用 pmdesk_propose_action 提交提案（create_project / create_iteration / assign_iteration / export_deliverable）。
-11. 绑定到当前项目的技能已经物化到项目目录，按 DSH 技能目录正常调用；不要自行读取数据库或文件系统绕过工具。`
+11. 绑定到当前项目的技能已经物化到项目目录，按 DSH 技能目录正常调用；不要自行读取数据库或文件系统绕过工具。
+12. 产物文档（Markdown）就在会话工作区的 outputs/ 下：用户在会话里确认过的内容，要用文件工具直接改写对应 .md（路径以 pmdesk_query kind=outputs 返回的 relPath 为准），改完用一句话说明改了哪几段；不要只复述结论，也不要声称已改而实际没写。
+13. 产物文件不是业务事实：改 .md 只影响文档，不会改澄清字段、状态或分析版本；这些仍然只能通过提案 + 确认。`
 
 const REQUIREMENT_ID = { type: 'string', description: '需求 id（R-...）' }
 
@@ -174,7 +176,7 @@ export function apply(ctx) {
         properties: {
           kind: {
             type: 'string',
-            enum: ['projects', 'project', 'requirements', 'requirement', 'iterations', 'iteration', 'deliverables', 'skills', 'proposals', 'events', 'meta'],
+            enum: ['projects', 'project', 'requirements', 'requirement', 'iterations', 'iteration', 'deliverables', 'skills', 'proposals', 'events', 'outputs', 'meta'],
           },
           projectId: { type: 'string', description: '项目 id' },
           requirementId: REQUIREMENT_ID,
@@ -242,6 +244,17 @@ export function apply(ctx) {
           return resp.body
         }
         if (!args.requirementId) throw new Error('该查询需要 requirementId')
+        if (args.kind === 'outputs') {
+          // Artifact files live in the session workspace; the model needs the
+          // exact relPath before it can rewrite one.
+          const files = await kernel.api.handleApi({
+            method: 'GET',
+            pathname: `/requirements/${args.requirementId}/outputs`,
+            role: actor.role,
+          })
+          if (files.status !== 200) throw new Error(files.body.error || '产物查询失败')
+          return { requirementId: args.requirementId, sessionId: files.body.sessionId, outputs: files.body.outputs }
+        }
         const resp = await kernel.api.handleApi({ method: 'GET', pathname: `/requirements/${args.requirementId}`, role: actor.role })
         if (resp.status !== 200) throw new Error(resp.body.error || '需求查询失败')
         if (args.kind === 'requirement') return resp.body

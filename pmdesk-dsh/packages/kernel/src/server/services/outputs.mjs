@@ -62,7 +62,84 @@ export function listOutputs(requirementId) {
     absPath: row.abs_path,
     version: row.version,
     updatedAt: row.updated_at,
+    editedAt: row.edited_at || null,
+    edited: Boolean(row.edited_at),
   }))
+}
+
+/** One artifact row by id (404 handled by the caller). */
+export function getOutput(id) {
+  return get('SELECT * FROM output_files WHERE id = ?', id) || null
+}
+
+/** Markdown artifacts are the only ones a human may edit in the right pane. */
+export function editableOutput(row) {
+  return Boolean(row) && String(row.rel_path || '').toLowerCase().endsWith('.md')
+}
+
+/**
+ * Read one artifact back as text. Returns `null` when the row or the file is
+ * gone, so the API can answer 404 instead of an empty document.
+ */
+export function readOutput(id) {
+  const row = getOutput(id)
+  if (!row) return null
+  let content
+  try {
+    content = fs.readFileSync(row.abs_path, 'utf8')
+  } catch {
+    return null
+  }
+  return {
+    id: row.id,
+    kind: row.kind,
+    label: row.label || '',
+    relPath: row.rel_path,
+    version: row.version,
+    updatedAt: row.updated_at,
+    editedAt: row.edited_at || null,
+    edited: Boolean(row.edited_at),
+    editable: editableOutput(row),
+    content,
+  }
+}
+
+/**
+ * Save a human edit straight to the artifact file. This deliberately does NOT
+ * touch `requirements` or `requirement_versions`: business facts keep going
+ * through the proposal gate, only the rendered document changes.
+ */
+export function saveOutput(id, content, actor) {
+  const row = getOutput(id)
+  if (!row) return { ok: false, code: 'OUTPUT_MISSING', message: '产物文件不存在' }
+  if (!editableOutput(row)) return { ok: false, code: 'OUTPUT_READONLY', message: '只有 Markdown 产物可以编辑' }
+  const root = projectWorkspace(row.project_id)
+  const relative = path.relative(root, row.abs_path)
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    return { ok: false, code: 'OUTPUT_UNSAFE', message: '产物路径不在项目工作区内' }
+  }
+  const text = typeof content === 'string' ? content : ''
+  if (Buffer.byteLength(text, 'utf8') > 512 * 1024) {
+    return { ok: false, code: 'OUTPUT_TOO_LARGE', message: '文档超过 512KB，请在会话中处理' }
+  }
+  fs.mkdirSync(path.dirname(row.abs_path), { recursive: true })
+  fs.writeFileSync(row.abs_path, text, 'utf8')
+  const at = now()
+  run('UPDATE output_files SET updated_at = ?, edited_at = ?, edited_by = ? WHERE id = ?', at, at, actor && actor.id ? actor.id : null, id)
+  return {
+    ok: true,
+    output: {
+      id: row.id,
+      kind: row.kind,
+      label: row.label || '',
+      relPath: row.rel_path,
+      version: row.version,
+      updatedAt: at,
+      editedAt: at,
+      edited: true,
+      editable: true,
+    },
+  }
 }
 
 /** Everything recorded for one project, newest first (Knowledge / 输出物 views). */
