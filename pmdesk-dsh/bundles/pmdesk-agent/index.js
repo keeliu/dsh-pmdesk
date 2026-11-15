@@ -5,12 +5,20 @@
  * to one requirement, contributes the pmdesk prompt section and registers the
  * skill pack. The kernel still performs every write.
  */
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { SKILLS, SKILL_PACK } from './skills.mjs'
 
-export const inject = ['webServer', 'tools', 'systemPrompt', 'skills', 'sessions', 'agentLoop']
+const STAGE_LABELS = {
+  clarify: '需求澄清',
+  analysis: '需求分析',
+  design: '流程和原型设计',
+  review: '需求评审',
+}
+
+export const inject = ['webServer', 'tools', 'systemPrompt', 'skills', 'sessions', 'agentLoop', 'agentDefaultModel']
 export const name = 'pmdesk-agent'
 
 function resolveDataDir() {
@@ -281,6 +289,25 @@ export function apply(ctx) {
     }),
   )
 
+  // The host composes a default provider/model for sessions it creates; an
+  // Agent made by this plugin must carry the same selection or every turn ends
+  // with "has no provider/model".
+  function agentOptionsFor() {
+    try {
+      const selection = ctx.agentDefaultModel?.currentSelection?.()
+      if (selection && selection.provider && selection.model) {
+        return {
+          provider: selection.provider,
+          model: selection.model,
+          ...selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort },
+        }
+      }
+    } catch {
+      /* fall through to the host default */
+    }
+    return undefined
+  }
+
   // --- requirement <-> session ---------------------------------------------
   async function openSession(requirementId) {
     const kernel = await ready
@@ -298,14 +325,26 @@ export function apply(ctx) {
     const cwd = kernel.skills.projectRoot(req.project_id)
     fs.mkdirSync(path.join(cwd, 'requirements', requirementId), { recursive: true })
     let handle = handles.get(sessionId)
+    const agentOptions = agentOptionsFor()
     if (!handle) {
       if (ctx.sessions.get(sessionId)) {
-        handle = await ctx.agentLoop.resume(ctx, { resumeSessionId: sessionId })
+        handle = await ctx.agentLoop.resume(ctx, { resumeSessionId: sessionId, agentOptions })
       } else {
-        handle = await ctx.agentLoop.createAgent(ctx, {
-          sessionId,
-          meta: { cwd },
-        })
+        try {
+          handle = await ctx.agentLoop.createAgent(ctx, {
+            sessionId,
+            meta: { cwd },
+            agentOptions,
+          })
+        } catch (error) {
+          // A session written to the profile store can outlive the plugin fiber:
+          // resume it instead of failing the whole workbench.
+          if (/already exists/i.test(String((error && error.message) || ''))) {
+            handle = await ctx.agentLoop.resume(ctx, { resumeSessionId: sessionId, agentOptions })
+          } else {
+            throw error
+          }
+        }
       }
       handles.set(sessionId, handle)
     }
@@ -326,6 +365,49 @@ export function apply(ctx) {
     res.setHeader('content-type', 'application/json; charset=utf-8')
     res.setHeader('cache-control', 'no-store')
     res.end(JSON.stringify(payload))
+  }
+
+  function blocksToText(message) {
+    const blocks = Array.isArray(message.content) ? message.content : []
+    const texts = []
+    const tools = []
+    for (const block of blocks) {
+      if (!block) continue
+      if (block.type === 'text' && block.text) texts.push(block.text)
+      if (block.type === 'tool-call' && block.name) tools.push(block.name)
+    }
+    if (texts.length) return texts.join('\n')
+    if (tools.length) return `（调用工具 ${tools.join('、')}）`
+    return ''
+  }
+
+  function messagesOf(session) {
+    if (!session || typeof session.deriveMessages !== 'function') return []
+    return session.deriveMessages()
+      .filter((message) => message.role === 'user' || message.role === 'assistant')
+      .map((message) => ({
+        id: message.id,
+        role: message.role,
+        text: blocksToText(message),
+        source: message.source && message.source.kind ? message.source.kind : 'unknown',
+      }))
+      // The host appends its runtime reminder as a user message; the workbench
+      // transcript shows the conversation, not that machinery.
+      .filter((message) => message.text && !message.text.startsWith('<system-reminder>'))
+  }
+
+  function usageOf(session) {
+    const totals = { inputTokens: 0, outputTokens: 0, responses: 0 }
+    if (!session || typeof session.snapshotEvents !== 'function') return totals
+    for (const event of session.snapshotEvents()) {
+      if (event.type !== 'assistant/message') continue
+      const usage = event.data && event.data.usage
+      if (!usage) continue
+      totals.inputTokens += Number(usage.inputTokens) || 0
+      totals.outputTokens += Number(usage.outputTokens) || 0
+      totals.responses += 1
+    }
+    return totals
   }
 
   ctx.effect(() =>
@@ -370,6 +452,96 @@ export function apply(ctx) {
               return
             }
             send(res, 200, await openSession(body.requirementId))
+            return
+          }
+          if (req.method === 'POST' && op === 'say') {
+            let raw = ''
+            for await (const chunk of req) raw += chunk
+            const body = raw ? JSON.parse(raw) : {}
+            if (!body.requirementId) {
+              send(res, 400, { error: '缺少 requirementId' })
+              return
+            }
+            const text = String(body.text || '').trim()
+            if (!text) {
+              send(res, 400, { error: '消息不能为空' })
+              return
+            }
+            const info = await openSession(body.requirementId)
+            const handle = handles.get(info.sessionId)
+            if (!handle || !handle.agent || typeof handle.agent.followup !== 'function') {
+              send(res, 500, { error: '会话尚未就绪，请稍后重试' })
+              return
+            }
+            const stage = STAGE_LABELS[body.stage] || ''
+            const prefix = stage ? `【环节：${stage}】` : ''
+            try {
+              handle.agent.followup({
+                id: randomUUID(),
+                role: 'user',
+                content: [{ type: 'text', text: prefix + text }],
+                source: { kind: 'user' },
+              })
+            } catch (error) {
+              send(res, 500, { error: String((error && error.message) || error) })
+              return
+            }
+            send(res, 200, {
+              sessionId: info.sessionId,
+              accepted: true,
+              status: handle.agent.status,
+            })
+            return
+          }
+          if (req.method === 'GET' && op === 'messages') {
+            const sessionId = url.searchParams.get('sessionId')
+            if (!sessionId) {
+              send(res, 400, { error: '缺少 sessionId' })
+              return
+            }
+            const session = ctx.sessions.get(sessionId)
+            if (!session) {
+              send(res, 200, { sessionId, messages: [], exists: false })
+              return
+            }
+            send(res, 200, {
+              sessionId,
+              exists: true,
+              messages: messagesOf(session),
+              usage: usageOf(session),
+            })
+            return
+          }
+          if (req.method === 'GET' && op === 'cost') {
+            const kernel = await ready
+            const requirementId = url.searchParams.get('requirementId')
+            if (!requirementId) {
+              send(res, 400, { error: '缺少 requirementId' })
+              return
+            }
+            const rows = kernel.db.all('SELECT session_id FROM requirement_sessions WHERE requirement_id = ?', requirementId)
+            const sessions = []
+            let inputTokens = 0
+            let outputTokens = 0
+            for (const row of rows) {
+              const session = ctx.sessions.get(row.session_id)
+              const usage = usageOf(session)
+              inputTokens += usage.inputTokens
+              outputTokens += usage.outputTokens
+              sessions.push({ sessionId: row.session_id, ...usage, live: Boolean(session) })
+            }
+            const inPrice = Number(process.env.PMDESK_PRICE_INPUT_USD || 0)
+            const outPrice = Number(process.env.PMDESK_PRICE_OUTPUT_USD || 0)
+            const cost = (inputTokens / 1e6) * inPrice + (outputTokens / 1e6) * outPrice
+            send(res, 200, {
+              requirementId,
+              sessions,
+              inputTokens,
+              outputTokens,
+              tokens: inputTokens + outputTokens,
+              cost,
+              priced: inPrice > 0 || outPrice > 0,
+            })
             return
           }
           send(res, 404, { error: '接口不存在' })

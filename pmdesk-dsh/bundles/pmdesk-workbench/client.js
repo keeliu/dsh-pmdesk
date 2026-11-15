@@ -12,7 +12,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useState, useEffect, useCallback } = React
+    const { useState, useEffect, useCallback, useRef } = React
 
     const API = '/pmdesk/api'
     const PANEL_ID = 'pmdesk'
@@ -1129,6 +1129,210 @@ window.__ModuleLoader__.load({
     }
 
     // The workbench lives inside a requirement session (conversation.view).
+    const STAGE_PROMPTS = {
+      clarify: [
+        { label: '开始澄清', text: '请使用 prd-discovery 技能，针对当前需求的澄清缺口逐项提问（一次最多 4 个问题），并给出建议答案。' },
+        { label: '追问边界', text: '请使用 grill-me 技能，就“边界（不做什么）”逐条追问，直到可以验收。' },
+      ],
+      analysis: [
+        { label: '生成分析初稿', text: '请先使用 prd-context 技能整理上下文，再用 prd-analysis 技能生成分析初稿，并以 generate_analysis 提案提交。' },
+        { label: '补充设计规范', text: '请使用 prd-design-spec 技能，把当前分析中的界面与交互决策整理成设计规范，并以 update_analysis 提案提交。' },
+      ],
+      design: [
+        { label: '生成流程图', text: '请使用 prd-visuals 技能，基于最新分析版本生成流程图，并以提案提交 HTML 产物。' },
+        { label: '生成原型', text: '请使用 prd-prototype 技能，按功能清单生成界面原型（每页覆盖默认/空/加载/错误/无权限五态），并以 generate_prototype 提案提交。' },
+      ],
+      review: [
+        { label: '质量预检', text: '请使用 prd-quality 技能，按完整性/一致性/可验收性/安全性检查当前产物，列出阻断项。' },
+        { label: '发起评审', text: '请汇总当前分析版本与说明书版本，准备 start_review 提案，评审人不少于 2 人。' },
+      ],
+    }
+
+    function StatusMenu({ transitions, busy, onPick }) {
+      const list = Array.isArray(transitions) ? transitions : []
+      return h('select', {
+        value: '',
+        disabled: busy === 'advance_status',
+        onChange: (event) => {
+          const to = event.target.value
+          if (!to) return
+          const next = list.find((item) => item.to === to)
+          if (next) onPick(next)
+          event.target.value = ''
+        },
+        style: {
+          fontSize: 12,
+          height: T.control.button,
+          padding: '0 10px',
+          borderRadius: T.radius.control,
+          border: '1px solid ' + C.border2,
+          background: C.layer1,
+          color: C.text,
+        },
+      }, [h('option', { key: '', value: '' }, '状态跟进')].concat(
+        list.map((item) => h('option', { key: item.to, value: item.to, disabled: !item.allowed }, item.label + (item.allowed ? '' : '（门禁未过）'))),
+      ))
+    }
+
+    function SessionPane({ requirementId, stage, onActivity }) {
+      const [session, setSession] = useState(null)
+      const [messages, setMessages] = useState([])
+      const [usage, setUsage] = useState(null)
+      const [draft, setDraft] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const listRef = useRef(null)
+
+      useEffect(() => {
+        let alive = true
+        setSession(null)
+        setMessages([])
+        setError('')
+        api('/session/open', { method: 'POST', body: { requirementId } })
+          .then((info) => {
+            if (alive) setSession(info)
+          })
+          .catch((err) => {
+            if (alive) setError(err.message)
+          })
+        return () => {
+          alive = false
+        }
+      }, [requirementId])
+
+      const reload = useCallback(
+        async (notify) => {
+          if (!session) return
+          try {
+            const body = await api('/session/messages?sessionId=' + encodeURIComponent(session.sessionId))
+            setMessages(body.messages || [])
+            setUsage(body.usage || null)
+            if (notify && onActivity) onActivity()
+          } catch (err) {
+            /* polling failures are transient */
+          }
+        },
+        [session, onActivity],
+      )
+
+      useEffect(() => {
+        reload(false)
+      }, [reload])
+
+      useEffect(() => {
+        const timer = setInterval(() => {
+          reload(true)
+        }, 2500)
+        return () => clearInterval(timer)
+      }, [reload])
+
+      useEffect(() => {
+        const node = listRef.current
+        if (node) node.scrollTop = node.scrollHeight
+      }, [messages.length])
+
+      async function send(value) {
+        const text = String(value || draft).trim()
+        if (!text || !session) return
+        setBusy(true)
+        setError('')
+        try {
+          await api('/session/say', { method: 'POST', body: { requirementId, text, stage } })
+          setDraft('')
+          setTimeout(() => reload(true), 600)
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const prompts = STAGE_PROMPTS[stage] || []
+
+      return h('section', {
+        style: {
+          width: 380,
+          minWidth: 320,
+          flexShrink: 0,
+          borderRight: '1px solid ' + C.border,
+          background: C.layer1,
+          display: 'flex',
+          flexDirection: 'column',
+          minHeight: 0,
+          height: '100%',
+        },
+      }, [
+        h('div', { key: 'head', style: { padding: '10px 12px', borderBottom: '1px solid ' + C.border, display: 'flex', alignItems: 'center', gap: 8 } }, [
+          h('strong', { key: 't', style: { fontSize: 12 } }, '会话'),
+          h('span', { key: 'b', style: { fontSize: 11, color: C.sub } }, '绑定本需求'),
+          h('span', { key: 'u', style: { marginLeft: 'auto', fontSize: 11, color: C.sub } },
+            usage ? '输入 ' + usage.inputTokens + ' / 输出 ' + usage.outputTokens : ''),
+        ]),
+        prompts.length
+          ? h('div', { key: 'prompts', style: { padding: '8px 12px 0', display: 'flex', gap: 6, flexWrap: 'wrap' } },
+              prompts.map((item) => h(Btn, { key: item.label, small: true, disabled: busy || !session, onClick: () => send(item.text) }, item.label)))
+          : null,
+        h('div', {
+          key: 'list',
+          ref: listRef,
+          style: { flex: 1, minHeight: 0, overflow: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 10 },
+        }, [
+          messages.length
+            ? messages.map((message) => h('div', {
+                key: message.id,
+                style: {
+                  alignSelf: message.role === 'user' ? 'flex-end' : 'flex-start',
+                  maxWidth: '92%',
+                  background: message.role === 'user' ? C.text : C.layer2,
+                  color: message.role === 'user' ? C.onPrimary : C.text,
+                  borderRadius: 12,
+                  padding: '8px 10px',
+                  fontSize: 12,
+                  lineHeight: 1.6,
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                },
+              }, message.text))
+            : h('div', { key: 'empty', style: { color: C.sub, fontSize: 12, lineHeight: 1.7 } },
+                error || (session ? '描述你要澄清、分析或生成的内容；也可以点上面的技能引导。' : '正在建立需求会话…')),
+        ]),
+        error && messages.length ? h('div', { key: 'err', style: { padding: '0 12px 6px', color: C.err, fontSize: 11 } }, error) : null,
+        h('div', { key: 'compose', style: { borderTop: '1px solid ' + C.border, padding: 10, display: 'flex', flexDirection: 'column', gap: 8 } }, [
+          h('textarea', {
+            key: 'input',
+            value: draft,
+            rows: 3,
+            placeholder: '输入指令，例如：按技能生成分析初稿',
+            onChange: (event) => setDraft(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault()
+                send()
+              }
+            },
+            style: {
+              width: '100%',
+              resize: 'vertical',
+              minHeight: 64,
+              padding: 8,
+              fontSize: 12,
+              lineHeight: 1.6,
+              borderRadius: 10,
+              border: '1px solid ' + C.border2,
+              background: C.bg,
+              color: C.text,
+              boxSizing: 'border-box',
+              fontFamily: 'inherit',
+            },
+          }),
+          h('div', { key: 'row', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
+            h('span', { key: 'hint', style: { fontSize: 11, color: C.sub } }, 'Enter 发送 · Shift+Enter 换行'),
+            h(Btn, { key: 'send', small: true, busy: busy, disabled: !session || !draft.trim(), onClick: () => send() }, '发送'),
+          ]),
+        ]),
+      ])
+    }
+
     function RequirementWorkspace({ requirementId, role, setRole, onBack, onDossier }) {
       const detail = useApi(requirementId ? '/requirements/' + requirementId : '')
       const projectId = detail.data && detail.data.project ? detail.data.project.id : ''
@@ -1138,6 +1342,20 @@ window.__ModuleLoader__.load({
       const [artifactsBusy, setArtifactsBusy] = useState('')
       const [stage, setStage] = useState('')
       const [preview, setPreview] = useState(null)
+      const [cost, setCost] = useState(null)
+
+      useEffect(() => {
+        let alive = true
+        if (!requirementId) return undefined
+        api('/session/cost?requirementId=' + encodeURIComponent(requirementId))
+          .then((body) => {
+            if (alive) setCost(body)
+          })
+          .catch(() => {})
+        return () => {
+          alive = false
+        }
+      }, [requirementId, busy, detail.data])
 
       useEffect(() => {
         setActRole(role)
@@ -1299,87 +1517,98 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         {
+          key: 'root',
           style: {
             height: '100%',
             minHeight: 0,
-            overflow: 'auto',
+            display: 'flex',
+            flexDirection: 'column',
             background: 'transparent',
             color: C.text,
             fontSize: 13,
-            padding: 16,
           },
         },
         [
           h(
             'div',
-            { key: 'right', style: { minWidth: 0 } },
+            { key: 'right', style: { minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 } },
             [
               notice ? h(Notice, { key: 'notice', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
-              preview
-                ? h(Modal, { key: 'preview', title: preview.label, wide: true, onClose: () => setPreview(null) }, [
-                    h('div', {
-                      key: 'html',
-                      style: { maxHeight: '70vh', overflow: 'auto', background: '#fff', border: '1px solid ' + C.border, borderRadius: 10, padding: 12 },
-                      dangerouslySetInnerHTML: { __html: preview.html },
-                    }),
-                  ])
-                : null,
               !requirementId
                 ? h('div', { key: 'empty', style: { color: C.sub } }, '从左侧选择一个需求，或先登记一条。')
                 : detail.error
                   ? h(Notice, { key: 'err', text: detail.error, tone: 'error' })
                   : !requirement
                     ? h('div', { key: 'loading', style: { color: C.sub } }, '加载中…')
-                    : h('div', { key: 'body', style: { display: 'flex', flexDirection: 'column', gap: 16 } }, [
-                        h('header', { key: 'head' }, [
-                          h('div', { key: 'line', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
+                    : h('div', { key: 'shell', style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 } }, [
+                        h('header', { key: 'head', style: { padding: '12px 16px', borderBottom: '1px solid ' + C.border, background: C.layer1, display: 'flex', flexDirection: 'column', gap: 8 } }, [
+                          h('div', { key: 'r1', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
+                            onBack ? h(Btn, { key: 'back', small: true, onClick: onBack }, '← 返回') : null,
+                            onDossier ? h(Btn, { key: 'dossier', small: true, onClick: onDossier }, '需求详情') : null,
+                            h(StatusMenu, {
+                              key: 'status',
+                              transitions,
+                              busy,
+                              onPick: (transition) => applyAction('advance_status', { to: transition.to }, '推进到 ' + transition.to),
+                            }),
+                            h(Btn, { key: 'refresh', small: true, onClick: refreshAll }, '刷新 ⟳'),
+                            h('span', {
+                              key: 'cost',
+                              title: cost ? '输入 ' + cost.inputTokens + ' / 输出 ' + cost.outputTokens + ' tokens' : '',
+                              style: { marginLeft: 'auto', fontSize: 11, color: C.sub },
+                            }, cost ? (cost.priced ? '本次花费 ¥' + Number(cost.cost || 0).toFixed(4) : cost.tokens + ' tokens') : '花费 —'),
+                          ]),
+                          h('div', { key: 'r2', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
                             h('code', { key: 'code', style: { fontSize: 12, color: C.sub } }, requirement.code || '未编号'),
                             h(Chip, { key: 'status', tone: statusTone(requirement.status) }, requirement.status),
                             requirement.stall_since ? h(Chip, { key: 'stall', tone: C.warn }, '停滞') : null,
-                            h('span', { key: 'cost', style: { fontSize: 11, color: C.sub, marginLeft: 'auto' } }, '累计成本 $' + Number((data.cost || {}).cost_usd || 0).toFixed(4)),
+                            h('strong', { key: 'title', style: { fontSize: 15 } }, requirement.title),
                           ]),
-                          h('h2', { key: 'title', style: { fontSize: 18, margin: '6px 0' } }, requirement.title),
-                          h('div', { key: 'ops', style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } }, [
-                            onBack ? h(Btn, { key: 'back', small: true, onClick: onBack }, '← 返回') : null,
-                            h('span', { key: 'hint', style: { fontSize: 11, color: C.sub } }, '澄清、分析与产物在此维护；对话在会话侧栏。'),
-                            h(Btn, { key: 'refresh', small: true, onClick: refreshAll }, '刷新'),
-                            onDossier ? h(Btn, { key: 'dossier', small: true, onClick: onDossier }, '查看详情') : null,
-                            h('span', { key: 'rolel', style: { fontSize: 11, color: C.sub, marginLeft: 'auto' } }, '当前身份'),
-                            h(
-                              'select',
-                              {
-                                key: 'role',
-                                value: role,
-                                onChange: (event) => {
-                                  setRole(event.target.value)
-                                  setNotice({ text: '身份切换为 ' + event.target.value + '（权限由内核校验）', tone: 'ok' })
-                                },
-                                style: {
-                                  fontSize: 11,
-                                  padding: 4,
-                                  borderRadius: 6,
-                                  border: '1px solid ' + C.border2,
-                                  background: C.bg,
-                                  color: C.text,
-                                },
+                          h('div', { key: 'r3', style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } }, [
+                            h(SegmentedTabs, {
+                              items: WORK_STAGES,
+                              value: stageKey,
+                              onChange: (next) => {
+                                setStage(next)
+                                setPreview(null)
                               },
-                              ['pm', 'reviewer', 'developer', 'admin'].map((item) => h('option', { key: item, value: item }, item)),
-                            ),
+                            }),
+                            stageHint(requirement.status, stageKey)
+                              ? h(Chip, { tone: C.warn }, stageHint(requirement.status, stageKey))
+                              : h(Chip, { tone: C.ok }, '当前环节'),
+                            requirement.status === '需求调研中'
+                              ? h(ConfirmPoolButton, {
+                                  key: 'confirm',
+                                  busy: busy === 'confirm_requirement',
+                                  onConfirm: () => applyAction('confirm_requirement', {}, '确认入池并分配编号'),
+                                })
+                              : null,
                           ]),
                         ]),
-                        h('div', { key: 'stagebar', style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } }, [
-                          h(SegmentedTabs, {
-                            items: WORK_STAGES,
-                            value: stageKey,
-                            onChange: (next) => {
-                              setStage(next)
-                              setPreview(null)
+                        h('div', { key: 'panes', style: { display: 'flex', flex: 1, minHeight: 0 } }, [
+                          h(SessionPane, {
+                            key: 'sess',
+                            requirementId,
+                            stage: stageKey,
+                            onActivity: () => {
+                              detail.reload()
                             },
                           }),
-                          stageHint(requirement.status, stageKey)
-                            ? h(Chip, { tone: C.warn }, stageHint(requirement.status, stageKey))
-                            : h(Chip, { tone: C.ok }, '当前环节'),
-                        ]),
+                          h('main', { key: 'out', style: { flex: 1, minWidth: 0, overflow: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 16 } }, [
+                            preview
+                              ? h('section', { key: 'preview', style: { border: '1px solid ' + C.border, borderRadius: 12, overflow: 'hidden', background: '#ffffff', flexShrink: 0 } }, [
+                                  h('div', { key: 'ph', style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderBottom: '1px solid ' + C.border, background: C.layer1 } }, [
+                                    h('strong', { key: 't', style: { fontSize: 12, color: C.text } }, preview.label),
+                                    h('span', { key: 'h', style: { fontSize: 11, color: C.sub } }, '最新产物预览'),
+                                    h(Btn, { key: 'x', small: true, onClick: () => setPreview(null) }, '关闭'),
+                                  ]),
+                                  h('div', {
+                                    key: 'html',
+                                    style: { maxHeight: '58vh', overflow: 'auto', padding: 12, color: '#111', background: '#ffffff' },
+                                    dangerouslySetInnerHTML: { __html: preview.html },
+                                  }),
+                                ])
+                              : null,
                         stageKey !== 'clarify' ? stageBody : null,
                         h('div', { key: 'clarify-only', style: { display: stageKey === 'clarify' ? 'block' : 'none' } }, [
                         h(Section, { key: 'gaps', title: '澄清缺口' }, [
@@ -1482,6 +1711,8 @@ window.__ModuleLoader__.load({
                               ]),
                             ),
                           ),
+                        ]),
+                          ]),
                         ]),
                       ]),
             ],
