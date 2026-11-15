@@ -168,3 +168,20 @@ test('a batch advance is persisted and listed newest first', async () => {
   assert.equal(newest.succeeded, 2)
   assert.equal(newest.failed, 0)
 })
+
+test('the dossier exposes one requirement end to end', async () => {
+  const created = await call('POST', '/projects/P-DEMO/requirements', { title: '档案页', sourceText: '需要一份完整档案' })
+  const id = created.body.requirement.id
+
+  const res = await call('GET', `/requirements/${id}/dossier`)
+  assert.equal(res.status, 200)
+  assert.equal(res.body.basic.code, null)
+  assert.equal(res.body.requirement.id, id)
+  assert.equal(res.body.basic.statusLabel, '0-需求调研中')
+  assert.ok(Array.isArray(res.body.events))
+  assert.ok(res.body.events.some((event) => event.type === 'intake'))
+  assert.deepEqual(res.body.prototypes, [])
+
+  const missing = await call('GET', '/requirements/R-missing/dossier')
+  assert.equal(missing.status, 404)
+})

@@ -148,6 +148,41 @@ function impactOf(text, analysis) {
   return impacts
 }
 
+function requirementDossier(id, role) {
+  const detail = requirementDetail(id, role)
+  if (!detail) return null
+  const requirement = detail.requirement
+  return {
+    requirement,
+    project: detail.project,
+    basic: {
+      code: requirement.code || null,
+      title: requirement.title,
+      status: requirement.status,
+      statusLabel: statusLabel(requirement.status),
+      priority: requirement.priority || null,
+      iterationId: detail.iter,
+      ownerId: requirement.owner_id || null,
+      createdAt: requirement.created_at,
+      updatedAt: requirement.updated_at,
+    },
+    clarification: requirement.clarification || {},
+    requester: requirement.requester || null,
+    involvedApps: requirement.involvedApps || [],
+    analysis: detail.versions.length ? { version: detail.versions[0].version, analysis: detail.versions[0].analysis } : null,
+    flowcharts: detail.flowcharts,
+    prototypes: detail.prototypes,
+    specs: detail.specs,
+    reviews: detail.reviews,
+    suggestions: detail.suggestions,
+    changes: detail.changes,
+    relations: detail.relations,
+    milestones: detail.milestones,
+    events: detail.events,
+    proposals: detail.proposals,
+  }
+}
+
 function requirementDetail(id, role) {
   const bundle = requirementBundle(id)
   if (!bundle) return null
@@ -575,6 +610,9 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       }
       if (method === 'GET' && parts[2] === 'workbench') {
         return ok(requirementDetail(requirement.id, actor.role))
+      }
+      if (method === 'GET' && parts[2] === 'dossier') {
+        return ok(requirementDossier(requirement.id, actor.role))
       }
       if (method === 'GET' && parts[2] === 'events') {
         return ok({ events: viewEvents(requirement.id) })

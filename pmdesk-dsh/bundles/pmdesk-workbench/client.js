@@ -1065,7 +1065,7 @@ window.__ModuleLoader__.load({
     }
 
     // The workbench lives inside a requirement session (conversation.view).
-    function RequirementWorkspace({ requirementId, role, setRole }) {
+    function RequirementWorkspace({ requirementId, role, setRole, onBack, onDossier }) {
       const detail = useApi(requirementId ? '/requirements/' + requirementId : '')
       const projectId = detail.data && detail.data.project ? detail.data.project.id : ''
       const iterations = useApi(projectId ? '/projects/' + projectId + '/iterations' : '')
@@ -1276,8 +1276,10 @@ window.__ModuleLoader__.load({
                           ]),
                           h('h2', { key: 'title', style: { fontSize: 18, margin: '6px 0' } }, requirement.title),
                           h('div', { key: 'ops', style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } }, [
-                            h('span', { key: 'hint', style: { fontSize: 11, color: C.sub } }, '左侧对话是唯一修改入口；产物只读。'),
-                            h(Btn, { key: 'refresh', onClick: refreshAll }, '刷新'),
+                            onBack ? h(Btn, { key: 'back', small: true, onClick: onBack }, '← 返回') : null,
+                            h('span', { key: 'hint', style: { fontSize: 11, color: C.sub } }, '澄清、分析与产物在此维护；对话在会话侧栏。'),
+                            h(Btn, { key: 'refresh', small: true, onClick: refreshAll }, '刷新'),
+                            onDossier ? h(Btn, { key: 'dossier', small: true, onClick: onDossier }, '查看详情') : null,
                             h('span', { key: 'rolel', style: { fontSize: 11, color: C.sub, marginLeft: 'auto' } }, '当前身份'),
                             h(
                               'select',
@@ -1422,38 +1424,6 @@ window.__ModuleLoader__.load({
           ),
         ],
       )
-    }
-
-    // In-session workbench: mounted inside a requirement's conversation.
-    function RequirementView({ sessionId }) {
-      const bound = useApi(sessionId ? '/sessions/' + encodeURIComponent(sessionId) + '/requirement' : '')
-      const [role, setRole] = useState('pm')
-      const data = bound.data
-
-      if (bound.error) {
-        return h(
-          'div',
-          { style: { padding: 20, background: C.bg, color: C.text, height: '100%', overflow: 'auto' } },
-          [
-            h('div', { key: 't', style: { fontSize: 15, fontWeight: 600 } }, 'Pmdesk 工作台'),
-            h('div', { key: 's', style: { color: C.sub, fontSize: 12, marginTop: 8 } }, '当前会话还没有绑定需求。'),
-            h(
-              'div',
-              { key: 'h', style: { color: C.sub, fontSize: 12, marginTop: 6 } },
-              '打开侧栏的 “Pmdesk” 导航器，选择或登记一条需求，就会打开它的需求会话，再切回本视图即可。',
-            ),
-          ],
-        )
-      }
-      if (!data) {
-        return h('div', { style: { padding: 20, color: C.sub, fontSize: 12 } }, '加载中…')
-      }
-      return h(RequirementWorkspace, {
-        key: data.requirementId,
-        requirementId: data.requirementId,
-        role,
-        setRole,
-      })
     }
 
     // Sidebar panel: a requirement navigator, not a standalone workbench page.
@@ -1984,6 +1954,7 @@ window.__ModuleLoader__.load({
     function IterationsPanel({ projectId }) {
       const list = useApi(projectId ? '/projects/' + projectId + '/iterations' : '')
       const [form, setForm] = useState({ name: '', goal: '', startDate: '', endDate: '', capacityDays: 10 })
+      const [creating, setCreating] = useState(false)
       const [detailId, setDetailId] = useState('')
       const [detail, setDetail] = useState(null)
       const [candidates, setCandidates] = useState(null)
@@ -2024,17 +1995,30 @@ window.__ModuleLoader__.load({
       }
       const iterations = list.data ? list.data.iterations || [] : []
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } }, [
-        h('div', { key: 'new', style: Object.assign({}, card, { padding: 10 }) }, [
-          h('div', { key: 't', style: label }, '新建迭代'),
-          h('div', { key: 'f', style: rowCss }, [
-            h('input', { key: 'n', placeholder: '迭代名称', value: form.name, onChange: (e) => setForm((prev) => ({ ...prev, name: e.target.value })), style: input }),
-            h('input', { key: 'g', placeholder: '目标', value: form.goal, onChange: (e) => setForm((prev) => ({ ...prev, goal: e.target.value })), style: Object.assign({ flex: 1, minWidth: 160 }, input) }),
-            h('input', { key: 's', type: 'date', value: form.startDate, onChange: (e) => setForm((prev) => ({ ...prev, startDate: e.target.value })), style: input }),
-            h('input', { key: 'e', type: 'date', value: form.endDate, onChange: (e) => setForm((prev) => ({ ...prev, endDate: e.target.value })), style: input }),
-            h('input', { key: 'c', type: 'number', min: 1, value: form.capacityDays, onChange: (e) => setForm((prev) => ({ ...prev, capacityDays: Number(e.target.value) || 1 })), style: Object.assign({ width: 80 }, input) }),
-            h(Btn, { key: 'b', tone: 'primary', busy: busy === 'create', onClick: create }, '创建迭代'),
-          ]),
+        h('div', { key: 'new', style: { display: 'flex', alignItems: 'center', gap: T.space.sm } }, [
+          h('strong', { key: 't', style: { fontSize: T.font.sub } }, '迭代（' + iterations.length + '）'),
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          h(Btn, { key: 'b', tone: 'primary', onClick: () => { setNotice(null); setCreating(true) } }, '新增迭代'),
         ]),
+        creating
+          ? h(Modal, {
+              key: 'modal',
+              title: '新增迭代',
+              onClose: () => setCreating(false),
+              footer: [
+                h(Btn, { key: 'c', onClick: () => setCreating(false) }, '取消'),
+                h(Btn, { key: 'k', tone: 'primary', busy: busy === 'create', onClick: () => { create(); setCreating(false) } }, '创建迭代'),
+              ],
+            }, [
+              h(Field, { key: 'n', label: '迭代名称' }, h('input', { value: form.name, onChange: (e) => setForm((prev) => ({ ...prev, name: e.target.value })), style: Object.assign({ width: '100%' }, input) })),
+              h(Field, { key: 'g', label: '目标（可选）' }, h('input', { value: form.goal, onChange: (e) => setForm((prev) => ({ ...prev, goal: e.target.value })), style: Object.assign({ width: '100%' }, input) })),
+              h('div', { key: 'd', style: { display: 'flex', gap: T.space.sm } }, [
+                h(Field, { key: 's', label: '开始日期' }, h('input', { type: 'date', value: form.startDate, onChange: (e) => setForm((prev) => ({ ...prev, startDate: e.target.value })), style: Object.assign({ width: '100%' }, input) })),
+                h(Field, { key: 'e', label: '结束日期' }, h('input', { type: 'date', value: form.endDate, onChange: (e) => setForm((prev) => ({ ...prev, endDate: e.target.value })), style: Object.assign({ width: '100%' }, input) })),
+              ]),
+              h(Field, { key: 'c', label: '容量（人日）' }, h('input', { type: 'number', min: 1, value: form.capacityDays, onChange: (e) => setForm((prev) => ({ ...prev, capacityDays: Number(e.target.value) || 1 })), style: Object.assign({ width: 120 }, input) })),
+            ])
+          : null,
         notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
         !list.data ? h(Spinner, { key: 'l' }) : iterations.length === 0 ? h(Empty, { key: 'e', text: '还没有迭代。' }) : h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: 8 } },
           iterations.map((item) => h('div', { key: item.id, style: Object.assign({}, card, { padding: 10 }) }, [
@@ -2497,13 +2481,309 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    // Clarify page: the single registration entry. Left = pending box + pool,
+    // right = the registration form that jumps straight into the requirement page.
+    function ClarifyPage({ projectId, onManage }) {
+      const reqs = useApi(projectId ? '/projects/' + projectId + '/requirements?limit=200' : '')
+      const [draft, setDraft] = useState({ title: '', sourceText: '' })
+      const [notice, setNotice] = useState(null)
+      const [busy, setBusy] = useState('')
+      const all = reqs.data ? reqs.data.requirements || [] : []
+      const pending = all.filter((item) => item.status === '需求调研中')
+      const pool = all.filter((item) => item.status !== '需求调研中')
+
+      async function submit() {
+        if (!draft.title.trim()) {
+          setNotice({ text: '标题不能为空', tone: 'error' })
+          return
+        }
+        setBusy('create')
+        setNotice(null)
+        try {
+          const body = await api('/projects/' + projectId + '/requirements', {
+            method: 'POST',
+            body: { title: draft.title.trim(), sourceText: draft.sourceText },
+          })
+          setDraft({ title: '', sourceText: '' })
+          setNotice({ text: '已登记，进入需求管理页继续澄清。', tone: 'ok' })
+          onManage(body.requirement.id)
+        } catch (error) {
+          setNotice({ text: error.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      function line(item) {
+        return h('button', {
+          key: item.id,
+          type: 'button',
+          onClick: () => onManage(item.id),
+          style: {
+            display: 'flex', alignItems: 'center', gap: 8, width: '100%', textAlign: 'left',
+            padding: '8px 10px', borderRadius: T.radius.control, border: '1px solid transparent',
+            background: 'transparent', color: C.text, cursor: 'pointer', fontSize: T.font.body,
+          },
+          onMouseEnter: (event) => { event.currentTarget.style.background = C.layer2 },
+          onMouseLeave: (event) => { event.currentTarget.style.background = 'transparent' },
+        }, [
+          h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub, minWidth: 118 } }, item.code || '待澄清'),
+          h(Chip, { key: 's', tone: statusTone(item.status) }, item.status),
+          h('span', { key: 't', style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.title),
+        ])
+      }
+
+      return h('div', { style: { display: 'flex', gap: T.space.lg, alignItems: 'flex-start' } }, [
+        h('div', { key: 'left', style: Object.assign({}, card, { width: 380, flexShrink: 0, maxHeight: 'calc(100vh - 160px)', overflow: 'auto' }) }, [
+          h(Section, { key: 'p', title: '待澄清箱（' + pending.length + '）' }, [
+            pending.length ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 2 } }, pending.map(line))
+              : h(Empty, { key: 'e', text: '没有待澄清需求' }),
+          ]),
+          h(Section, { key: 'r', title: '需求池（' + pool.length + '）' }, [
+            pool.length ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 2 } }, pool.map(line))
+              : h(Empty, { key: 'e', text: '还没有入池需求' }),
+          ]),
+        ]),
+        h('div', { key: 'right', style: Object.assign({}, card, { flex: 1, minWidth: 0 }) }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: '0 0 ' + T.space.md + 'px' } }, '需求澄清'),
+          h('div', { key: 'd', style: { fontSize: T.font.small, color: C.sub, marginBottom: T.space.md } },
+            '登记即进入需求管理页，不新开会话。澄清清单齐全后可在管理页确认入池并分配编号。'),
+          notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
+          h('div', { key: 'f', style: { display: 'flex', flexDirection: 'column', gap: T.space.sm } }, [
+            h(Field, { key: 'ti', label: '需求标题' }, h('input', {
+              placeholder: '一句话说清要解决的问题',
+              value: draft.title,
+              onChange: (event) => setDraft((prev) => ({ ...prev, title: event.target.value })),
+              style: Object.assign({ width: '100%' }, inputCss),
+            })),
+            h(Field, { key: 'sr', label: '原始材料（可选）' }, h('textarea', {
+              rows: 8,
+              placeholder: '粘贴会议记录、聊天记录或文档片段；多条诉求可用空行或序号分段。',
+              value: draft.sourceText,
+              onChange: (event) => setDraft((prev) => ({ ...prev, sourceText: event.target.value })),
+              style: Object.assign({ width: '100%', resize: 'vertical' }, inputCss),
+            })),
+            h('div', { key: 'b', style: { display: 'flex', justifyContent: 'flex-end', marginTop: T.space.sm } }, [
+              h(Btn, { tone: 'primary', busy: busy === 'create', onClick: submit }, '澄清需求'),
+            ]),
+          ]),
+        ]),
+      ])
+    }
+
+    // Pool page: browsing only, creation happens in a modal.
+    function PoolPage({ projectId, onManage, onDetail }) {
+      const reqs = useApi(projectId ? '/projects/' + projectId + '/requirements?limit=200' : '')
+      const iterations = useApi(projectId ? '/projects/' + projectId + '/iterations' : '')
+      const [keyword, setKeyword] = useState('')
+      const [status, setStatus] = useState('')
+      const [iterationId, setIterationId] = useState('')
+      const [creating, setCreating] = useState(false)
+      const [draft, setDraft] = useState({ title: '', sourceText: '' })
+      const [notice, setNotice] = useState(null)
+      const [busy, setBusy] = useState('')
+      const all = reqs.data ? reqs.data.requirements || [] : []
+      const iterationOptions = iterations.data ? iterations.data.iterations || [] : []
+      const rows = all.filter((item) =>
+        (!keyword || item.title.includes(keyword) || (item.code || '').toUpperCase().includes(keyword.toUpperCase())) &&
+        (!status || item.status === status) &&
+        (!iterationId || item.iteration_id === iterationId))
+
+      async function create() {
+        if (!draft.title.trim()) { setNotice({ text: '标题不能为空', tone: 'error' }); return }
+        setBusy('create')
+        try {
+          await api('/projects/' + projectId + '/requirements', { method: 'POST', body: { title: draft.title.trim(), sourceText: draft.sourceText } })
+          setDraft({ title: '', sourceText: '' })
+          setCreating(false)
+          reqs.reload()
+          setNotice({ text: '已新增，可在待澄清箱继续处理。', tone: 'ok' })
+        } catch (error) {
+          setNotice({ text: error.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      function row(item) {
+        return h('div', { key: item.id, style: Object.assign({}, card, { padding: '10px 12px' }) }, [
+          h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } }, [
+            h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub, minWidth: 118 } }, item.code || '待澄清'),
+            h(Chip, { key: 's', tone: statusTone(item.status) }, item.status),
+            h('span', { key: 't', style: { flex: 1, minWidth: 200, fontSize: T.font.body } }, item.title),
+            h('span', { key: 'p', style: { fontSize: T.font.meta, color: C.sub } }, item.priority ? item.priority.grade || '' : ''),
+            h('span', { key: 'i', style: { fontSize: T.font.meta, color: C.sub } }, item.iteration_id ? '已排期' : '未排期'),
+            h(Btn, { key: 'm', small: true, onClick: () => onManage(item.id) }, '需求管理'),
+            h(Btn, { key: 'd', small: true, onClick: () => onDetail(item.id) }, '详情'),
+          ]),
+        ])
+      }
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
+        h('div', { key: 'bar', style: { display: 'flex', alignItems: 'center', gap: T.space.sm, flexWrap: 'wrap' } }, [
+          h('input', { key: 'k', placeholder: '搜索标题/编号', value: keyword, onChange: (e) => setKeyword(e.target.value), style: Object.assign({ width: 220 }, inputCss) }),
+          h('select', { key: 's', value: status, onChange: (e) => setStatus(e.target.value), style: inputCss },
+            [''].concat(STATUS_NAMES).map((name) => h('option', { key: name || 'all', value: name }, name || '全部状态'))),
+          h('select', { key: 'i', value: iterationId, onChange: (e) => setIterationId(e.target.value), style: inputCss },
+            [h('option', { key: 'all', value: '' }, '全部迭代')].concat(iterationOptions.map((it) => h('option', { key: it.id, value: it.id }, it.name)))),
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          h(Btn, { key: 'n', tone: 'primary', onClick: () => { setNotice(null); setCreating(true) } }, '新增需求'),
+        ]),
+        notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
+        reqs.error ? h(Notice, { key: 'e', text: reqs.error, tone: 'error' }) : null,
+        !reqs.data ? h(Spinner, { key: 'l' }) : rows.length === 0
+          ? h(Empty, { key: 'e', text: '没有匹配的需求' })
+          : h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: T.space.sm } }, rows.map(row)),
+        creating
+          ? h(Modal, {
+              key: 'modal',
+              title: '新增需求',
+              onClose: () => setCreating(false),
+              footer: [
+                h(Btn, { key: 'c', onClick: () => setCreating(false) }, '取消'),
+                h(Btn, { key: 'k', tone: 'primary', busy: busy === 'create', onClick: create }, '确认新增'),
+              ],
+            }, [
+              h(Field, { key: 't', label: '标题' }, h('input', {
+                value: draft.title,
+                onChange: (event) => setDraft((prev) => ({ ...prev, title: event.target.value })),
+                style: Object.assign({ width: '100%' }, inputCss),
+              })),
+              h(Field, { key: 's', label: '原始材料（可选）' }, h('textarea', {
+                rows: 5,
+                value: draft.sourceText,
+                onChange: (event) => setDraft((prev) => ({ ...prev, sourceText: event.target.value })),
+                style: Object.assign({ width: '100%' }, inputCss),
+              })),
+            ])
+          : null,
+      ])
+    }
+
+    // Read-only dossier: everything the requirement accumulated, one page.
+    function DossierPage({ requirementId, onBack, onManage }) {
+      const data = useApi(requirementId ? '/requirements/' + requirementId + '/dossier' : '')
+      const [preview, setPreview] = useState(null)
+      const [busy, setBusy] = useState('')
+      async function openPreview(url, label) {
+        setBusy('preview')
+        try {
+          const response = await fetch(API + url, { credentials: 'include', cache: 'no-store', headers: { 'x-pmdesk-role': actRole } })
+          if (!response.ok) throw new Error('预览失败：' + response.status)
+          setPreview({ label, html: await response.text() })
+        } catch (error) {
+          setPreview({ label, html: '<p>' + error.message + '</p>' })
+        } finally {
+          setBusy('')
+        }
+      }
+      if (data.error) return h('div', { style: { padding: 16 } }, h(Notice, { text: data.error, tone: 'error' }))
+      if (!data.data) return h('div', { style: { padding: 16, color: C.sub } }, '加载中…')
+      const d = data.data
+      const r = d.requirement
+      const clar = d.clarification || {}
+      const requester = d.requester || {}
+      const analysis = d.analysis ? d.analysis.analysis || {} : null
+      const kv = (rows) => h('div', { style: { display: 'grid', gridTemplateColumns: '120px 1fr', gap: '6px 12px', fontSize: T.font.body } },
+        rows.filter((row) => row[1] != null && row[1] !== '').map((row, index) => [
+          h('span', { key: 'k' + index, style: { color: C.sub, fontSize: T.font.small } }, row[0]),
+          h('span', { key: 'v' + index }, String(row[1])),
+        ]))
+      const functions = analysis && Array.isArray(analysis.functions) ? analysis.functions : []
+      const rules = analysis && Array.isArray(analysis.rules) ? analysis.rules : []
+      const prototypes = d.prototypes || []
+      const pages = prototypes.length ? prototypes[0].pages || [] : []
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.lg } }, [
+        h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: T.space.sm, flexWrap: 'wrap' } }, [
+          h(Btn, { key: 'b', small: true, onClick: onBack }, '← 返回'),
+          h('h2', { key: 't', style: { fontSize: T.font.page, fontWeight: 600, margin: 0 } }, r.title),
+          h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, r.code || '未编号'),
+          h(Chip, { key: 's', tone: statusTone(r.status) }, r.status),
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          h(Btn, { key: 'm', small: true, tone: 'primary', onClick: onManage }, '进入需求管理'),
+        ]),
+        preview
+          ? h(Modal, { key: 'pv', title: preview.label, wide: true, onClose: () => setPreview(null) }, [
+              h('div', { key: 'h', style: { maxHeight: '70vh', overflow: 'auto', background: '#fff', borderRadius: 10, padding: 12 }, dangerouslySetInnerHTML: { __html: preview.html } }),
+            ])
+          : null,
+        h('div', { key: 'basic', style: card }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '基本信息'),
+          kv([
+            ['编号', r.code || '未编号'],
+            ['状态', d.basic.statusLabel],
+            ['优先级', (d.basic.priority || {}).grade || '未评分'],
+            ['所属迭代', d.basic.iterationId || '未排期'],
+            ['提出人', [requester.enterprise, requester.department, requester.name].filter(Boolean).join(' / ')],
+            ['涉及应用', (d.involvedApps || []).map((item) => item.name + (item.confidence ? '（' + item.confidence + '）' : '')).join('、')],
+            ['创建时间', fmt(d.basic.createdAt)],
+            ['更新时间', fmt(d.basic.updatedAt)],
+          ]),
+        ]),
+        h('div', { key: 'clar', style: card }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '需求澄清'),
+          kv([
+            ['角色', clar.roles],
+            ['目标', clar.goal],
+            ['范围', clar.scope],
+            ['边界', clar.boundary],
+            ['验收口径', clar.acceptance],
+            ['提出方', [requester.enterprise, requester.department, requester.name, requester.levelText || requester.level].filter(Boolean).join(' / ')],
+          ]),
+        ]),
+        h('div', { key: 'an', style: card }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '需求分析' + (d.analysis ? ' · V' + d.analysis.version : '')),
+          analysis
+            ? h('div', { key: 'b', style: { display: 'flex', flexDirection: 'column', gap: 8, fontSize: T.font.body } }, [
+                h('div', { key: 'd', style: { whiteSpace: 'pre-wrap' } }, analysis.description || '（无描述）'),
+                h('div', { key: 'f' }, '功能：' + (functions.length ? functions.map((fn) => (typeof fn === 'string' ? fn : fn.name)).join('、') : '—')),
+                h('div', { key: 'r' }, '规则：' + (rules.length ? rules.map((rule) => (typeof rule === 'string' ? rule : rule.name || rule.rule)).join('；') : '—')),
+                h('div', { key: 'i' }, '集成：' + (analysis.integration || '—')),
+                h('div', { key: 'a' }, '验收：' + (analysis.acceptance || '—')),
+              ])
+            : h(Empty, { key: 'e', text: '还没有分析版本' }),
+        ]),
+        h('div', { key: 'flow', style: card }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '流程图（' + (d.flowcharts || []).length + '）'),
+          (d.flowcharts || []).length
+            ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                (d.flowcharts || []).map((item) => h('div', { key: item.id, style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: T.font.body } }, [
+                  h('span', { key: 'n', style: { flex: 1 } }, item.renderer + ' · 分析版本 V' + item.analysisVersion),
+                  h(Btn, { key: 'v', small: true, busy: busy === 'preview', onClick: () => openPreview('/flowcharts/' + item.id + '/html', '流程图') }, '预览'),
+                ])))
+            : h(Empty, { key: 'e', text: '还没有流程图' }),
+        ]),
+        h('div', { key: 'proto', style: card }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '界面原型' + (prototypes.length ? ' · V' + prototypes[0].version + ' · ' + prototypes[0].status : '')),
+          pages.length
+            ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                pages.map((page, index) => h('div', { key: index, style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: T.font.body } }, [
+                  h('span', { key: 'n', style: { flex: 1 } }, page.name || '第 ' + (index + 1) + ' 页'),
+                  h(Btn, { key: 'v', small: true, busy: busy === 'preview', onClick: () => openPreview('/prototypes/' + prototypes[0].id + '/html?page=' + index, page.name || '原型') }, '预览'),
+                ])))
+            : h(Empty, { key: 'e', text: '还没有界面原型' }),
+        ]),
+        h('div', { key: 'log', style: card }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '操作日志（' + (d.events || []).length + '）'),
+          h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: T.font.small } },
+            (d.events || []).map((event) => h('div', { key: event.id, style: { display: 'flex', gap: 8 } }, [
+              h('span', { key: 't', style: { color: C.sub, minWidth: 140 } }, fmt(event.at)),
+              h(Chip, { key: 'ty', tone: C.idle }, event.type),
+              h('span', { key: 'm', style: { flex: 1 } }, event.message || ''),
+            ]))),
+        ]),
+      ])
+    }
+
     function Workbench() {
       const projects = useApi('/projects?includeArchived=1')
+      const health = useApi('/health')
       const [projectId, setProjectId] = useLocal('pmdesk.projectId', '')
       const [section, setSection] = useLocal('pmdesk.section', 'workbench')
-      const [showProjects, setShowProjects] = useState(false)
       const [role, setRole] = useLocal('pmdesk.role', 'pm')
-      const [search, setSearch] = useState('')
+      const [view, setView] = useState(null)
+      const [showProjects, setShowProjects] = useState(false)
+      const [menu, setMenu] = useState(false)
       const [notice, setNotice] = useState(null)
       const [tick, setTick] = useState(0)
       useEffect(() => { setActRole(role) }, [role])
@@ -2513,26 +2793,23 @@ window.__ModuleLoader__.load({
       useEffect(() => { announce = (text, tone) => setNotice({ text, tone: tone || 'ok' }) }, [])
 
       const project = useApi(projectId ? '/projects/' + projectId : '')
-
-      const openRequirement = useCallback(async (requirementId) => {
-        setNotice(null)
-        try {
-          const body = await api('/session/open', { method: 'POST', body: { requirementId } })
-          const ui = host && host.get ? host.get('uiWorkspace') : null
-          if (ui && ui.openSession) ui.openSession(body.sessionId)
-          setNotice({ text: '已打开需求会话；在会话顶部切到 “Pmdesk” 视图继续。', tone: 'ok' })
-        } catch (error) {
-          setNotice({ text: error.message, tone: 'error' })
-        }
-      }, [])
+      const current = project.data ? project.data.project : null
 
       function refreshAll() {
         projects.reload()
         if (project.reload) project.reload()
         setTick((value) => value + 1)
       }
+      function pickProject(id) {
+        if (id === '__new__') { setShowProjects(true); setMenu(false); return }
+        setProjectId(id)
+        setShowProjects(false)
+        setView(null)
+        setSection('workbench')
+      }
+      function openManage(id) { setNotice(null); setView({ mode: 'manage', id }) }
+      function openDossier(id) { setNotice(null); setView({ mode: 'dossier', id }) }
 
-      const current = project.data ? project.data.project : null
       const tabs = [
         { key: 'workbench', label: 'PM 工作台' },
         { key: 'clarify', label: '需求澄清' },
@@ -2541,14 +2818,56 @@ window.__ModuleLoader__.load({
         { key: 'deliverables', label: '输出物' },
         { key: 'settings', label: '设置' },
       ]
-      const pickProject = (id) => {
-        if (id === '__new__') {
-          setShowProjects(true)
-          return
-        }
-        setProjectId(id)
-        setShowProjects(false)
-      }
+      const dataDir = health.data && health.data.dataDir ? health.data.dataDir : 'C:\\Users\\5\\.dsh\\pmdesk'
+      const version = health.data && health.data.version ? health.data.version : 1
+
+      const refreshIcon = h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' }, [
+        h('path', { key: 'a', d: 'M13 8a5 5 0 1 1-1.6-3.7', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round' }),
+        h('path', { key: 'b', d: 'M13 2.5V5h-2.5', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+      ])
+
+      const listBody = section === 'workbench'
+        ? h(OverviewPanel, { key: 'ov', projectId, tick })
+        : section === 'clarify'
+          ? h(ClarifyPage, { key: 'cl', projectId, onManage: openManage })
+          : section === 'pool'
+            ? h(PoolPage, { key: 'pl', projectId, onManage: openManage, onDetail: openDossier })
+            : section === 'iterations'
+              ? h(IterationsPanel, { key: 'it', projectId })
+              : section === 'deliverables'
+                ? h(DeliverablesPanel, { key: 'dl', projectId })
+                : h(SettingsHome, { key: 'st', projectId, onRefresh: refreshAll })
+
+      const body = view && view.mode === 'dossier'
+        ? h(DossierPage, { key: 'ds', requirementId: view.id, onBack: () => setView(null), onManage: () => openManage(view.id) })
+        : view && view.mode === 'manage'
+          ? h(RequirementWorkspace, { key: 'mg', requirementId: view.id, role, setRole, onBack: () => setView(null), onDossier: () => openDossier(view.id) })
+          : h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: T.space.lg } }, [
+              current
+                ? h('div', { key: 'title', style: { display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' } }, [
+                    h('h2', { key: 'n', style: { fontSize: T.font.page, fontWeight: 600, margin: 0 } }, current.name),
+                    h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, current.code),
+                    current.status === 'archived' ? h(Chip, { key: 'a', tone: C.idle }, '已归档') : null,
+                  ])
+                : null,
+              showProjects || !projectId
+                ? h('div', { key: 'projects', style: card }, [
+                    h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', marginBottom: T.space.md } }, [
+                      h('strong', { key: 't', style: { fontSize: T.font.sub } }, '项目'),
+                      h('span', { key: 'sp', style: { flex: 1 } }),
+                      h(Btn, { key: 'c', small: true, onClick: () => setShowProjects(false) }, '收起'),
+                    ]),
+                    h(ProjectsPanel, {
+                      key: 'p',
+                      projectId,
+                      onPick: (id) => { setProjectId(id); setShowProjects(false); setSection('workbench') },
+                      onRefresh: refreshAll,
+                    }),
+                  ])
+                : null,
+              projectId && !showProjects ? listBody : null,
+            ])
+
       return h('div', { style: { height: '100%', display: 'flex', flexDirection: 'column', background: C.bg, color: C.text, fontSize: T.font.body } }, [
         h('header', {
           key: 'head',
@@ -2557,7 +2876,7 @@ window.__ModuleLoader__.load({
             padding: '0 ' + T.space.xl + 'px',
             display: 'flex',
             alignItems: 'center',
-            gap: T.space.md,
+            gap: T.space.lg,
             borderBottom: '1px solid ' + C.border,
             background: C.layer1,
             flexShrink: 0,
@@ -2567,35 +2886,69 @@ window.__ModuleLoader__.load({
             h('strong', { key: 'n', style: { fontSize: T.font.sub, fontWeight: 600 } }, 'Pmdesk'),
             h('span', { key: 's', style: { fontSize: T.font.meta, color: C.sub } }, '产品经理工作台'),
           ]),
-          h('div', { key: 'tabs', style: { flex: 1, minWidth: 0, display: 'flex', justifyContent: 'center' } }, [
-            h(SegmentedTabs, { items: tabs, value: section, onChange: setSection }),
+          h('div', { key: 'tabs', style: { display: 'flex', flexShrink: 0 } }, [
+            h(SegmentedTabs, { items: tabs, value: section, onChange: (next) => { setSection(next); setView(null) } }),
           ]),
-          h('div', { key: 'right', style: { display: 'flex', alignItems: 'center', gap: T.space.sm, flexShrink: 0 } }, [
-            h('input', {
-              key: 's',
-              placeholder: '搜索需求',
-              value: search,
-              onChange: (e) => { setSearch(e.target.value); if (e.target.value) setSection('pool') },
-              style: Object.assign({ width: 180, height: T.control.input }, inputCss),
-            }),
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          h('div', { key: 'right', style: { display: 'flex', alignItems: 'center', gap: T.space.sm, flexShrink: 0, position: 'relative' } }, [
             projects.data
               ? h('select', {
                   key: 'p',
                   value: projectId,
                   onChange: (e) => pickProject(e.target.value),
-                  style: Object.assign({ height: T.control.input, maxWidth: 220 }, inputCss),
+                  style: Object.assign({ height: T.control.input, maxWidth: 240 }, inputCss),
                 }, [h('option', { key: '', value: '' }, '选择项目')]
                   .concat((projects.data.projects || []).map((item) => h('option', { key: item.id, value: item.id }, item.name + ' · ' + item.code)))
                   .concat([h('option', { key: '__new__', value: '__new__' }, '＋ 新建项目')]))
               : null,
-            h('select', {
-              key: 'r',
-              title: '当前身份（权限由服务端校验）',
-              value: role,
-              onChange: (e) => setRole(e.target.value),
-              style: Object.assign({ height: T.control.input, width: 92 }, inputCss),
-            }, ['pm', 'reviewer', 'developer', 'admin'].map((item) => h('option', { key: item, value: item }, item))),
-            h(Btn, { key: 'refresh', small: true, onClick: refreshAll }, '刷新'),
+            h('button', {
+              key: 'refresh',
+              type: 'button',
+              title: '刷新',
+              'aria-label': '刷新',
+              onClick: refreshAll,
+              style: {
+                width: T.control.icon, height: T.control.icon, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                border: '1px solid ' + C.border, borderRadius: T.radius.control, background: C.layer1, color: C.sub, cursor: 'pointer',
+              },
+            }, refreshIcon),
+            h('button', {
+              key: 'avatar',
+              type: 'button',
+              title: '个人中心',
+              'aria-label': '个人中心',
+              onClick: () => setMenu((prev) => !prev),
+              style: {
+                width: T.control.avatar, height: T.control.avatar, borderRadius: '50%', border: '1px solid ' + C.border,
+                background: C.layer2, color: C.text, cursor: 'pointer', fontSize: T.font.small, fontWeight: 600,
+              },
+            }, role.slice(0, 1).toUpperCase()),
+            menu
+              ? h('div', {
+                  key: 'menu',
+                  style: Object.assign({}, card, {
+                    position: 'absolute', top: T.topbar - 8, right: 0, width: 240, padding: 10, zIndex: 20, boxShadow: T.shadow.float,
+                  }),
+                }, [
+                  h('div', { key: 'id', style: { fontSize: T.font.small, color: C.sub, marginBottom: 8 } },
+                    '本机用户 · ' + (health.data && health.data.user ? health.data.user.title : '产品经理')),
+                  h('div', { key: 'r', style: { display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 8 } },
+                    ['pm', 'reviewer', 'developer', 'admin'].map((item) => h('button', {
+                      key: item,
+                      type: 'button',
+                      onClick: () => { setRole(item); setMenu(false) },
+                      style: {
+                        display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 8px',
+                        borderRadius: T.radius.chip, border: 'none', background: item === role ? C.layer2 : 'transparent',
+                        color: C.text, cursor: 'pointer', fontSize: T.font.body,
+                      },
+                    }, [h('span', { key: 'l' }, item), item === role ? h('span', { key: 'c', style: { color: C.sub } }, '当前') : null]))),
+                  h('div', { key: 'd', style: { borderTop: '1px solid ' + C.border, paddingTop: 8, fontSize: T.font.meta, color: C.sub, wordBreak: 'break-all' } },
+                    '数据目录：' + dataDir),
+                  h('div', { key: 'a', style: { marginTop: 4, fontSize: T.font.meta, color: C.sub } },
+                    'Pmdesk 插件 v' + version + ' · 权限由内核校验'),
+                ])
+              : null,
           ]),
         ]),
         h('div', { key: 'body', style: { flex: 1, minHeight: 0, overflow: 'auto' } }, [
@@ -2604,44 +2957,8 @@ window.__ModuleLoader__.load({
             style: { maxWidth: T.contentMax, margin: '0 auto', padding: T.space.page, display: 'flex', flexDirection: 'column', gap: T.space.lg },
           }, [
             notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
-            !projectId ? h(Empty, { key: 'e', text: '先在右上角选择项目，或点「＋ 新建项目」创建一个。' }) : null,
-            showProjects || !projectId
-              ? h('div', { key: 'projects', style: card }, [
-                  h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', marginBottom: T.space.md } }, [
-                    h('strong', { key: 't', style: { fontSize: T.font.sub } }, '项目'),
-                    h('span', { key: 'sp', style: { flex: 1 } }),
-                    h(Btn, { key: 'c', small: true, onClick: () => setShowProjects(false) }, '收起'),
-                  ]),
-                  h(ProjectsPanel, {
-                    key: 'p',
-                    projectId,
-                    onPick: (id) => { setProjectId(id); setShowProjects(false); setSection('workbench') },
-                    onRefresh: refreshAll,
-                  }),
-                ])
-              : null,
-            projectId && !showProjects
-              ? h('div', { key: 'content', style: { display: 'flex', flexDirection: 'column', gap: T.space.lg } }, [
-                  current
-                    ? h('div', { key: 'title', style: { display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' } }, [
-                        h('h2', { key: 'n', style: { fontSize: T.font.page, fontWeight: 600, margin: 0 } }, current.name),
-                        h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, current.code),
-                        current.status === 'archived' ? h(Chip, { key: 'a', tone: C.idle }, '已归档') : null,
-                      ])
-                    : null,
-                  section === 'workbench'
-                    ? h(OverviewPanel, { key: 'ov', projectId, tick })
-                    : section === 'clarify'
-                      ? h(RequirementsPanel, { key: 'rq', projectId, onOpen: openRequirement, search })
-                      : section === 'pool'
-                        ? h(RequirementsPanel, { key: 'pl', projectId, onOpen: openRequirement, search })
-                        : section === 'iterations'
-                          ? h(IterationsPanel, { key: 'it', projectId })
-                          : section === 'deliverables'
-                            ? h(DeliverablesPanel, { key: 'dl', projectId })
-                            : h(SettingsHome, { key: 'st', projectId, onRefresh: refreshAll }),
-                ])
-              : null,
+            !projectId && !showProjects ? h(Empty, { key: 'e', text: '先选择一个项目，或点「＋ 新建项目」创建一个。' }) : null,
+            projectId || showProjects ? body : null,
           ]),
         ]),
       ])
@@ -2733,9 +3050,6 @@ window.__ModuleLoader__.load({
         )
         ctx.slots.inject('sidebar.panellist', () =>
           ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: 'Pmdesk' }, Icon),
-        )
-        ctx.slots.inject('conversation.view', () =>
-          ctx.slots.register({ name: 'conversation.view', id: PANEL_ID, order: 20, label: 'Pmdesk' }, RequirementView),
         )
         ctx.slots.inject('settings.section', () =>
           ctx.slots.register({ name: 'settings.section', id: PANEL_ID, order: 40, label: 'Pmdesk 技能库' }, SettingsSkills),
