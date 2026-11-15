@@ -13,6 +13,7 @@ import {
   getProposal,
   getRequirement,
   gapsOf,
+  listPendingProposals,
   markProposal,
   proposalView,
   scopeOf,
@@ -126,6 +127,12 @@ registerAction('update_clarification', ({ payload, req, project, user }) => {
 registerAction('confirm_requirement', ({ payload, req, project, user, role }) => {
   requireAction(role, 'requirement.confirm')
   if (req.status !== '需求调研中') throw new ProposalError('仅需求调研中的需求可确认')
+  const openClarify = listPendingProposals(req.id).filter(item => item.action === 'update_clarification')
+  if (openClarify.length) {
+    throw new ProposalError('会话里还有待确认的澄清内容，请先在会话中确认，再确认入池分配编号', {
+      details: { pending: openClarify.map(item => item.id) },
+    })
+  }
   const gaps = gapsOf(req, project)
   if (gaps.length) {
     throw new ProposalError(`确认清单不完整：${gaps.map(field => CLARIFY_LABELS[field]).join('、')}`, { details: { gaps } })

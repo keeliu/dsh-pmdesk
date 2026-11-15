@@ -37,12 +37,14 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
 5. 先用 pmdesk_query 读取需求现状与缺口，再决定下一步；一次只推进一个环节。
 6. 澄清一次最多问 4 个问题，每题 2–4 个选项；提出方需要企业、部门、姓名、级别四项齐全。
 7. 需要用户确认时明确说明「确认后才会写库」，不要用模糊措辞代替确认。
-8. 需求工作台就在本会话的「Pmdesk」视图里（只读产物 + 确认按钮）；用户也可以在该视图里确认提案，确认后无需重复提交。
+8. 需求工作台就在本会话的「Pmdesk」视图里（左会话、右结构化预览）。**确认入口就是本会话**：用户回复「确认」后你调用 pmdesk_confirm_action，不要引导用户去页面点按钮；确认后无需重复提交。
 9. 当前会话已绑定项目与需求；pmdesk_query 可查 projects / project / requirements / iterations / iteration / deliverables / skills。
 10. 项目、迭代、交付物与技能绑定都是只读事实；要创建项目或迭代、分配迭代、导出交付物，仍用 pmdesk_propose_action 提交提案（create_project / create_iteration / assign_iteration / export_deliverable）。
 11. 绑定到当前项目的技能已经物化到项目目录，按 DSH 技能目录正常调用；不要自行读取数据库或文件系统绕过工具。
 12. 产物文档（Markdown）就在会话工作区的 outputs/ 下：用户在会话里确认过的内容，要用文件工具直接改写对应 .md（路径以 pmdesk_query kind=outputs 返回的 relPath 为准），改完用一句话说明改了哪几段；不要只复述结论，也不要声称已改而实际没写。
-13. 产物文件不是业务事实：改 .md 只影响文档，不会改澄清字段、状态或分析版本；这些仍然只能通过提案 + 确认。`
+13. 产物文件不是业务事实：改 .md 只影响文档，不会改澄清字段、状态或分析版本；这些仍然只能通过提案 + 确认。
+14. 用户在本会话里明确确认（「确认」「可以」「就这样」）时，调用 pmdesk_confirm_action 应用对应 pending 提案；用户没有明确确认时绝不调用，也不要替用户假设同意。
+15. 待确认的澄清内容会实时显示在工作台右栏（标「待确认」）；确认后才写库，整份澄清确认入池后才分配需求编号，然后才进入需求分析。`
 
 const REQUIREMENT_ID = { type: 'string', description: '需求 id（R-...）' }
 
@@ -160,7 +162,57 @@ export function apply(ctx) {
           action: row.action,
           status: row.status,
           summary: row.diff_json ? (JSON.parse(row.diff_json).summary || '') : '',
-          next: '等待用户在页面或卡片上确认；确认前不会写入任何业务数据。',
+          next: '等待用户在本会话中回复「确认」，然后用 pmdesk_confirm_action 应用；确认前不会写入任何业务数据。',
+        }
+      },
+    }),
+  )
+
+  ctx.effect(() =>
+    ctx.tools.register({
+      name: 'pmdesk_confirm_action',
+      description:
+        '应用一条待确认的 pmdesk 提案（用户在本会话明确确认后才可调用）。只接受 pending 提案；会被内核的权限与门禁再次校验。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          proposalId: { type: 'string', description: '待确认提案 id（PROP-...）' },
+          note: { type: 'string', description: '用户确认时说的话，用于审计说明' },
+        },
+        required: ['proposalId'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            proposalId: { type: 'string' },
+            action: { type: 'string' },
+            status: { type: 'string' },
+            summary: { type: 'string' },
+          },
+        },
+        render(_args, value) {
+          return textResult(`已按确认应用 ${value.proposalId}（${value.action || '未知动作'}）：${value.status}`)
+        },
+      },
+      async execute(args) {
+        const kernel = await ready
+        const actor = kernel.identity.resolveActor('pm')
+        const row = kernel.repo.getProposal(args.proposalId)
+        if (!row) throw new Error(`提案不存在：${args.proposalId}`)
+        if (row.status !== 'pending') throw new Error(`提案已处理（当前状态：${row.status}），不能重复确认`)
+        const applied = kernel.proposals.applyProposal({
+          proposalId: args.proposalId,
+          user: actor,
+          role: 'pm',
+          note: args.note || '',
+        })
+        return {
+          proposalId: args.proposalId,
+          action: applied.proposal.action,
+          status: applied.proposal.status,
+          summary: args.note || '',
         }
       },
     }),

@@ -593,20 +593,23 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ClarifyForm({ requirement, onDone, onError }) {
+    function ClarifyForm({ requirement, pending, onDone, onError }) {
       const initial = requirement.clarification_json || {}
       const requester = requirement.requester_json || {}
+      const proposed = pending && pending.payload && pending.payload.values ? pending.payload.values : {}
+      const proposedRequester = proposed.requester || {}
+      const proposedApps = Array.isArray(proposed.involvedApps) ? proposed.involvedApps : []
       const [form, setForm] = useState({
-        roles: initial.roles || '',
-        goal: initial.goal || '',
-        scope: initial.scope || '',
-        boundary: initial.boundary || '',
-        acceptance: initial.acceptance || '',
-        enterprise: requester.enterprise || '',
-        department: requester.department || '',
-        name: requester.name || '',
-        level: requester.level || '',
-        involvedApps: (requirement.involved_apps_json || []).map((item) => item.name || item).join(','),
+        roles: proposed.roles || initial.roles || '',
+        goal: proposed.goal || initial.goal || '',
+        scope: proposed.scope || initial.scope || '',
+        boundary: proposed.boundary || initial.boundary || '',
+        acceptance: proposed.acceptance || initial.acceptance || '',
+        enterprise: proposedRequester.enterprise || requester.enterprise || '',
+        department: proposedRequester.department || requester.department || '',
+        name: proposedRequester.name || requester.name || '',
+        level: proposedRequester.level || requester.level || '',
+        involvedApps: (proposedApps.length ? proposedApps : (requirement.involved_apps_json || []).map((item) => item.name || item)).join(','),
       })
       const [busy, setBusy] = useState(false)
       const set = (key) => (event) => setForm((prev) => ({ ...prev, [key]: event.target.value }))
@@ -655,6 +658,13 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { style: { display: 'grid', gap: 8 } }, [
+        Object.keys(proposed).length
+          ? h(Notice, {
+              key: 'pending',
+              tone: 'warn',
+              text: '会话里还有一份待确认的澄清（' + Object.keys(proposed).join('、') + '）：在左侧会话里回复「确认」即可写入；确认前这些值只是预览。',
+            })
+          : null,
         ...fields.map(([key, title, hint]) =>
           h('label', { key, style: { display: 'block' } }, [
             h('span', { key: 'l', style: label }, title + ' · ' + hint),
@@ -1789,6 +1799,16 @@ window.__ModuleLoader__.load({
         docOpenRef.current = Boolean(doc)
       }, [split, doc])
 
+      // The agent writes through tools, so the right pane has to poll to show
+      // "what the conversation just confirmed" without a manual refresh.
+      useEffect(() => {
+        if (!requirementId) return undefined
+        const timer = setInterval(() => {
+          if (!dragging) detail.reload()
+        }, 8000)
+        return () => clearInterval(timer)
+      }, [requirementId, dragging])
+
       useEffect(() => {
         if (!dragging) return undefined
         const move = (event) => {
@@ -1874,6 +1894,9 @@ window.__ModuleLoader__.load({
       const flowcharts = data ? data.flowcharts || [] : []
       const prototypes = data ? data.prototypes || [] : []
       const suggestions = data ? data.suggestions || [] : []
+      const pendingClarify = data && data.pending
+        ? data.pending.find((item) => item.action === 'update_clarification') || null
+        : null
 
       async function openPreview(url, label) {
         setBusy('preview')
@@ -2119,10 +2142,11 @@ window.__ModuleLoader__.load({
                                 gapLabels.map((item) => h(Chip, { key: item, tone: C.warn }, item)))
                             : h('div', { key: 'ok', style: { color: C.ok, fontSize: 12 } }, '澄清清单已齐全，可以确认入池。'),
                         ]),
-                        h(Section, { key: 'clarify', title: '澄清信息（提交后立即写入）' }, [
+                        h(Section, { key: 'clarify', title: '澄清信息（会话确认后写入）' }, [
                           h(ClarifyForm, {
                             key: 'form',
                             requirement,
+                            pending: pendingClarify,
                             onDone: () => {
                               detail.reload()
                             },
@@ -2159,15 +2183,17 @@ window.__ModuleLoader__.load({
                             : null,
                         ]),
                         ]),
-                        h(Section, { key: 'stage-actions', title: '阶段动作（分析 / 原型 / 说明书 / 评审 / 变更 / 排期）' }, [
-                          h(StageActions, {
-                            key: 'sa',
-                            iterations: iterations.data ? iterations.data.iterations || [] : [],
-                            busy,
-                            onRun: (action, payload) => applyAction(action, payload, ACTION_LABELS[action] || action),
-                            onError: (message) => setNotice({ text: message, tone: 'error' }),
-                          }),
-                        ]),
+                        stageKey === 'clarify'
+                          ? null
+                          : h(Section, { key: 'stage-actions', title: '阶段动作（分析 / 原型 / 说明书 / 评审 / 变更 / 排期）' }, [
+                              h(StageActions, {
+                                key: 'sa',
+                                iterations: iterations.data ? iterations.data.iterations || [] : [],
+                                busy,
+                                onRun: (action, payload) => applyAction(action, payload, ACTION_LABELS[action] || action),
+                                onError: (message) => setNotice({ text: message, tone: 'error' }),
+                              }),
+                            ]),
                         h(Section, { key: 'stage-progress', title: '产物与进展' }, [
                           h(StageProgress, { key: 'sp', detail: data }),
                         ]),
@@ -3499,8 +3525,8 @@ window.__ModuleLoader__.load({
       const rules = analysis && Array.isArray(analysis.rules) ? analysis.rules : []
       const prototypes = d.prototypes || []
       const pages = prototypes.length ? prototypes[0].pages || [] : []
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.lg } }, [
-        h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: T.space.sm, flexWrap: 'wrap' } }, [
+      return h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: T.space.lg, alignItems: 'start' } }, [
+        h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: T.space.sm, flexWrap: 'wrap', gridColumn: '1 / -1' } }, [
           h(Btn, { key: 'b', small: true, onClick: onBack }, '← 返回'),
           h('h2', { key: 't', style: { fontSize: T.font.page, fontWeight: 600, margin: 0 } }, r.title),
           h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, r.code || '未编号'),
@@ -3537,7 +3563,7 @@ window.__ModuleLoader__.load({
             ['提出方', [requester.enterprise, requester.department, requester.name, requester.levelText || requester.level].filter(Boolean).join(' / ')],
           ]),
         ]),
-        h('div', { key: 'an', style: card }, [
+        h('div', { key: 'an', style: Object.assign({}, card, { gridColumn: '1 / -1' }) }, [
           h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '需求分析' + (d.analysis ? ' · V' + d.analysis.version : '')),
           analysis
             ? h('div', { key: 'b', style: { display: 'flex', flexDirection: 'column', gap: 8, fontSize: T.font.body } }, [
@@ -3580,7 +3606,7 @@ window.__ModuleLoader__.load({
         ]),
         h('div', { key: 'log', style: card }, [
           h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '操作日志（' + (d.events || []).length + '）'),
-          h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: T.font.small } },
+          h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: T.font.small, maxHeight: 260, overflow: 'auto' } },
             (d.events || []).map((event) => h('div', { key: event.id, style: { display: 'flex', gap: 8 } }, [
               h('span', { key: 't', style: { color: C.sub, minWidth: 140 } }, fmt(event.at)),
               h(Chip, { key: 'ty', tone: C.idle }, event.type),
