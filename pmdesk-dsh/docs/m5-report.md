@@ -1,4 +1,4 @@
-﻿# M5 交付报告：SPEC-0003 登记入口、需求管理页与顶部栏收敛
+# M5 交付报告：SPEC-0003 登记入口、需求管理页与顶部栏收敛
 
 日期：2026-11-15
 分支：feat/dsh-plugin
@@ -46,3 +46,12 @@
 - 概览四维 KPI 卡的 UI 尚未接 `dimensions`（数据已就绪）。
 - 会话与右栏的实时联动仍为手动刷新。
 - agent preset 仍未建；spike bundle 已移除。
+
+## 7. 配色：浅色/深色两套 + 跟随 DSH 主题
+
+- `bundles/pmdesk-workbench/client.js` 的 `C` 由单一常量改为 `PALETTES.{light,dark}` + 模块级 `C` 指针；`usePalette()` 订阅并在主题切换时重渲染（`Workbench`、`SettingsSkills`、`ProposalToolView` 三处根组件各调用一次）。
+- 取色来源：参考截图（暖白画布 `#fafaf9`、纯白卡片、`#1d1d1f` 近黑文字、`#ececea` 细边、`#3b6ef6` 蓝强调）。深色为对应值：画布 `#161617`、卡片 `#1e1e20`、文字 `#f2f2f4`、边 `#2b2b2f`、蓝 `#7d9dff`。
+- 主题来源：客户端 `theme` 服务（`ctx.theme.getTheme().active.colorScheme`）+ `theme/change` 事件；服务不可用时保持浅色。**不跟随 `prefers-color-scheme`**，以用户在 DSH 中选择的主题为准。
+- 主按钮/激活页签的文字色改为 `C.onPrimary`（浅色白字、深色近黑字），避免深色下白底白字。
+- 已验证：`node --check` 通过；bundle remove + install `application: applied`；`listSubTree(main)` 中 `pmdesk` 仍 active。
+- 待人工确认：在 DSH 设置里切浅色/深色，观察面板是否即时切换（热点：状态胶囊淡底、点阵网格、卡片阴影）。

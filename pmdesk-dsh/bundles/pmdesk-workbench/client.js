@@ -28,31 +28,79 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Palette lifted from the reference screenshots: warm near-white canvas,
-     * pure white surfaces, near-black ink, hairline warm-grey borders, and a
-     * single blue accent used for status and progress.
+     * Two palettes lifted from the reference screenshots: warm near-white
+     * canvas with near-black ink, and its dark counterpart. The active one
+     * follows the theme the user picks in DSH (`theme` service), not the OS.
      */
-    const C = {
-      bg: '#fafaf9',
-      layer1: '#ffffff',
-      layer2: '#f2f2f0',
-      border: '#ececea',
-      border2: '#dededb',
-      brand: '#3b6ef6',
-      text: '#1d1d1f',
-      sub: '#8a8a8f',
-      err: '#d64545',
-      ok: '#22a06b',
-      warn: '#d98324',
-      idle: '#9a9aa0',
-      violet: '#7a5af8',
+    const PALETTES = {
+      light: {
+        bg: '#fafaf9',
+        layer1: '#ffffff',
+        layer2: '#f2f2f0',
+        border: '#ececea',
+        border2: '#dededb',
+        brand: '#3b6ef6',
+        text: '#1d1d1f',
+        sub: '#8a8a8f',
+        err: '#d64545',
+        ok: '#22a06b',
+        warn: '#d98324',
+        idle: '#9a9aa0',
+        violet: '#7a5af8',
+        onPrimary: '#ffffff',
+        dot: 'rgba(29,29,31,0.045)',
+        shadow: '0 1px 2px rgba(29,29,31,0.05)',
+      },
+      dark: {
+        bg: '#161617',
+        layer1: '#1e1e20',
+        layer2: '#26262a',
+        border: '#2b2b2f',
+        border2: '#3a3a40',
+        brand: '#7d9dff',
+        text: '#f2f2f4',
+        sub: '#9a9aa2',
+        err: '#ff7a7a',
+        ok: '#3ecf8e',
+        warn: '#e0a458',
+        idle: '#8a8a92',
+        violet: '#a48bff',
+        onPrimary: '#161617',
+        dot: 'rgba(255,255,255,0.05)',
+        shadow: '0 1px 2px rgba(0,0,0,0.35)',
+      },
+    }
+
+    let C = PALETTES.light
+    const paletteListeners = new Set()
+
+    function setPaletteByScheme(scheme) {
+      const next = scheme === 'dark' ? PALETTES.dark : PALETTES.light
+      if (next === C) return
+      C = next
+      paletteListeners.forEach((listener) => listener())
+    }
+
+    /** Re-render this component when the host theme flips. */
+    function usePalette() {
+      const [, force] = useState(0)
+      useEffect(() => {
+        const listener = () => force((value) => value + 1)
+        paletteListeners.add(listener)
+        return () => {
+          paletteListeners.delete(listener)
+        }
+      }, [])
+      return C
     }
 
     /** Faint dotted canvas, as in the reference screenshots. */
-    const dotGrid = {
-      backgroundImage: 'radial-gradient(rgba(29,29,31,0.045) 1px, transparent 1px)',
-      backgroundSize: '22px 22px',
-      backgroundPosition: '0 0',
+    function dotGrid() {
+      return {
+        backgroundImage: 'radial-gradient(' + C.dot + ' 1px, transparent 1px)',
+        backgroundSize: '22px 22px',
+        backgroundPosition: '0 0',
+      }
     }
 
     /**
@@ -117,7 +165,7 @@ window.__ModuleLoader__.load({
                   padding: '0 14px',
                   borderRadius: T.radius.pill,
                   background: value === item.key ? C.text : 'transparent',
-                  color: value === item.key ? '#ffffff' : C.sub,
+                  color: value === item.key ? C.onPrimary : C.sub,
                 }),
               },
               item.label + (item.count === undefined || item.count === null ? '' : ' ' + item.count),
@@ -220,7 +268,7 @@ window.__ModuleLoader__.load({
       border: '1px solid ' + C.border,
       borderRadius: T.radius.card,
       padding: T.space.lg,
-      boxShadow: T.shadow.card,
+      boxShadow: C.shadow,
     }
 
     const label = { fontSize: T.font.small, color: C.sub, marginBottom: T.space.xs, display: 'block' }
@@ -244,7 +292,7 @@ window.__ModuleLoader__.load({
             borderRadius: T.radius.control,
             border: '1px solid ' + (primary ? 'transparent' : C.border2),
             background: primary ? C.text : C.layer1,
-            color: primary ? '#ffffff' : danger ? C.err : C.text,
+            color: primary ? C.onPrimary : danger ? C.err : C.text,
             cursor: disabled || busy ? 'not-allowed' : 'pointer',
             opacity: disabled ? 0.5 : 1,
             whiteSpace: 'nowrap',
@@ -2310,6 +2358,7 @@ window.__ModuleLoader__.load({
     }
 
     function SettingsSkills() {
+      usePalette()
       const library = useApi('/skills')
       const [notice, setNotice] = useState(null)
       const fileRef = React.useRef(null)
@@ -2792,6 +2841,7 @@ window.__ModuleLoader__.load({
     }
 
     function Workbench() {
+      usePalette()
       const projects = useApi('/projects?includeArchived=1')
       const health = useApi('/health')
       const [projectId, setProjectId] = useLocal('pmdesk.projectId', '')
@@ -2989,7 +3039,7 @@ window.__ModuleLoader__.load({
               : null,
           ]),
         ]),
-        h('div', { key: 'body', style: Object.assign({ flex: 1, minHeight: 0, overflow: 'auto', background: C.bg }, dotGrid) }, [
+        h('div', { key: 'body', style: Object.assign({ flex: 1, minHeight: 0, overflow: 'auto', background: C.bg }, dotGrid()) }, [
           h('div', {
             key: 'inner',
             style: { maxWidth: T.contentMax, margin: '0 auto', padding: T.space.page, display: 'flex', flexDirection: 'column', gap: T.space.lg },
@@ -3017,6 +3067,7 @@ window.__ModuleLoader__.load({
     }
 
     function ProposalToolView(props) {
+      usePalette()
       const { phase, block } = props
       const payload = block && block.payload ? block.payload : null
       const value = payload && payload.value ? payload.value : null
@@ -3083,6 +3134,33 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         host = ctx
 
+        // Follow the theme the user picks in DSH (`theme` service; the same
+        // idiom dshmarket uses). Optional: without it the light palette stays.
+        let theme = null
+        try {
+          theme = ctx.theme
+        } catch (error) {
+          theme = null
+        }
+        if (!theme) {
+          try {
+            theme = ctx.get('theme')
+          } catch (error) {
+            theme = null
+          }
+        }
+        if (theme && typeof theme.getTheme === 'function') {
+          const sync = () => {
+            try {
+              const snapshot = theme.getTheme()
+              setPaletteByScheme(snapshot && snapshot.active && snapshot.active.colorScheme)
+            } catch (error) {
+              /* keep the current palette */
+            }
+          }
+          sync()
+          ctx.on('theme/change', sync)
+        }
         ctx.slots.inject('main', () =>
           ctx.slots.register({ name: 'main', key: PANEL_ID, label: 'Pmdesk' }, Workbench),
         )
