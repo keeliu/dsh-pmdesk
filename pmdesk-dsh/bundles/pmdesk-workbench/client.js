@@ -27,19 +27,32 @@ window.__ModuleLoader__.load({
       actRole = next
     }
 
+    /**
+     * Palette lifted from the reference screenshots: warm near-white canvas,
+     * pure white surfaces, near-black ink, hairline warm-grey borders, and a
+     * single blue accent used for status and progress.
+     */
     const C = {
-      bg: 'var(--dsw-alias-bg-base)',
-      layer1: 'var(--dsw-alias-bg-layer-1)',
-      layer2: 'var(--dsw-alias-bg-layer-2)',
-      border: 'var(--dsw-alias-border-l1)',
-      border2: 'var(--dsw-alias-border-l2)',
-      brand: 'var(--dsw-alias-brand-primary)',
-      text: 'var(--dsw-alias-label-primary)',
-      sub: 'var(--dsw-alias-label-secondary)',
-      err: 'var(--dsw-alias-state-error-primary)',
-      ok: 'var(--dsw-alias-state-success-primary)',
-      warn: 'var(--dsw-alias-state-warn-primary)',
-      idle: 'var(--dsw-alias-state-idle-primary)',
+      bg: '#fafaf9',
+      layer1: '#ffffff',
+      layer2: '#f2f2f0',
+      border: '#ececea',
+      border2: '#dededb',
+      brand: '#3b6ef6',
+      text: '#1d1d1f',
+      sub: '#8a8a8f',
+      err: '#d64545',
+      ok: '#22a06b',
+      warn: '#d98324',
+      idle: '#9a9aa0',
+      violet: '#7a5af8',
+    }
+
+    /** Faint dotted canvas, as in the reference screenshots. */
+    const dotGrid = {
+      backgroundImage: 'radial-gradient(rgba(29,29,31,0.045) 1px, transparent 1px)',
+      backgroundSize: '22px 22px',
+      backgroundPosition: '0 0',
     }
 
     /**
@@ -104,7 +117,7 @@ window.__ModuleLoader__.load({
                   padding: '0 14px',
                   borderRadius: T.radius.pill,
                   background: value === item.key ? C.text : 'transparent',
-                  color: value === item.key ? C.bg : C.sub,
+                  color: value === item.key ? '#ffffff' : C.sub,
                 }),
               },
               item.label + (item.count === undefined || item.count === null ? '' : ' ' + item.count),
@@ -230,8 +243,8 @@ window.__ModuleLoader__.load({
             padding: '0 12px',
             borderRadius: T.radius.control,
             border: '1px solid ' + (primary ? 'transparent' : C.border2),
-            background: primary ? C.text : 'transparent',
-            color: primary ? C.bg : danger ? C.err : C.text,
+            background: primary ? C.text : C.layer1,
+            color: primary ? '#ffffff' : danger ? C.err : C.text,
             cursor: disabled || busy ? 'not-allowed' : 'pointer',
             opacity: disabled ? 0.5 : 1,
             whiteSpace: 'nowrap',
@@ -253,7 +266,8 @@ window.__ModuleLoader__.load({
             height: 22,
             padding: '0 9px',
             borderRadius: T.radius.pill,
-            border: '1px solid ' + tone,
+            border: 'none',
+            background: tone + '16',
             color: tone,
             whiteSpace: 'nowrap',
           },
@@ -300,9 +314,9 @@ window.__ModuleLoader__.load({
             padding: '8px 10px',
             marginBottom: 12,
             borderRadius: 6,
-            border: '1px solid ' + (tone === 'error' ? C.err : C.border2),
+            border: '1px solid ' + (tone === 'error' ? '#d6454540' : C.border2),
             color: tone === 'error' ? C.err : C.text,
-            background: C.layer2,
+            background: tone === 'error' ? '#d6454510' : C.layer2,
             fontSize: 12,
             whiteSpace: 'pre-wrap',
           },
@@ -1241,7 +1255,7 @@ window.__ModuleLoader__.load({
             height: '100%',
             minHeight: 0,
             overflow: 'auto',
-            background: C.bg,
+            background: 'transparent',
             color: C.text,
             fontSize: 13,
             padding: 16,
@@ -2975,7 +2989,7 @@ window.__ModuleLoader__.load({
               : null,
           ]),
         ]),
-        h('div', { key: 'body', style: { flex: 1, minHeight: 0, overflow: 'auto' } }, [
+        h('div', { key: 'body', style: Object.assign({ flex: 1, minHeight: 0, overflow: 'auto', background: C.bg }, dotGrid) }, [
           h('div', {
             key: 'inner',
             style: { maxWidth: T.contentMax, margin: '0 auto', padding: T.space.page, display: 'flex', flexDirection: 'column', gap: T.space.lg },
