@@ -56,14 +56,77 @@ export function pendingActions() {
 
 // --- clarification ----------------------------------------------------------
 
+// Models quote the field labels they see in the UI, so accept both the stored
+// keys and the Chinese labels before rejecting a proposal. Unknown keys are
+// reported back instead of failing the whole payload.
+const CLARIFY_ALIASES = {
+  roles: 'roles', role: 'roles', 角色: 'roles', 角色与岗位: 'roles', 岗位: 'roles',
+  goal: 'goal', 目标: 'goal', 目标与价值: 'goal', 业务目标: 'goal',
+  scope: 'scope', 范围: 'scope', 场景: 'scope',
+  boundary: 'boundary', 边界: 'boundary', 不做什么: 'boundary',
+  acceptance: 'acceptance', 验收: 'acceptance', 验收口径: 'acceptance', 验收标准: 'acceptance',
+  requester: 'requester', 提出方: 'requester', 提出人: 'requester', 提出方信息: 'requester',
+  involvedApps: 'involvedApps', involved_apps: 'involvedApps', 涉及应用: 'involvedApps',
+  关联应用: 'involvedApps', 涉及系统: 'involvedApps',
+}
+
+function unwrapValue(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    if ('value' in value) return value.value
+    if ('answer' in value) return value.answer
+  }
+  return value
+}
+
+/** Normalize any reasonable clarification shape into { field: value }. */
+export function normalizeClarifyValues(payload) {
+  const source = payload && typeof payload === 'object' ? payload : {}
+  const bag = source.values || source.answers || (source.answers && source.answers.values) || source.fields || source
+  const values = {}
+  const ignored = []
+  const push = (key, raw) => {
+    const field = CLARIFY_ALIASES[key] || (key in CLARIFY_LABELS ? key : null)
+    if (!field) {
+      ignored.push(key)
+      return
+    }
+    const value = unwrapValue(raw)
+    if (value === undefined || value === null || value === '') return
+    if (field === 'requester' && typeof value === 'string') {
+      const parts = value.split(/[\/、,，]/).map(part => part.trim()).filter(Boolean)
+      values.requester = {
+        enterprise: parts[0] || '',
+        department: parts[1] || '',
+        name: parts[2] || '',
+        level: parts[3] || '',
+      }
+      return
+    }
+    values[field] = value
+  }
+  if (bag && typeof bag === 'object' && !Array.isArray(bag)) {
+    for (const [key, value] of Object.entries(bag)) {
+      if (key === 'summary' || key === 'note' || key === 'rationale') continue
+      push(key, value)
+    }
+  }
+  // Flat requester fields: { enterprise, department, name, level }
+  const flat = ['enterprise', 'department', 'name', 'level']
+  if (!values.requester && flat.every(key => typeof source[key] === 'string')) {
+    values.requester = { enterprise: source.enterprise, department: source.department, name: source.name, level: source.level }
+  }
+  return { values, ignored }
+}
+
 registerAction('update_clarification', ({ payload, req, project, user }) => {
   if (req.status !== '需求调研中') {
     throw new ProposalError('需求已确认，澄清信息已冻结；如需调整请通过分析补充或发起变更')
   }
-  const entries = payload.values && typeof payload.values === 'object'
-    ? Object.entries(payload.values)
-    : [[payload.field, payload.value]]
-  if (!entries.length) throw new ProposalError('提案缺少澄清内容')
+  const { values, ignored } = normalizeClarifyValues(payload)
+  const entries = Object.entries(values)
+  if (!entries.length) {
+    throw new ProposalError('提案缺少澄清内容：未识别到任何澄清字段', { details: { ignored } })
+  }
   for (const [field, value] of entries) {
     if (!(field in CLARIFY_LABELS)) throw new ProposalError('未知澄清字段')
     if (value === undefined || value === null || value === '') {

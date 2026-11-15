@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Deterministic handlers for the remaining closed action list.
  *
  * Each handler runs only after a human confirms the proposal. They write the
@@ -41,15 +41,44 @@ function latest(table, requirementId) {
   return get(`SELECT * FROM ${table} WHERE requirement_id = ? ORDER BY version DESC LIMIT 1`, requirementId)
 }
 
+const ANALYSIS_ALIASES = {
+  description: 'description', 业务描述: 'description', 描述: 'description',
+  flows: 'flows', 业务流程: 'flows', 流程: 'flows',
+  functions: 'functions', 功能清单: 'functions', 功能: 'functions',
+  rules: 'rules', 业务规则: 'rules', 规则: 'rules',
+  supportFunctions: 'supportFunctions', 支撑功能: 'supportFunctions',
+  integration: 'integration', 集成: 'integration', 集成与接口: 'integration',
+  acceptance: 'acceptance', 验收: 'acceptance', 验收口径: 'acceptance',
+}
+
+function asFunctionList(raw) {
+  if (Array.isArray(raw)) return raw
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.split(/\n|、|;|；/).map(line => line.replace(/^[-*\d.\s]+/, '').trim()).filter(Boolean)
+  }
+  return []
+}
+
 function normalizeAnalysis(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new ProposalError('分析内容必须是对象', { code: 'ANALYSIS_INVALID' })
   }
-  const functions = Array.isArray(value.functions) ? value.functions : []
-  if (functions.length === 0) {
-    throw new ProposalError('分析至少需要一条功能说明', { code: 'ANALYSIS_INCOMPLETE' })
+  const normalized = {}
+  for (const [key, raw] of Object.entries(value)) {
+    const field = ANALYSIS_ALIASES[key] || (key in ANALYSIS_ALIASES ? key : null)
+    if (!field) {
+      normalized[key] = raw
+      continue
+    }
+    normalized[field] = raw
   }
-  return { ...value, functions }
+  const functions = asFunctionList(normalized.functions).map(item => (
+    typeof item === 'string' ? { name: item } : item
+  ))
+  if (functions.length === 0) {
+    throw new ProposalError('分析至少需要一条功能说明（functions 或「功能清单」）', { code: 'ANALYSIS_INCOMPLETE' })
+  }
+  return { ...normalized, functions }
 }
 
 /** Function names must read as "verb + object" and must not repeat the title. */
@@ -65,7 +94,7 @@ function checkFunctionNames(functions, title) {
 registerAction('generate_analysis', ({ payload, req, user, project }) => {
   requireAction(user.role, 'requirement.analyze')
   requireStatus(req, ANALYSIS_STATUSES, `需求「${req.status}」还不能生成分析，请先确认入池`)
-  const analysis = normalizeAnalysis(payload.analysis)
+  const analysis = normalizeAnalysis(payload.analysis || payload)
   checkFunctionNames(analysis.functions, req.title)
   const version = nextVersion('requirement_versions', req.id)
   run(

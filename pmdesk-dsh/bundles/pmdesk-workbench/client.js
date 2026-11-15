@@ -596,7 +596,7 @@ window.__ModuleLoader__.load({
     function ClarifyForm({ requirement, pending, onDone, onError }) {
       const initial = requirement.clarification_json || {}
       const requester = requirement.requester_json || {}
-      const proposed = pending && pending.payload && pending.payload.values ? pending.payload.values : {}
+      const proposed = pending && pending.values ? pending.values : {}
       const proposedRequester = proposed.requester || {}
       const proposedApps = Array.isArray(proposed.involvedApps) ? proposed.involvedApps : []
       const [form, setForm] = useState({
@@ -1894,9 +1894,7 @@ window.__ModuleLoader__.load({
       const flowcharts = data ? data.flowcharts || [] : []
       const prototypes = data ? data.prototypes || [] : []
       const suggestions = data ? data.suggestions || [] : []
-      const pendingClarify = data && data.pending
-        ? data.pending.find((item) => item.action === 'update_clarification') || null
-        : null
+      const pendingClarify = data ? data.pendingClarify || null : null
 
       async function openPreview(url, label) {
         setBusy('preview')

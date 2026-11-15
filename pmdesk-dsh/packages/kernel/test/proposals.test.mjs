@@ -217,3 +217,32 @@ test('advance_status cannot close a requirement without a release milestone', ()
   const proposal = repo.createProposal({ requirementId: req.id, action: 'advance_status', payload: { to: '已关闭' }, actorId: pm.id })
   assert.throws(() => proposals.applyProposal({ proposalId: proposal.id, user: pm, role: 'pm' }), /上线推广日期/)
 })
+
+test('clarification accepts Chinese labels, nested answers and a flat requester', () => {
+  const req = seedRequirement(project)
+  const row = repo.createProposal({
+    requirementId: req.id,
+    action: 'update_clarification',
+    payload: {
+      answers: {
+        '角色与岗位': '门店店员',
+        '目标与价值': '业务方直接提单',
+        '范围': '插件内提交与登记',
+        '边界': '不含审批流',
+        '验收口径': '能走完登记到分析',
+        '提出方': { enterprise: '易捷公司', department: '运营部', name: '王雨虹', level: 'middle' },
+        '涉及应用': ['CRM'],
+      },
+    },
+    actorId: pm.id,
+  })
+  const { result } = proposals.applyProposal({ proposalId: row.id, user: pm, role: 'pm' })
+  assert.deepEqual(result.gaps, [])
+  const fresh = store.get('SELECT * FROM requirements WHERE id = ?', req.id)
+  const clar = JSON.parse(fresh.clarification_json)
+  assert.equal(clar.answers.roles.value, '门店店员')
+  assert.equal(clar.answers.goal.value, '业务方直接提单')
+  const requester = JSON.parse(fresh.requester_json)
+  assert.equal(requester.name, '王雨虹')
+  assert.equal(JSON.parse(fresh.involved_apps_json)[0].name, 'CRM')
+})

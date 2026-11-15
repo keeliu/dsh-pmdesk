@@ -196,3 +196,22 @@ test('schedule rejects a released iteration and accepts a planning one', () => {
 test('an unused helper stays exported for future fixtures', () => {
   assert.equal(typeof confirmed, 'function')
 })
+
+test('analysis accepts the Chinese section names and a flat function list', () => {
+  const req = readyRequirement()
+  const row = propose(req.id, 'generate_analysis', {
+    analysis: {
+      业务描述: '门店店员直接提单',
+      业务流程: ['提单', '登记'],
+      功能清单: '提交需求\n登记需求',
+      集成与接口: 'CRM',
+      验收口径: '能走到分析版本',
+    },
+  })
+  const applied = apply(row)
+  assert.equal(applied.result.version, 1)
+  const version = store.get('SELECT analysis_json FROM requirement_versions WHERE requirement_id = ?', req.id)
+  const analysis = JSON.parse(version.analysis_json)
+  assert.equal(analysis.description, '门店店员直接提单')
+  assert.deepEqual(analysis.functions, [{ name: '提交需求' }, { name: '登记需求' }])
+})

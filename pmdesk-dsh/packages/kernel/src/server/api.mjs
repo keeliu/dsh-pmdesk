@@ -71,7 +71,7 @@ import {
   STAGE_KEYS,
   STAGE_LABELS,
 } from './services/skills.mjs'
-import { ACTION_NAMES, applyProposal, discardProposal, registeredActions } from './services/proposals.mjs'
+import { ACTION_NAMES, applyProposal, discardProposal, registeredActions, normalizeClarifyValues } from './services/proposals.mjs'
 import { renderPrototypePage } from './services/prototype-html.mjs'
 import { listOutputs, listProjectOutputs, syncRequirementOutputs, readOutput, saveOutput, getOutput } from './services/outputs.mjs'
 // Importing the module registers the remaining closed-list handlers.
@@ -259,6 +259,14 @@ function requirementDetail(id, role) {
     from: row.from_req,
     to: row.to_req,
   }))
+  const pendingProposals = listPendingProposals(id)
+  const pendingClarifyRow = pendingProposals.find((item) => item.action === 'update_clarification') || null
+  const pendingClarify = pendingClarifyRow
+    ? (() => {
+        const normalized = normalizeClarifyValues(pendingClarifyRow.payload || {})
+        return { proposalId: pendingClarifyRow.id, values: normalized.values, ignored: normalized.ignored }
+      })()
+    : null
   return {
     requirement,
     project,
@@ -268,7 +276,8 @@ function requirementDetail(id, role) {
     nextStatuses: nextStatuses(requirement.status, requirement.suspended_from),
     milestones: milestoneView(requirement.milestones || {}),
     proposals,
-    pending: listPendingProposals(id),
+    pending: pendingProposals,
+    pendingClarify,
     events: viewEvents(id),
     sessionId: sessionIdOf(id),
     cost: projectCost(project.id),

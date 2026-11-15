@@ -44,7 +44,21 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
 12. 产物文档（Markdown）就在会话工作区的 outputs/ 下：用户在会话里确认过的内容，要用文件工具直接改写对应 .md（路径以 pmdesk_query kind=outputs 返回的 relPath 为准），改完用一句话说明改了哪几段；不要只复述结论，也不要声称已改而实际没写。
 13. 产物文件不是业务事实：改 .md 只影响文档，不会改澄清字段、状态或分析版本；这些仍然只能通过提案 + 确认。
 14. 用户在本会话里明确确认（「确认」「可以」「就这样」）时，调用 pmdesk_confirm_action 应用对应 pending 提案；用户没有明确确认时绝不调用，也不要替用户假设同意。
-15. 待确认的澄清内容会实时显示在工作台右栏（标「待确认」）；确认后才写库，整份澄清确认入池后才分配需求编号，然后才进入需求分析。`
+15. 待确认的澄清内容会实时显示在工作台右栏（标「待确认」）；确认后才写库，整份澄清确认入池后才分配需求编号，然后才进入需求分析。
+16. 提案载荷必须使用下列字段名（照抄，不要自创中文键）：
+    - update_clarification：{"values":{"roles":"","goal":"","scope":"","boundary":"","acceptance":"","requester":{"enterprise":"","department":"","name":"","level":"high|middle|basic"},"involvedApps":["CRM"]}}；只填这一步谈到的字段即可。
+    - confirm_requirement：{}
+    - generate_analysis：{"analysis":{"description":"","flows":[""],"functions":[{"name":"动词+名词"}],"rules":[""],"supportFunctions":[""],"integration":"","acceptance":""}}
+    - update_analysis：{"analysis":{…同上，只写要改的字段}}
+    - generate_prototype：{"pages":[{"name":"页面名","functions":["该页的功能说明"]}]}
+    - revise_prototype：{"instruction":"改什么"}
+    - start_review：{"reviewers":["姓名","姓名"]}（至少 2 人）
+    - add_annotation：{"section":"","content":"","suggestion":{"title":"","detail":"","expected":""}}
+    - close_suggestion：{"suggestionId":"SG-...","note":""}
+    - request_change：{"reason":"","content":""}
+    - schedule：{"iterationId":"IT-..."}
+    - link_related：{"ids":["R-..."]}
+17. 各环节用已注册技能推进，产物按技能定义的结构生成：澄清 prd-discovery（追问用 grill-me / grilling）；分析 prd-context → prd-analysis（设计规范补 prd-design-spec）；流程图 prd-visuals / archify；原型 prd-prototype；评审核对 prd-quality。流程图与原型产物是自包含 HTML，生成后同步到 outputs/ 便于预览。`
 
 const REQUIREMENT_ID = { type: 'string', description: '需求 id（R-...）' }
 
