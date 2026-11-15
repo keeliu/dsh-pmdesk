@@ -58,7 +58,8 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
     - request_change：{"reason":"","content":""}
     - schedule：{"iterationId":"IT-..."}
     - link_related：{"ids":["R-..."]}
-17. 各环节用已注册技能推进，产物按技能定义的结构生成：澄清 prd-discovery（追问用 grill-me / grilling）；分析 prd-context → prd-analysis（设计规范补 prd-design-spec）；流程图 prd-visuals / archify；原型 prd-prototype；评审核对 prd-quality。流程图与原型产物是自包含 HTML，生成后同步到 outputs/ 便于预览。`
+17. 各环节用已注册技能推进，产物按技能定义的结构生成：澄清 prd-discovery（追问用 grill-me / grilling）；分析 prd-context → prd-analysis（设计规范补 prd-design-spec）；流程图 prd-visuals / archify；原型 prd-prototype；评审核对 prd-quality。流程图与原型产物是自包含 HTML，生成后同步到 outputs/ 便于预览。
+18. 只有 pmdesk_confirm_action 返回 applied 时才能说「已保存 / 已写库」；提案是 pending 时只能说「待确认」，工具报错时必须原样说明错误并给出下一步。不要凭推测宣称已保存——右侧预览是唯一事实来源，你说保存后用户会立刻去看。`
 
 const REQUIREMENT_ID = { type: 'string', description: '需求 id（R-...）' }
 
@@ -149,7 +150,7 @@ export function apply(ctx) {
           },
         },
         render(_args, value) {
-          return textResult(`提案 ${value.proposalId}（${value.action}）状态 ${value.status}：${value.summary || '无摘要'}`)
+          return textResult(`提案 ${value.proposalId}（${value.action}）状态 ${value.status}（尚未写库）：${value.summary || '无摘要'}\n下一步：${value.next || ''}`)
         },
       },
       async execute(args) {

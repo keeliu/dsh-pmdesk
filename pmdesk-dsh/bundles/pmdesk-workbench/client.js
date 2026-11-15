@@ -593,26 +593,59 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function clarifyAnswer(clarification, field) {
+      const answers = clarification && clarification.answers ? clarification.answers : {}
+      const entry = answers[field]
+      if (entry && typeof entry === 'object') return entry.value === undefined || entry.value === null ? '' : String(entry.value)
+      return entry === undefined || entry === null ? '' : String(entry)
+    }
+
     function ClarifyForm({ requirement, pending, onDone, onError }) {
-      const initial = requirement.clarification_json || {}
-      const requester = requirement.requester_json || {}
+      const clarification = requirement.clarification || {}
+      const requester = requirement.requester || {}
+      const storedApps = Array.isArray(requirement.involvedApps) ? requirement.involvedApps : []
       const proposed = pending && pending.values ? pending.values : {}
       const proposedRequester = proposed.requester || {}
       const proposedApps = Array.isArray(proposed.involvedApps) ? proposed.involvedApps : []
       const [form, setForm] = useState({
-        roles: proposed.roles || initial.roles || '',
-        goal: proposed.goal || initial.goal || '',
-        scope: proposed.scope || initial.scope || '',
-        boundary: proposed.boundary || initial.boundary || '',
-        acceptance: proposed.acceptance || initial.acceptance || '',
+        roles: proposed.roles || clarifyAnswer(clarification, 'roles'),
+        goal: proposed.goal || clarifyAnswer(clarification, 'goal'),
+        scope: proposed.scope || clarifyAnswer(clarification, 'scope'),
+        boundary: proposed.boundary || clarifyAnswer(clarification, 'boundary'),
+        acceptance: proposed.acceptance || clarifyAnswer(clarification, 'acceptance'),
         enterprise: proposedRequester.enterprise || requester.enterprise || '',
         department: proposedRequester.department || requester.department || '',
         name: proposedRequester.name || requester.name || '',
         level: proposedRequester.level || requester.level || '',
-        involvedApps: (proposedApps.length ? proposedApps : (requirement.involved_apps_json || []).map((item) => item.name || item)).join(','),
+        involvedApps: (proposedApps.length ? proposedApps : storedApps.map((item) => item.name || item)).join(','),
       })
       const [busy, setBusy] = useState(false)
-      const set = (key) => (event) => setForm((prev) => ({ ...prev, [key]: event.target.value }))
+      const [dirty, setDirty] = useState(false)
+      const set = (key) => (event) => {
+        setDirty(true)
+        setForm((prev) => ({ ...prev, [key]: event.target.value }))
+      }
+      const draftKey = [
+        requirement.id,
+        pending && pending.proposalId ? pending.proposalId : '',
+        requirement.updatedAt || '',
+        JSON.stringify(proposed),
+      ].join('|')
+      useEffect(() => {
+        if (dirty) return
+        setForm({
+          roles: proposed.roles || clarifyAnswer(clarification, 'roles'),
+          goal: proposed.goal || clarifyAnswer(clarification, 'goal'),
+          scope: proposed.scope || clarifyAnswer(clarification, 'scope'),
+          boundary: proposed.boundary || clarifyAnswer(clarification, 'boundary'),
+          acceptance: proposed.acceptance || clarifyAnswer(clarification, 'acceptance'),
+          enterprise: proposedRequester.enterprise || requester.enterprise || '',
+          department: proposedRequester.department || requester.department || '',
+          name: proposedRequester.name || requester.name || '',
+          level: proposedRequester.level || requester.level || '',
+          involvedApps: (proposedApps.length ? proposedApps : storedApps.map((item) => item.name || item)).join(','),
+        })
+      }, [draftKey, dirty])
 
       const fields = [
         ['roles', '角色', '谁会用到这个能力'],
@@ -649,6 +682,7 @@ window.__ModuleLoader__.load({
             },
           })
           announce('澄清信息已写入，缺口已更新。')
+          setDirty(false)
           onDone()
         } catch (error) {
           onError(error.message)
