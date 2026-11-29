@@ -2,6 +2,7 @@ import { Document, Packer, Paragraph, TextRun, HeadingLevel } from 'docx'
 import { renderPdf } from './pdf.mjs'
 import { get } from '../db.mjs'
 import { iterationSpecContent } from './iteration-spec.mjs'
+import { materializeIterationSpecFile } from './outputs.mjs'
 
 const FORMATS = ['html', 'md', 'docx', 'pdf']
 
@@ -82,6 +83,24 @@ export async function exportIterationSpec(specId, format, options = {}) {
   } catch (error) {
     throw fail(error.statusCode === 501 ? 501 : 500, error.message, 'EXPORT_PDF_UNAVAILABLE')
   }
+}
+
+export async function materializeSpec(specId, wantedFormat, options = {}) {
+  const row = get('SELECT * FROM iteration_specs WHERE id = ?', specId)
+  if (!row) throw fail(404, '迭代说明书不存在', 'ITERATION_SPEC_NOT_FOUND')
+  const iteration = get('SELECT name, project_id FROM iterations WHERE id = ?', row.iteration_id)
+  const requirement = get('SELECT id FROM requirements WHERE iteration_id = ? ORDER BY created_at ASC LIMIT 1', row.iteration_id)
+  const exported = await exportIterationSpec(specId, wantedFormat, options)
+  const written = materializeIterationSpecFile({
+    projectId: iteration.project_id,
+    requirementId: requirement ? requirement.id : null,
+    specId,
+    version: row.version,
+    name: iteration.name,
+    format: exported.format,
+    buffer: exported.body,
+  })
+  return { ...written, fileName: exported.fileName, contentType: exported.contentType }
 }
 
 export { FORMATS as EXPORT_FORMATS }

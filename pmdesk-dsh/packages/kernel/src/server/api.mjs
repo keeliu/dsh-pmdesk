@@ -83,6 +83,9 @@ import { resolveActor, ensureBootstrap, ROLES, ROLE_LABELS, normalizeRole } from
 import {
   overview,
   pool,
+  requirementRows,
+  setRequirementPeople,
+  setRequirementMilestones,
   tracking,
   knowledge,
   projectProfile,
@@ -461,6 +464,11 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         }
       }
 
+      if (parts[2] === 'docs' && method === 'GET') {
+        if (parts.length === 3) return ok(listProjectDocs(project.id))
+        if (parts[3] === 'content') return ok(readProjectDoc(project.id, query.path))
+      }
+
       if (parts[2] === 'archive' && method === 'POST') {
         return ok({ project: archiveProject(project.id, actor) })
       }
@@ -590,6 +598,10 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         if (method === 'PUT' && parts.length === 4) {
           return ok({ iteration: updateIteration(parts[3], body, actor).iteration })
         }
+        if (parts.length === 5 && method === 'POST' && parts[4] === 'advance') {
+          const ids = all('SELECT id FROM requirements WHERE iteration_id = ?', parts[3]).map((row) => row.id)
+          return ok(batchAdvance(project.id, { ids, to: body && body.to, note: body && body.note, effectiveAt: body && body.effectiveAt }, actor))
+        }
         if (parts.length === 5) {
           if (method === 'GET' && parts[4] === 'candidates') {
             return ok({ candidates: candidates(project.id, parts[3]) })
@@ -614,13 +626,15 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
 
       if (parts[2] === 'requirements') {
         if (method === 'GET' && parts.length === 3) {
-          const rows = listRequirements(project.id, {
+          return ok(requirementRows(project.id, {
             status: query.status || undefined,
             keyword: query.keyword || undefined,
+            iterationId: query.iterationId || undefined,
+            level: query.level || undefined,
+            ownerId: query.ownerId || undefined,
             limit: Number(query.limit) || 200,
             offset: Number(query.offset) || 0,
-          })
-          return ok({ requirements: rows })
+          }))
         }
         if (method === 'POST' && parts.length === 3) {
           const created = createRequirement({
@@ -651,6 +665,12 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       }
       if (method === 'GET' && parts[2] === 'events') {
         return ok({ events: viewEvents(requirement.id) })
+      }
+      if ((method === 'PATCH' || method === 'PUT') && parts[2] === 'people') {
+        return ok({ people: setRequirementPeople(requirement, body || {}, actor) })
+      }
+      if ((method === 'PATCH' || method === 'PUT') && parts[2] === 'milestones') {
+        return ok({ milestones: setRequirementMilestones(requirement, body || {}, actor) })
       }
       if (parts[2] === 'outputs') {
         if (method === 'GET' && parts.length === 3) {

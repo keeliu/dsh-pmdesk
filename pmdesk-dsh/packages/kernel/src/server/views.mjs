@@ -8,7 +8,7 @@ import { get, all, run, now, uid, parseJson, logEvent } from './db.mjs'
 import { STAGES, EXCEPTION_STATES, TRANSITIONS, statusLabel, can, requireAction, recordAudit } from './core.mjs'
 import { listRequirements, requirementBundle } from './repo.mjs'
 import { transitionRequirement, gateIssues, nextStatuses } from './services/status.mjs'
-import { milestoneView } from './services/milestones.mjs'
+import { milestoneView, applyMilestones, normalizeMilestones, MILESTONE_FIELDS } from './services/milestones.mjs'
 import { buildPriority, comparePriority, DIMENSIONS, LEVEL_LABEL, PRIORITY_MODEL } from './services/priority.mjs'
 
 export class ViewError extends Error {
@@ -62,11 +62,23 @@ export function overview(projectId) {
  * derives business numbers on the client.
  */
 export function dimensions(projectId) {
-  const requirements = all('SELECT id, status, priority_json, iteration_id FROM requirements WHERE project_id = ?', projectId)
+  const requirements = all('SELECT id, status, priority_json, iteration_id, level, submit_enterprise, submitter_position, created_at FROM requirements WHERE project_id = ?', projectId)
   const byStage = { clarify: 0, analysis: 0, review: 0, delivered: 0 }
   const byPriority = { P0: 0, P1: 0, P2: 0, P3: 0 }
   const plannedByIteration = {}
+  const byEnterprise = {}
+  const byPosition = {}
+  const byLevel = { epic: 0, story: 0 }
+  const byMonth = {}
   for (const row of requirements) {
+    const enterprise = String(row.submit_enterprise || '').trim() || '未登记'
+    byEnterprise[enterprise] = (byEnterprise[enterprise] || 0) + 1
+    const position = String(row.submitter_position || '').trim() || '未登记'
+    byPosition[position] = (byPosition[position] || 0) + 1
+    if (row.level === 'epic') byLevel.epic += 1
+    else byLevel.story += 1
+    const month = String(row.created_at || '').slice(0, 7)
+    if (month) byMonth[month] = (byMonth[month] || 0) + 1
     if (row.status === '需求调研中' || row.status === '待需求分析') byStage.clarify += 1
     else if (row.status === '需求分析中') byStage.analysis += 1
     else if (row.status === '需求评审中') byStage.review += 1
@@ -120,6 +132,12 @@ export function dimensions(projectId) {
   }
   return {
     project: { requirements: requirements.length },
+    requirementsExtra: {
+      byEnterprise,
+      byPosition,
+      byLevel,
+      byMonth: Object.keys(byMonth).sort().map((month) => ({ month, count: byMonth[month] })),
+    },
     iterations: {
       total: iterations.length,
       planning: iterations.filter((item) => item.status === 'planning').length,
@@ -557,5 +575,117 @@ function createRequirementRow(projectId, title, sourceText, originType, actor) {
   logEvent({ projectId, requirementId: id, type: 'intake', message: `登记需求 ${title}`, actorId: actor.id })
   return { id, title, status: '需求调研中', originType }
 }
+
+
+const ROW_ROLE_KEYS = ['pm', 'tech', 'test', 'implement']
+
+function userNames(ids) {
+  const map = {}
+  for (const id of ids.filter(Boolean)) {
+    const row = get('SELECT name FROM users WHERE id = ?', id)
+    if (row) map[id] = row.name
+  }
+  return map
+}
+
+/** The requirement table: filters, paging and the columns the list actually shows. */
+export function requirementRows(projectId, { keyword, status, iterationId, level, ownerId, limit = 200, offset = 0 } = {}) {
+  const where = ['r.project_id = ?']
+  const args = [projectId]
+  if (status) { where.push('r.status = ?'); args.push(status) }
+  if (iterationId) { where.push('r.iteration_id = ?'); args.push(iterationId) }
+  if (level) { where.push('r.level = ?'); args.push(level) }
+  if (ownerId) { where.push('r.owner_id = ?'); args.push(ownerId) }
+  if (keyword) {
+    where.push('(r.title LIKE ? OR r.code LIKE ?)')
+    args.push('%' + keyword + '%', '%' + keyword + '%')
+  }
+  const sqlWhere = where.join(' AND ')
+  const total = get('SELECT COUNT(*) AS n FROM requirements r WHERE ' + sqlWhere, ...args).n
+  const size = Math.min(Math.max(Number(limit) || 200, 1), 200)
+  const rows = all(
+    'SELECT r.*, i.name AS iteration_name, u.name AS owner_name FROM requirements r' +
+    ' LEFT JOIN iterations i ON i.id = r.iteration_id' +
+    ' LEFT JOIN users u ON u.id = r.owner_id' +
+    ' WHERE ' + sqlWhere + ' ORDER BY r.created_at DESC LIMIT ? OFFSET ?',
+    ...args, size, Math.max(Number(offset) || 0, 0),
+  )
+  const roles = rows.map((row) => parseJson(row.roles_json, {}) || {})
+  const names = userNames(roles.flatMap((item) => Object.values(item)))
+  const requirements = rows.map((row, index) => {
+    const ms = normalizeMilestones(parseJson(row.milestones_json, {}))
+    return {
+      id: row.id,
+      code: row.code,
+      title: row.title,
+      status: row.status,
+      statusLabel: statusLabel(row.status),
+      level: row.level || 'story',
+      iterationId: row.iteration_id || null,
+      iterationName: row.iteration_name || '',
+      ownerId: row.owner_id || null,
+      ownerName: row.owner_name || '',
+      roles: ROW_ROLE_KEYS.reduce((acc, key) => ({ ...acc, [key]: roles[index][key] || null }), {}),
+      roleNames: ROW_ROLE_KEYS.reduce((acc, key) => ({ ...acc, [key]: names[roles[index][key]] || '' }), {}),
+      submitter: {
+        enterprise: row.submit_enterprise || '',
+        department: row.submit_department || '',
+        name: row.submitter_name || '',
+        position: row.submitter_position || '',
+      },
+      submittedAt: row.submitted_at || '',
+      createdAt: row.created_at,
+      priority: parseJson(row.priority_json, null),
+      milestones: {
+        reviewedAt: ms.reviewedAt,
+        submittedAt: ms.submittedAt,
+        testedAt: ms.testedAt,
+        uatAt: ms.uatAt,
+        pilotAt: ms.pilotAt,
+        releasedAt: ms.releasedAt,
+      },
+      stalled: Boolean(row.stall_since),
+    }
+  })
+  return { total, limit: size, offset: Math.max(Number(offset) || 0, 0), requirements }
+}
+
+/** Owner and the four role slots, editable straight from the list. */
+export function setRequirementPeople(req, patch = {}, actor) {
+  requireAction(actor.role, 'requirement.clarify')
+  const before = { ownerId: req.owner_id || null, roles: parseJson(req.roles_json, {}) || {} }
+  const roles = { ...before.roles }
+  for (const key of ROW_ROLE_KEYS) {
+    if (patch.roles && patch.roles[key] !== undefined) {
+      const value = patch.roles[key] || null
+      if (value && !get('SELECT id FROM users WHERE id = ?', value)) {
+        throw new ViewError(key + ' 必须是项目成员', 400, 'ROLE_NOT_MEMBER', { field: key })
+      }
+      roles[key] = value
+    }
+  }
+  const ownerId = patch.ownerId === undefined ? before.ownerId : (patch.ownerId || null)
+  if (ownerId && !get('SELECT id FROM users WHERE id = ?', ownerId)) {
+    throw new ViewError('负责人不存在', 400, 'OWNER_NOT_FOUND', { field: 'ownerId' })
+  }
+  run('UPDATE requirements SET owner_id = ?, roles_json = ?, updated_at = ? WHERE id = ?', ownerId, JSON.stringify(roles), now(), req.id)
+  recordAudit({ projectId: req.project_id, user: actor }, 'requirement.people', 'requirement', req.id, before, { ownerId, roles })
+  logEvent({ projectId: req.project_id, requirementId: req.id, type: 'requirement-people', message: '更新负责人与角色', actorId: actor.id })
+  return { ownerId, roles }
+}
+
+/** Milestone dates, with the same monotonic rules the detail page uses. */
+export function setRequirementMilestones(req, values = {}, actor) {
+  requireAction(actor.role, 'requirement.advance')
+  const current = parseJson(req.milestones_json, {}) || {}
+  const result = applyMilestones(current, values, { by: actor.name })
+  if (!result.ok) throw new ViewError('里程碑时间不合法：' + result.issues.map((item) => item.message).join('；'), 400, 'MILESTONE_INVALID', { issues: result.issues })
+  run('UPDATE requirements SET milestones_json = ?, updated_at = ? WHERE id = ?', JSON.stringify(result.milestones), now(), req.id)
+  recordAudit({ projectId: req.project_id, user: actor }, 'requirement.milestones', 'requirement', req.id, current, result.milestones)
+  logEvent({ projectId: req.project_id, requirementId: req.id, type: 'milestone-update', message: '更新关键时间节点', actorId: actor.id, payload: { changed: result.changed } })
+  return result.milestones
+}
+
+export { MILESTONE_FIELDS }
 
 export { milestoneView, nextStatuses, gateIssues, TRANSITIONS }

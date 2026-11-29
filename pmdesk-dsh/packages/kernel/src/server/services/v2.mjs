@@ -14,7 +14,7 @@ import {
 } from './requirements-v2.mjs'
 import { saveIterationMeta, iterationDetailV2, analyzeIteration, assertReleasable } from './iterations-v2.mjs'
 import { generateIterationSpec, publishIterationSpec, markIterationSpecsStale, iterationSpecContent } from './iteration-spec.mjs'
-import { exportIterationSpec, EXPORT_FORMATS } from './spec-export.mjs'
+import { exportIterationSpec, materializeSpec, EXPORT_FORMATS } from './spec-export.mjs'
 import { downloadOutput } from './outputs.mjs'
 import { bindSession, sessionIdOf } from '../repo.mjs'
 import { logEvent } from '../db.mjs'
@@ -185,6 +185,10 @@ export async function handleV2({ method = 'GET', parts = [], query = {}, body = 
     }
     if (parts[2] === 'specs' && parts[3] && parts[4] === 'stale' && method === 'POST') {
       return ok(200, { specs: markIterationSpecsStale(iterationId, body && body.reason) })
+    }
+    if (parts[2] === 'specs' && parts[3] && parts[4] === 'materialize' && method === 'POST') {
+      const written = await materializeSpec(parts[3], (body && body.format) || 'html')
+      return ok(201, { file: written })
     }
     if (parts[2] === 'specs' && parts[3] && parts[4] === 'export' && method === 'GET') {
       try {

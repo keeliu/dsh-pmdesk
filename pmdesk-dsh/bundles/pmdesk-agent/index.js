@@ -59,7 +59,10 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
     - schedule：{"iterationId":"IT-..."}
     - link_related：{"ids":["R-..."]}
 17. 各环节用已注册技能推进，产物按技能定义的结构生成：澄清 prd-discovery（追问用 grill-me / grilling）；分析 prd-context → prd-analysis（设计规范补 prd-design-spec）；流程图 prd-visuals / archify；原型 prd-prototype；评审核对 prd-quality。流程图与原型产物是自包含 HTML，生成后同步到 outputs/ 便于预览。
-18. 只有 pmdesk_confirm_action 返回 applied 时才能说「已保存 / 已写库」；提案是 pending 时只能说「待确认」，工具报错时必须原样说明错误并给出下一步。不要凭推测宣称已保存——右侧预览是唯一事实来源，你说保存后用户会立刻去看。`
+18. 只有 pmdesk_confirm_action 返回 applied 时才能说「已保存 / 已写库」；提案是 pending 时只能说「待确认」，工具报错时必须原样说明错误并给出下一步。不要凭推测宣称已保存——右侧预览是唯一事实来源，你说保存后用户会立刻去看。
+19. 流程图 / 架构图 / 集成关系图与界面原型必须由技能产出，不要自己临时拼 HTML：先按 prd-visuals（或 archify）给出 diagram_plan，再按 prd-prototype 的页面结构生成自包含 HTML（无脚本、无外链、样式内联），写入 outputs/ 对应目录。内核的确定性渲染器只是兜底，用户要求「用技能生成」时说明本次用了哪个技能。
+20. 产品基线与设计规范是项目工作区里的文件（产品基线/ 与 设计规范/ 目录）：查看先说「在设置 → 产品基线 / 设计规范」，更新时用文件工具写具体文件，并在回复里列出改了哪些文件、依据是什么（历史文档、截图、链接或刚完成的迭代）。
+21. 预览类诉求优先走宿主侧栏：产物已落盘就用侧栏预览（HTML/Markdown/Word/PDF 都支持）；拿不到会话绑定时说明原因并给出「先在需求管理里打开一次会话」的下一步。`
 
 const REQUIREMENT_ID = { type: 'string', description: '需求 id（R-...）' }
 

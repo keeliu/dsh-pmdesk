@@ -77,6 +77,15 @@ export function renderPrototypePage(prototype, index = 0) {
   }
   const position = Math.min(Math.max(Number(index) || 0, 0), pages.length - 1)
   const page = pages[position] || {}
+  if (typeof page.html === 'string' && page.html.trim()) {
+    const authored = page.html.trim()
+    return {
+      status: 200,
+      raw: 'text/html; charset=utf-8',
+      body: authored,
+      code: 'PROTOTYPE_SKILL_HTML',
+    }
+  }
   const name = escapeHtml(page.name || '未命名页面')
   const functions = functionsOf(page)
   const cards = functions.length

@@ -29,7 +29,7 @@ function safeName(value, fallback) {
 
 function writeFile(absPath, content) {
   fs.mkdirSync(path.dirname(absPath), { recursive: true })
-  fs.writeFileSync(absPath, content, 'utf8')
+  fs.writeFileSync(absPath, content, Buffer.isBuffer(content) ? undefined : 'utf8')
 }
 
 /**
@@ -39,7 +39,7 @@ function writeFile(absPath, content) {
 export function writeOutput({ projectId, requirementId, kind, refId, version, label, relPath, content, generatedFrom, functionId }) {
   const root = projectWorkspace(projectId)
   const absPath = path.join(root, relPath.split('/').join(path.sep))
-  const hash = crypto.createHash('sha256').update(String(content)).digest('hex')
+  const hash = crypto.createHash('sha256').update(Buffer.isBuffer(content) ? content : String(content)).digest('hex')
   const existing = get('SELECT * FROM output_files WHERE kind = ? AND ref_id = ? AND rel_path = ?', kind, String(refId), relPath)
   const diskHash = (() => {
     try {
@@ -351,4 +351,22 @@ export const CONTRACT_DIRS = {
   design: '03-design',
   quality: '08-quality',
   profile: '00-profile',
+}
+
+/** Materialize an exported iteration spec into the workspace so the host sidebar can preview it. */
+export function materializeIterationSpecFile({ projectId, requirementId, specId, version, name, format, buffer }) {
+  const ext = format === 'docx' ? 'docx' : format === 'pdf' ? 'pdf' : format === 'md' ? 'md' : 'html'
+  const safe = String(name || '迭代说明书').replace(/[\\/:*?"<>|]/g, '-').slice(0, 80)
+  const relPath = '07-deliverables/' + safe + '-迭代说明书-v' + (version || 1) + '.' + ext
+  return writeOutput({
+    projectId,
+    requirementId: requirementId || null,
+    kind: 'iteration-spec',
+    refId: specId,
+    version: version || 1,
+    label: safe + ' 迭代说明书 v' + (version || 1),
+    relPath,
+    content: buffer,
+    generatedFrom: 'iteration-spec-export',
+  })
 }

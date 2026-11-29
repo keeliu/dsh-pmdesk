@@ -53,6 +53,16 @@ export function collectIterationSnapshot(iterationId) {
     for (const gap of gaps) {
       missing.push({ scope: 'requirement', requirementId: item.id, code: item.code, title: item.title, label: gap })
     }
+    const version = get(
+      'SELECT version, analysis_json FROM requirement_versions WHERE requirement_id = ? ORDER BY version DESC LIMIT 1',
+      item.id,
+    )
+    let analysis = {}
+    try {
+      analysis = JSON.parse(version?.analysis_json || '{}')
+    } catch {
+      analysis = {}
+    }
     return {
       id: item.id,
       code: item.code,
@@ -61,6 +71,8 @@ export function collectIterationSnapshot(iterationId) {
       statusIndex: STATUS_INDEX[item.status] ?? null,
       ownerId: item.owner_id,
       estimateDays: estimateDays(item),
+      analysisVersion: version?.version || null,
+      analysis,
     }
   })
   return {
@@ -117,6 +129,30 @@ function renderMarkdown(snapshot) {
   return lines.join('\n')
 }
 
+
+function analysisSections(item) {
+  const analysis = item.analysis || {}
+  const lines = []
+  if (analysis.description) lines.push(`<p>${escapeHtml(analysis.description)}</p>`)
+  const flows = Array.isArray(analysis.flows) ? analysis.flows.filter(Boolean) : []
+  if (flows.length) {
+    lines.push('<h4>业务流程</h4><ol>' + flows.map((flow) => `<li>${escapeHtml(flow)}</li>`).join('') + '</ol>')
+  }
+  const functions = Array.isArray(analysis.functions) ? analysis.functions : []
+  if (functions.length) {
+    lines.push('<h4>功能清单</h4><table><thead><tr><th>功能</th><th>验收口径</th></tr></thead><tbody>'
+      + functions.map((fn) => `<tr><td>${escapeHtml(typeof fn === 'string' ? fn : fn.name || '')}</td><td>${escapeHtml(typeof fn === 'string' ? '' : fn.acceptance || '')}</td></tr>`).join('')
+      + '</tbody></table>')
+  }
+  const rules = Array.isArray(analysis.rules) ? analysis.rules.filter(Boolean) : []
+  if (rules.length) {
+    lines.push('<h4>业务规则</h4><ul>' + rules.map((rule) => `<li>${escapeHtml(typeof rule === 'string' ? rule : rule.text || rule.name || '')}</li>`).join('') + '</ul>')
+  }
+  if (analysis.integration) lines.push('<h4>集成说明</h4><p>' + escapeHtml(analysis.integration) + '</p>')
+  if (!lines.length) lines.push('<p class="meta">该需求还没有分析版本，内容待补充。</p>')
+  return lines.join('')
+}
+
 function renderHtml(snapshot) {
   const { iteration, requirements, plannedDays, missing } = snapshot
   const rows = requirements.map((item) => (
@@ -138,9 +174,11 @@ th{background:#8881}.num{text-align:right}.meta{color:#888;font-size:13px}ul{pad
 <h2>1. 迭代目标</h2><p>${escapeHtml(iteration.goal || '（未填写）')}</p>
 <h2>2. 需求范围</h2>
 <table><thead><tr><th>编号</th><th>需求</th><th>状态</th><th>负责人</th><th>人日</th></tr></thead><tbody>${rows || '<tr><td colspan="5">暂无需求</td></tr>'}</tbody></table>
-<h2>3. 容量与里程碑</h2>
+<h2>3. 需求说明</h2>
+${requirements.map((item) => `<section><h3>${escapeHtml(item.code || '未编号')} ${escapeHtml(item.title)}</h3>${analysisSections(item)}</section>`).join('') || '<p class="meta">暂无需求</p>'}
+<h2>4. 容量与里程碑</h2>
 <ul><li>规划人日：${plannedDays}</li><li>容量：${iteration.capacityDays} 人日</li><li>剩余：${Math.max(0, iteration.capacityDays - plannedDays)} 人日</li></ul>
-<h2>4. 缺失项与风险</h2><ul>${missingItems}</ul>
+<h2>5. 缺失项与风险</h2><ul>${missingItems}</ul>
 <hr><p class="meta">由内置模板 ${escapeHtml(SKILL_SLUG)}@${TEMPLATE_VERSION} 生成 · ${escapeHtml(now())}</p>
 </body></html>`
 }
