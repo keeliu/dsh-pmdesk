@@ -151,6 +151,13 @@ export async function handleV2({ method = 'GET', parts = [], query = {}, body = 
     const iterationId = parts[1]
     if (parts[2] === 'meta' && method === 'POST') return ok(200, { iteration: saveIterationMeta(iterationId, body, actor) })
     if (parts[2] === 'analysis' && method === 'GET') return ok(200, { analysis: analyzeIteration(iterationId) })
+    if (parts[2] === 'analyze' && method === 'POST') {
+      return ok(200, {
+        analysis: analyzeIteration(iterationId),
+        modelNarrative: null,
+        note: '模型研判由 agent 通过 pmdesk_propose_action 生成提案，内核只做确定性统计',
+      })
+    }
     if (parts[2] === 'detail-v2' && method === 'GET') return ok(200, { iteration: iterationDetailV2(iterationId) })
     if (parts[2] === 'specs' && parts.length === 3 && method === 'GET') {
       return ok(200, { specs: iterationDetailV2(iterationId).specs || [] })

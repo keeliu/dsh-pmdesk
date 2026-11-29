@@ -82,6 +82,10 @@ export function iterationDetailV2(iterationId) {
 }
 
 /** Deterministic analysis; the caller may append a model-written summary. */
+/**
+ * Deterministic statistics only. A model-written narrative is produced by the
+ * agent (pmdesk_propose_action) because the kernel never calls a model.
+ */
 export function analyzeIteration(iterationId) {
   const detail = iterationDetailV2(iterationId)
   const byStatus = {}

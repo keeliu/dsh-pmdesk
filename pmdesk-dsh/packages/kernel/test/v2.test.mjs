@@ -226,3 +226,15 @@ test('an iteration spec generates, exports and goes stale', async () => {
   const stale = await call('POST', `iterations/${iterationId}/specs/${specId}/stale`, { reason: '需求变更' })
   assert.equal(stale.status, 200)
 })
+
+test('iteration analysis is deterministic and says the model path lives in the agent', async () => {
+  const p = project()
+  const requirement = seedRequirement(p, { title: '分析需求', status: '待开发' })
+  const iteration = await call('POST', `projects/${p.id}/iterations`, { name: '分析迭代', capacityDays: 6 })
+  await call('POST', `requirements/${requirement.id}/actions`, { action: 'schedule', payload: { iterationId: iteration.body.iteration.id } })
+  const analyzed = await call('POST', `iterations/${iteration.body.iteration.id}/analyze`, {})
+  assert.equal(analyzed.status, 200)
+  assert.equal(analyzed.body.analysis.totals.requirements >= 1, true)
+  assert.equal(analyzed.body.modelNarrative, null)
+  assert.match(analyzed.body.note, /agent/)
+})
