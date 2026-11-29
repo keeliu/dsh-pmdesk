@@ -71,7 +71,10 @@ export function getSettings(scope) {
 }
 
 export function setSettings(scope, patch = {}, actor, role, options = {}) {
-  if (role !== 'admin') fail(403, '只有管理员可以修改设置', 'SETTINGS_FORBIDDEN')
+  const isGlobal = scope === 'global'
+  if (role !== 'admin' && !(role === 'pm' && !isGlobal)) {
+    fail(403, isGlobal ? '全局设置只有管理员可以修改' : '只有产品经理或管理员可以修改项目设置', 'SETTINGS_FORBIDDEN')
+  }
   const dangerous = Object.entries(patch).filter(([key, value]) => key.startsWith('danger.') && value === true)
   if (dangerous.length && String(options.confirm || '').trim() !== '确认') {
     fail(400, '危险操作需要二次确认：请在弹窗中确认后再保存', 'SETTINGS_CONFIRM_REQUIRED', { keys: dangerous.map(([key]) => key) })

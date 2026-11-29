@@ -128,6 +128,9 @@ test('settings fall back to the global scope and refuse non-admins', async () =>
   const read = await call('GET', `settings/${p.id}`)
   assert.equal(read.body.settings.values['project.timezone'], 'Asia/Shanghai')
 
+  const projectScoped = await call('PUT', `settings/${p.id}`, { values: { 'skills.autoBind': true } }, 'pm')
+  assert.equal(projectScoped.status, 200)
+  assert.equal(projectScoped.body.settings.values['skills.autoBind'], true)
   const denied = await call('PUT', 'settings/global', { values: { 'project.timezone': 'UTC' } }, 'pm')
   assert.equal(denied.status, 403)
   assert.equal(denied.body.code, 'SETTINGS_FORBIDDEN')
