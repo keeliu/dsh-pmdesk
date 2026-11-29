@@ -13,6 +13,8 @@ import {
   listFunctions, addFunction, linkFunctionDoc, listFunctionDocs, requirementV2View,
 } from './requirements-v2.mjs'
 import { saveIterationMeta, iterationDetailV2, analyzeIteration, assertReleasable } from './iterations-v2.mjs'
+import { generateIterationSpec, publishIterationSpec, markIterationSpecsStale, iterationSpecContent } from './iteration-spec.mjs'
+import { exportIterationSpec, EXPORT_FORMATS } from './spec-export.mjs'
 import { downloadOutput } from './outputs.mjs'
 import { bindSession, sessionIdOf } from '../repo.mjs'
 import { logEvent } from '../db.mjs'
@@ -150,6 +152,49 @@ export async function handleV2({ method = 'GET', parts = [], query = {}, body = 
     if (parts[2] === 'meta' && method === 'POST') return ok(200, { iteration: saveIterationMeta(iterationId, body, actor) })
     if (parts[2] === 'analysis' && method === 'GET') return ok(200, { analysis: analyzeIteration(iterationId) })
     if (parts[2] === 'detail-v2' && method === 'GET') return ok(200, { iteration: iterationDetailV2(iterationId) })
+    if (parts[2] === 'specs' && parts.length === 3 && method === 'GET') {
+      return ok(200, { specs: iterationDetailV2(iterationId).specs || [] })
+    }
+    if (parts[2] === 'specs' && parts.length === 3 && method === 'POST') {
+      try {
+        return ok(201, { spec: generateIterationSpec(iterationId, actor) })
+      } catch (error) {
+        return fail(error.statusCode || 400, error.message, error.code, error.details)
+      }
+    }
+    if (parts[2] === 'specs' && parts[3] && parts[4] === 'publish' && method === 'POST') {
+      try {
+        return ok(200, { spec: publishIterationSpec(parts[3], actor) })
+      } catch (error) {
+        return fail(error.statusCode || 400, error.message, error.code, error.details)
+      }
+    }
+    if (parts[2] === 'specs' && parts[3] && parts[4] === 'content' && method === 'GET') {
+      try {
+        return ok(200, { spec: iterationSpecContent(parts[3]) })
+      } catch (error) {
+        return fail(error.statusCode || 404, error.message, error.code)
+      }
+    }
+    if (parts[2] === 'specs' && parts[3] && parts[4] === 'stale' && method === 'POST') {
+      return ok(200, { specs: markIterationSpecsStale(iterationId, body && body.reason) })
+    }
+    if (parts[2] === 'specs' && parts[3] && parts[4] === 'export' && method === 'GET') {
+      try {
+        const file = await exportIterationSpec(parts[3], (query && query.format) || 'html')
+        const name = encodeURIComponent(file.fileName)
+        return ok(200, {
+          raw: file.contentType,
+          headers: {
+            'content-disposition': `attachment; filename*=UTF-8''${name}`,
+            'cache-control': 'no-store',
+          },
+          body: file.body,
+        })
+      } catch (error) {
+        return fail(error.statusCode || 500, error.message, error.code)
+      }
+    }
     if (parts[2] === 'release-check' && method === 'GET') {
       try {
         return ok(200, { releasable: true, ...assertReleasable(iterationId) })

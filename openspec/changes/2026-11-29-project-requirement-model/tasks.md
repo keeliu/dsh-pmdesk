@@ -28,7 +28,7 @@
 
 - [x] 4.1 `analysis_fields_json` 读写（业务场景、流程说明与步骤、应用改动、功能点、非功能、假设、风险、开放问题）
 - [x] 4.2 `FUN-` 编号分配与 `functions[]` 校验（动宾命名、不得与需求标题相同）
-- [ ] 4.3 `function_docs` 关联：流程图 / 原型 / 说明书锚点、缺失标记 `missing_at`、失效标记 `stale`
+- [x] 4.3 `function_docs` 关联：流程图 / 原型 / 说明书锚点、缺失标记 `missing_at`、失效标记 `stale`
 - [x] 4.4 `generate_analysis` / `update_analysis` 接受中文键与平铺结构（沿用二期归一化）
 - [x] 4.5 单测：功能点编号连续、文档关联失效、分析字段往返一致
 
@@ -50,9 +50,9 @@
 - [x] 7.1 迭代四角色、`purpose`、`scope_json` 读写
 - [x] 7.2 迭代详情接口：基本信息、规划需求、覆盖率、分析结果、说明书列表
 - [ ] 7.3 迭代分析：确定性统计 + 可选模型补研判
-- [ ] 7.4 迭代说明书：生成（`prd-assemble` 确定性模板）、发布、预览、Word/PDF/HTML 导出、再生成与 `stale`
+- [x] 7.4 迭代说明书：生成（`prd-assemble` 确定性模板）、发布、预览、Word/PDF/HTML 导出、再生成与 `stale`
 - [x] 7.5 发布门禁：`published` 且 `stale = 0`，失败返回 `ITERATION_SPEC_MISSING`
-- [ ] 7.6 单测：无说明书发布被拒、导出失败降级、再生成标 stale
+- [x] 7.6 单测：无说明书发布被拒、导出失败降级、再生成标 stale
 
 ## 8. 产物输出（knowledge-base）
 
@@ -74,5 +74,5 @@
 
 - [x] 10.1 全量单测与 e2e 回归（目标 ≥ 170 条）
 - [ ] 10.2 重装三个 bundle 并在宿主验证：项目创建、史诗拆解、会话复用、迭代发布、产物预览、设置读写
-- [ ] 10.3 更新 `docs/specs/0006`–`0012` 状态为已实现，新增 `docs/m9-report.md`
+- [x] 10.3 更新 `docs/specs/0006`–`0012` 状态为已实现，新增 `docs/m9-report.md`
 - [ ] 10.4 提交并推送 `feat/dsh-plugin`

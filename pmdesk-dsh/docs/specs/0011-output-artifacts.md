@@ -1,6 +1,6 @@
 # SPEC-0011 输出物统一管理
 
-- 状态：待确认
+- 状态：已确认并实现（2026-11-29；遗留项见 `docs/m9-report.md` §10）
 - 关联：SPEC-0006（工作区）、SPEC-0008（会话写文件）、SPEC-0009（产物区）、SPEC-0010（迭代产出）
 - 技能依据：`prd-pipeline/references/artifact-contracts.md`（目录结构、命名规则、ID 规则、附录与图表/原型命名）、`prd-assemble`（`<名称>-需求分析说明书.<ext>`）、`prd-prototype`（`<应用>-<模块>-<功能>.html`）、`prd-visuals`（`D<两位序号>-<标题>`）
 

@@ -1,6 +1,6 @@
 # SPEC-0006 项目与工作区绑定
 
-- 状态：待确认
+- 状态：已确认并实现（2026-11-29；遗留项见 `docs/m9-report.md` §10）
 - 关联：SPEC-0007（需求分层）、SPEC-0008（会话绑定）、SPEC-0011（输出物目录）
 - 技能依据：`prd-profile`（画像字段与硬性规则）、`prd-pipeline/references/artifact-contracts.md`（目录与命名）、`prd-context`（产品基线继承）
 

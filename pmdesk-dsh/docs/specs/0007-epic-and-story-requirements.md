@@ -1,6 +1,6 @@
 # SPEC-0007 需求分层：史诗需求与普通需求
 
-- 状态：待确认
+- 状态：已确认并实现（2026-11-29；遗留项见 `docs/m9-report.md` §10）
 - 关联：SPEC-0006（项目/工作区）、SPEC-0008（会话绑定）、SPEC-0011（输出物）
 - 技能依据：`prd-discovery`（需求澄清单：需求描述/流程图/需求说明/特别说明/完成标准）、`prd-analysis` + `references/analysis-field-guide.md`（`04-analysis.json` 字段）、`prd-assemble`（说明书骨架）、`artifact-contracts.md`（ID 规则）
 

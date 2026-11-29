@@ -13,6 +13,10 @@ function call(method, pathname, body, role = 'pm') {
   return api.handleApi({ method, pathname, query: {}, body, role })
 }
 
+function callQuery(method, pathname, query, role = 'pm') {
+  return api.handleApi({ method, pathname, query: query || {}, body: null, role })
+}
+
 test('a stakeholder is deduplicated by name and confirmed in place', async () => {
   const p = project()
   const first = await call('POST', `projects/${p.id}/stakeholders`, { name: '王雨虹', position: '店员', affiliation: 'business', company: '易捷' })
@@ -189,4 +193,36 @@ test('dangerous settings need an explicit confirmation', async () => {
   const accepted = await call('PUT', 'settings/global', { values: { 'danger.allowReopen': true }, confirm: '确认' }, 'admin')
   assert.equal(accepted.status, 200)
   assert.equal(accepted.body.settings.values['danger.allowReopen'], true)
+})
+
+test('an iteration spec generates, exports and goes stale', async () => {
+  const p = project()
+  const requirement = seedRequirement(p, { title: '迭代说明书需求', status: '待开发' })
+  store.run(
+    'INSERT INTO requirement_versions (id, requirement_id, version, analysis_json, note, created_by, created_at) VALUES (?,?,?,?,?,?,?)',
+    'AV-SPEC-1', requirement.id, 1,
+    JSON.stringify({ description: '说明书', flows: ['a'], functions: [{ name: '导出说明书' }], acceptance: 'ok' }),
+    '首版', pm.id, store.now(),
+  )
+  const iteration = await call('POST', `projects/${p.id}/iterations`, { name: '说明书迭代', capacityDays: 20 })
+  const iterationId = iteration.body.iteration.id
+  await call('POST', `requirements/${requirement.id}/actions`, { action: 'schedule', payload: { iterationId } })
+  const generated = await call('POST', `iterations/${iterationId}/specs`, {})
+  assert.equal(generated.status, 201)
+  const specId = generated.body.spec.id
+
+  const md = await callQuery('GET', `iterations/${iterationId}/specs/${specId}/export`, { format: 'md' })
+  assert.equal(md.status, 200)
+  const docx = await callQuery('GET', `iterations/${iterationId}/specs/${specId}/export`, { format: 'docx' })
+  assert.equal(docx.status, 200)
+  const bad = await callQuery('GET', `iterations/${iterationId}/specs/${specId}/export`, { format: 'xls' })
+  assert.equal(bad.status, 400)
+  assert.equal(bad.body.code, 'EXPORT_FORMAT_UNSUPPORTED')
+
+  const published = await call('POST', `iterations/${iterationId}/specs/${specId}/publish`, {})
+  assert.equal(published.status, 409)
+  assert.equal(published.body.code, 'ITERATION_SPEC_INCOMPLETE')
+  assert.ok((published.body.details.missing || []).length >= 1)
+  const stale = await call('POST', `iterations/${iterationId}/specs/${specId}/stale`, { reason: '需求变更' })
+  assert.equal(stale.status, 200)
 })

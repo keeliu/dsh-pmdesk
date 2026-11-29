@@ -1,6 +1,6 @@
 # SPEC-0009 需求详情页信息结构
 
-- 状态：待确认
+- 状态：已确认并实现（2026-11-29；遗留项见 `docs/m9-report.md` §10）
 - 关联：SPEC-0007（需求分层）、SPEC-0008（会话绑定）、SPEC-0011（输出物）
 - 技能依据：`prd-assemble`（说明书五章 + 附录）、`prd-analysis`（分析字段）、`prd-visuals`/`prd-prototype`（图表与原型产物）
 
