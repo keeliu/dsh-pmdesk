@@ -607,6 +607,11 @@ window.__ModuleLoader__.load({
       const proposed = pending && pending.values ? pending.values : {}
       const proposedRequester = proposed.requester || {}
       const proposedApps = Array.isArray(proposed.involvedApps) ? proposed.involvedApps : []
+      const fieldLabels = {
+        roles: '角色与岗位', goal: '目标与价值', scope: '范围', boundary: '边界',
+        acceptance: '验收口径', requester: '提出方信息', involvedApps: '涉及应用',
+      }
+      const pendingFields = pending && Array.isArray(pending.fields) ? pending.fields : []
       const [form, setForm] = useState({
         roles: proposed.roles || clarifyAnswer(clarification, 'roles'),
         goal: proposed.goal || clarifyAnswer(clarification, 'goal'),
@@ -696,7 +701,9 @@ window.__ModuleLoader__.load({
           ? h(Notice, {
               key: 'pending',
               tone: 'warn',
-              text: '会话里还有一份待确认的澄清（' + Object.keys(proposed).join('、') + '）：在左侧会话里回复「确认」即可写入；确认前这些值只是预览。',
+              text: pendingFields.length
+                ? '会话里还有一份待确认的澄清（' + pendingFields.map((field) => fieldLabels[field] || field).join('、') + '）：在左侧会话里回复「确认」即可写入；确认前这些值只是预览。'
+                : '会话里待确认的那份澄清与已写入内容一致，不会再拦截入池；如需修改，直接在左侧会话里继续说明。',
             })
           : null,
         ...fields.map(([key, title, hint]) =>
@@ -2396,7 +2403,12 @@ window.__ModuleLoader__.load({
                           gapLabels.length
                             ? h('div', { key: 'chips', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
                                 gapLabels.map((item) => h(Chip, { key: item, tone: C.warn }, item)))
-                            : h('div', { key: 'ok', style: { color: C.ok, fontSize: 12 } }, '澄清清单已齐全，可以确认入池。'),
+                            : h('div', {
+                                key: 'ok',
+                                style: { color: pendingClarify && (pendingClarify.fields || []).length ? C.warn : C.ok, fontSize: 12 },
+                              }, pendingClarify && (pendingClarify.fields || []).length
+                                ? '澄清清单已齐全，但会话里还有未确认的修改；先回复「确认」，再入池。'
+                                : '澄清清单已齐全，可以确认入池。'),
                         ]),
                         h(Section, { key: 'clarify', title: '澄清信息（会话确认后写入）' }, [
                           h(ClarifyForm, {

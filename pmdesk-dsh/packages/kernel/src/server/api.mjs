@@ -72,7 +72,7 @@ import {
   STAGE_KEYS,
   STAGE_LABELS,
 } from './services/skills.mjs'
-import { ACTION_NAMES, applyProposal, discardProposal, registeredActions, normalizeClarifyValues } from './services/proposals.mjs'
+import { ACTION_NAMES, applyProposal, discardProposal, registeredActions, normalizeClarifyValues, clarifyFieldsWithChanges } from './services/proposals.mjs'
 import { renderPrototypePage } from './services/prototype-html.mjs'
 import { listOutputs, listProjectOutputs, syncRequirementOutputs, readOutput, saveOutput, getOutput } from './services/outputs.mjs'
 // Importing the module registers the remaining closed-list handlers.
@@ -278,7 +278,12 @@ function requirementDetail(id, role) {
   const pendingClarify = pendingClarifyRow
     ? (() => {
         const normalized = normalizeClarifyValues(pendingClarifyRow.payload || {})
-        return { proposalId: pendingClarifyRow.id, values: normalized.values, ignored: normalized.ignored }
+        return {
+          proposalId: pendingClarifyRow.id,
+          values: normalized.values,
+          ignored: normalized.ignored,
+          fields: clarifyFieldsWithChanges(normalized.values, req),
+        }
       })()
     : null
   return {

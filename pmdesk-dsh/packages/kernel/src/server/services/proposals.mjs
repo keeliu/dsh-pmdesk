@@ -187,14 +187,61 @@ registerAction('update_clarification', ({ payload, req, project, user }) => {
 
 // --- confirmation -----------------------------------------------------------
 
+const CLARIFY_VALUE_FIELDS = ['roles', 'goal', 'scope', 'boundary', 'acceptance']
+
+const sameText = (a, b) => String(a == null ? '' : a).trim() === String(b == null ? '' : b).trim()
+
+/**
+ * Which of the proposed clarification values would actually change what is already stored.
+ * An empty list means the proposal is a no-op duplicate and must not block confirmation.
+ */
+export function clarifyFieldsWithChanges(values, req) {
+  const clar = parseJson(req.clarification_json, null) || {}
+  const answers = clar.answers || {}
+  const storedRequester = parseJson(req.requester_json, null) || {}
+  const storedApps = parseJson(req.involved_apps_json, []) || []
+  const changed = []
+  for (const field of CLARIFY_VALUE_FIELDS) {
+    if (values[field] === undefined) continue
+    const stored = answers[field] && answers[field].value
+    if (!sameText(values[field], stored)) changed.push(field)
+  }
+  if (values.requester !== undefined) {
+    const proposed = values.requester || {}
+    const keys = ['enterprise', 'department', 'name', 'level', 'position', 'contact', 'external']
+    if (keys.some((key) => proposed[key] !== undefined && !sameText(proposed[key], storedRequester[key]))) {
+      changed.push('requester')
+    }
+  }
+  if (values.involvedApps !== undefined) {
+    const names = Array.isArray(values.involvedApps)
+      ? values.involvedApps
+      : String(values.involvedApps).split(/[、,，\s]+/).filter(Boolean)
+    const storedNames = (storedApps || []).map((app) => app.name)
+    if (names.map((name) => String(name).trim()).join('|') !== storedNames.join('|')) changed.push('involvedApps')
+  }
+  return changed
+}
+
 registerAction('confirm_requirement', ({ payload, req, project, user, role }) => {
   requireAction(role, 'requirement.confirm')
   if (req.status !== '需求调研中') throw new ProposalError('仅需求调研中的需求可确认')
   const openClarify = listPendingProposals(req.id).filter(item => item.action === 'update_clarification')
-  if (openClarify.length) {
-    throw new ProposalError('会话里还有待确认的澄清内容，请先在会话中确认，再确认入池分配编号', {
-      details: { pending: openClarify.map(item => item.id) },
+  const blocking = []
+  for (const item of openClarify) {
+    const fields = clarifyFieldsWithChanges(normalizeClarifyValues(item.payload || {}).values, req)
+    if (fields.length) blocking.push({ id: item.id, fields })
+  }
+  if (blocking.length) {
+    const labels = [...new Set(blocking.flatMap((item) => item.fields))].map(field => CLARIFY_LABELS[field] || field)
+    throw new ProposalError(`还有 ${blocking.length} 份澄清修改没确认：${labels.join('、')}；请在会话里回复「确认」再入池`, {
+      details: { pending: blocking, fields: [...new Set(blocking.flatMap((item) => item.fields))] },
     })
+  }
+  // Pending proposals that carry nothing new are stale duplicates: retire them instead of blocking.
+  for (const item of openClarify) {
+    markProposal(item.id, { status: 'superseded', decidedBy: user ? user.id : null, diff: { note: '与已写入内容一致，已自动作废' } })
+    logEvent({ projectId: project.id, requirementId: req.id, type: 'proposal-superseded', message: '作废重复的澄清提案', actorId: user ? user.id : null, payload: { proposalId: item.id } })
   }
   const gaps = gapsOf(req, project)
   if (gaps.length) {

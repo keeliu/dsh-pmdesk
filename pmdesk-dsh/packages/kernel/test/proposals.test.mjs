@@ -101,7 +101,7 @@ test('confirmation waits for the pending clarification to be confirmed first', (
   const row = repo.createProposal({ requirementId: req.id, action: 'confirm_requirement', payload: {}, summary: '确认入池', actorId: pm.id })
   assert.throws(
     () => proposals.applyProposal({ proposalId: row.id, user: pm, role: 'pm' }),
-    /还有待确认的澄清内容/,
+    /澄清修改没确认/,
   )
   assert.equal(store.get('SELECT status FROM proposals WHERE id = ?', row.id).status, 'failed')
   assert.equal(store.get('SELECT status FROM requirements WHERE id = ?', req.id).status, '需求调研中')
@@ -110,6 +110,26 @@ test('confirmation waits for the pending clarification to be confirmed first', (
   const retry = repo.createProposal({ requirementId: req.id, action: 'confirm_requirement', payload: {}, summary: '确认入池', actorId: pm.id })
   const { result } = proposals.applyProposal({ proposalId: retry.id, user: pm, role: 'pm' })
   assert.match(result.code, /^REQ-DEMO1-\d{4}$/)
+})
+
+test('a duplicate pending clarification does not block confirmation', () => {
+  const req = seedRequirement(project, {
+    clarification_json: completeClarification(),
+    requester_json: completeRequester(),
+    involved_apps_json: JSON.stringify([{ name: 'CRM', kind: 'internal' }]),
+  })
+  const duplicate = repo.createProposal({
+    requirementId: req.id,
+    action: 'update_clarification',
+    payload: { values: { goal: '批量导入客户资料' } },
+    summary: '重复的目标',
+    actorId: pm.id,
+  })
+  const row = repo.createProposal({ requirementId: req.id, action: 'confirm_requirement', payload: {}, summary: '确认入池', actorId: pm.id })
+  const { result } = proposals.applyProposal({ proposalId: row.id, user: pm, role: 'pm' })
+  assert.match(result.code, /^REQ-DEMO1-\d{4}$/)
+  assert.equal(store.get('SELECT status FROM proposals WHERE id = ?', duplicate.id).status, 'superseded')
+  assert.equal(store.get('SELECT status FROM requirements WHERE id = ?', req.id).status, '待需求分析')
 })
 
 test('only the author (or an admin) may confirm a proposal', () => {
