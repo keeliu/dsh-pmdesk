@@ -103,7 +103,7 @@ test('functions get a project-scoped number and refuse names that repeat the tit
   const req = seedRequirement(p, { title: '门店补货申请' })
   const made = await call('POST', `requirements/${req.id}/functions`, { name: '提交补货单' })
   assert.equal(made.status, 201)
-  assert.match(made.body.function.code, /^FUN-[A-Z0-9]+-\d{4}$/)
+  assert.match(made.body.function.code, /^FUN-[A-Z0-9-]+-\d{4}$/)
 
   const duplicate = await call('POST', `requirements/${req.id}/functions`, { name: '门店补货申请' })
   assert.equal(duplicate.status, 400)

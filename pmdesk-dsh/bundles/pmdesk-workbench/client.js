@@ -3329,19 +3329,95 @@ window.__ModuleLoader__.load({
       const [tab, setTab] = useState('project')
       const tabs = [
         { key: 'project', label: '项目信息' },
+        { key: 'people', label: '人员与角色' },
+        { key: 'statuses', label: '状态字典' },
         { key: 'skills', label: '技能管理' },
-        { key: 'users', label: '用户及角色' },
-        { key: 'audits', label: '审计' },
+        { key: 'model', label: '模型与凭据' },
+        { key: 'audit', label: '审计' },
+        { key: 'outputs', label: '输出策略' },
+        { key: 'danger', label: '危险操作' },
       ]
+      const panel = tab === 'project'
+        ? h(ProjectInfoPanel, { key: 'p', projectId, onSaved: onRefresh })
+        : tab === 'skills'
+          ? h(SkillsPanel, { key: 's', projectId })
+          : tab === 'people'
+            ? h(UsersPanel, { key: 'u' })
+            : tab === 'audit'
+              ? h(AuditsPanel, { key: 'a', projectId })
+              : h(SettingsValuesPanel, { key: 'v', projectId, section: tab, onSaved: onRefresh })
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.lg } }, [
         h(SegmentedTabs, { key: 'tabs', items: tabs, value: tab, onChange: setTab }),
-        tab === 'project'
-          ? h(ProjectInfoPanel, { key: 'p', projectId, onSaved: onRefresh })
-          : tab === 'skills'
-            ? h(SkillsPanel, { key: 's', projectId })
-            : tab === 'users'
-              ? h(UsersPanel, { key: 'u' })
-              : h(AuditsPanel, { key: 'a', projectId }),
+        panel,
+      ])
+    }
+
+    function SettingsValuesPanel({ projectId, section, onSaved }) {
+      const scope = projectId || 'global'
+      const data = useApi(projectId ? '/settings/' + projectId + '/sections/' + section : '')
+      const [draft, setDraft] = useState(null)
+      const [busy, setBusy] = useState('')
+      const [notice, setNotice] = useState(null)
+      const values = draft || (data.data && data.data.values) || {}
+      function set(key, value) {
+        setDraft(Object.assign({}, values, { [key]: value }))
+      }
+      async function save() {
+        setBusy('save')
+        setNotice(null)
+        try {
+          await api('/settings/' + scope, { method: 'PUT', body: { values } })
+          setDraft(null)
+          setNotice({ text: '已保存', tone: 'ok' })
+          if (onSaved) onSaved()
+          data.reload()
+        } catch (error) {
+          setNotice({ text: error.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
+      }
+      if (data.loading) return h(Loading, { text: '读取设置…' })
+      if (data.error) return h(ErrorBox, { text: data.error, onRetry: data.reload })
+      const keys = Object.keys(values)
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
+        notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone }) : null,
+        h('div', { key: 'card', style: card }, keys.length
+          ? keys.map((key) => {
+            const value = values[key]
+            const label = key.slice(section.length + 1)
+            if (typeof value === 'boolean') {
+              return h('label', { key, style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0', fontSize: T.font.body } }, [
+                h('input', { key: 'i', type: 'checkbox', checked: value, onChange: (event) => set(key, event.target.checked) }),
+                h('span', { key: 'l' }, key),
+              ])
+            }
+            if (value && typeof value === 'object') {
+              return h('div', { key, style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '6px 0' } }, [
+                h('div', { key: 'l', style: { fontSize: T.font.small, color: C.sub } }, key),
+                h('textarea', {
+                  key: 't', rows: 4, defaultValue: JSON.stringify(value, null, 2),
+                  onChange: (event) => {
+                    try { set(key, JSON.parse(event.target.value)) } catch { /* keep the last valid value */ }
+                  },
+                  style: Object.assign({}, inputCss, { fontFamily: 'ui-monospace, monospace', fontSize: T.font.small }),
+                }),
+              ])
+            }
+            return h('div', { key, style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '6px 0' } }, [
+              h('div', { key: 'l', style: { fontSize: T.font.small, color: C.sub } }, key),
+              h('input', {
+                key: 'i', type: 'text', defaultValue: value == null ? '' : String(value),
+                onChange: (event) => set(key, event.target.value), style: inputCss,
+              }),
+            ])
+          })
+          : h(Empty, { key: 'e', text: '这个分区还没有可配置项' })),
+        h('div', { key: 'actions', style: { display: 'flex', gap: 8 } }, [
+          h(Btn, { key: 's', primary: true, busy: busy === 'save', onClick: save }, '保存设置'),
+          h(Btn, { key: 'r', onClick: () => { setDraft(null); data.reload() } }, '重新读取'),
+        ]),
+        h('div', { key: 'hint', style: { fontSize: T.font.small, color: C.sub } }, '作用域：' + (projectId ? '项目 ' + projectId + '（未设置时回落到全局）' : '全局')),
       ])
     }
 
@@ -3594,6 +3670,30 @@ window.__ModuleLoader__.load({
             ['验收口径', clar.acceptance],
             ['提出方', [requester.enterprise, requester.department, requester.name, requester.levelText || requester.level].filter(Boolean).join(' / ')],
           ]),
+        ]),
+        h('div', { key: 'sub', style: card }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '提交方与四类人员'),
+          kv([
+            ['提交方', [d.submitter && d.submitter.enterprise, d.submitter && d.submitter.department, d.submitter && d.submitter.name, d.submitter && d.submitter.position].filter(Boolean).join(' / ') || '—'],
+            ['产品经理', (d.roles && d.roles.pm) || '—'],
+            ['技术负责人', (d.roles && d.roles.tech) || '—'],
+            ['测试负责人', (d.roles && d.roles.test) || '—'],
+            ['实施负责人', (d.roles && d.roles.implement) || '—'],
+          ]),
+        ]),
+        h('div', { key: 'fn', style: card }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '功能点与文档（' + (d.functions || []).length + '）'),
+          (d.functions || []).length
+            ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 6, fontSize: T.font.body } },
+                (d.functions || []).map((fn) => {
+                  const docs = (d.functionDocs || []).filter((doc) => doc.function_id === fn.id)
+                  return h('div', { key: fn.id, style: { display: 'flex', gap: 8 } }, [
+                    h('span', { key: 'c', style: { color: C.sub, fontFamily: 'ui-monospace, monospace', fontSize: T.font.small } }, fn.id),
+                    h('span', { key: 'n', style: { flex: 1 } }, fn.name),
+                    h('span', { key: 'd', style: { color: C.sub, fontSize: T.font.small } }, docs.length ? docs.map((doc) => doc.doc_kind).join('、') : '未关联文档'),
+                  ])
+                }))
+            : h(Empty, { key: 'e', text: '还没有功能点（在会话里让模型生成分析时一并产出）' }),
         ]),
         h('div', { key: 'an', style: Object.assign({}, card, { gridColumn: '1 / -1' }) }, [
           h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '需求分析' + (d.analysis ? ' · V' + d.analysis.version : '')),

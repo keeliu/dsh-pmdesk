@@ -170,7 +170,8 @@ test('a batch advance is persisted and listed newest first', async () => {
 })
 
 test('the dossier exposes one requirement end to end', async () => {
-  const created = await call('POST', '/projects/P-DEMO/requirements', { title: '档案页', sourceText: '需要一份完整档案' })
+  const project = await call('POST', '/projects', { name: '档案项目', code: 'DOS' + Math.floor(Math.random() * 900 + 100) })
+  const created = await call('POST', `/projects/${project.body.project.id}/requirements`, { title: '档案页', sourceText: '需要一份完整档案' })
   const id = created.body.requirement.id
 
   const res = await call('GET', `/requirements/${id}/dossier`)

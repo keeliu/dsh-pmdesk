@@ -244,7 +244,7 @@ export function syncRequirementOutputs(requirementId) {
       refId: row.id,
       version: row.version,
       label: '需求分析 v' + row.version,
-      relPath: 'outputs/analysis/v' + row.version + '/' + safeName(code, requirementId) + '-需求分析-v' + row.version + '.md',
+      relPath: '04-analysis/' + safeName(code, requirementId) + '-需求分析-v' + row.version + '.md',
       content: analysisMarkdown(requirement, row.version, analysis),
     })
   }
@@ -257,7 +257,7 @@ export function syncRequirementOutputs(requirementId) {
         refId: row.id + ':html',
         version: row.version,
         label: '需求分析说明书 v' + row.version,
-        relPath: 'outputs/spec/v' + row.version + '/' + safeName(code, requirementId) + '-说明书-v' + row.version + '.html',
+        relPath: '07-deliverables/' + safeName(code, requirementId) + '-说明书-v' + row.version + '.html',
         content: row.html,
       })
     }
@@ -269,7 +269,7 @@ export function syncRequirementOutputs(requirementId) {
         refId: row.id + ':md',
         version: row.version,
         label: '需求分析说明书 v' + row.version + '（Markdown）',
-        relPath: 'outputs/spec/v' + row.version + '/' + safeName(code, requirementId) + '-说明书-v' + row.version + '.md',
+        relPath: '07-deliverables/' + safeName(code, requirementId) + '-需求分析说明书-v' + row.version + '.md',
         content: row.markdown,
       })
     }
@@ -286,7 +286,7 @@ export function syncRequirementOutputs(requirementId) {
         refId: row.id + ':' + index,
         version: row.version,
         label: '界面原型 v' + row.version + ' · ' + (page.name || '页面 ' + (index + 1)),
-        relPath: 'outputs/prototype/v' + row.version + '/p' + (index + 1) + '-' + safeName(page.name, 'page') + '.html',
+        relPath: '06-prototypes/pages/' + safeName(page.name, 'page') + '.html',
         content: rendered.body,
       })
     })
@@ -300,7 +300,7 @@ export function syncRequirementOutputs(requirementId) {
       refId: row.id,
       version: null,
       label: '流程图 · ' + (row.renderer || 'html'),
-      relPath: 'outputs/flowchart/' + safeName(row.id, 'flowchart') + '.html',
+      relPath: '05-visuals/rendered/' + safeName(row.id, 'flowchart') + '.html',
       content: row.html,
     })
   }

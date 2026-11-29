@@ -372,8 +372,15 @@ export function apply(ctx) {
   // The host composes a default provider/model for sessions it creates; an
   // Agent made by this plugin must carry the same selection or every turn ends
   // with "has no provider/model".
-  function agentOptionsFor() {
+  function agentOptionsFor(override) {
     try {
+      if (override && override.provider && override.model) {
+        return {
+          provider: override.provider,
+          model: override.model,
+          ...override.reasoningEffort === undefined ? {} : { reasoningEffort: override.reasoningEffort },
+        }
+      }
       const selection = ctx.agentDefaultModel?.currentSelection?.()
       if (selection && selection.provider && selection.model) {
         return {
@@ -405,7 +412,14 @@ export function apply(ctx) {
     const cwd = kernel.skills.projectRoot(req.project_id)
     fs.mkdirSync(path.join(cwd, 'requirements', requirementId), { recursive: true })
     let handle = handles.get(sessionId)
-    const agentOptions = agentOptionsFor()
+    let modelOverride = null
+    try {
+      const row = kernel.db.get('SELECT model_override FROM requirement_sessions WHERE requirement_id = ?', requirementId)
+      modelOverride = row && row.model_override ? JSON.parse(row.model_override) : null
+    } catch {
+      modelOverride = null
+    }
+    const agentOptions = agentOptionsFor(modelOverride)
     if (!handle) {
       if (ctx.sessions.get(sessionId)) {
         handle = await ctx.agentLoop.resume(ctx, { resumeSessionId: sessionId, agentOptions })

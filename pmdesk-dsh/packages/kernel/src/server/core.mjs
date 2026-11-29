@@ -306,7 +306,20 @@ export function requirementView(r) {
       ...requester,
       levelText: requester.levelText || levelLabel(requester.level)
     } : null,
-    milestones: r.milestones_json ? normalizeMilestones(r.milestones_json) : null
+    milestones: r.milestones_json ? normalizeMilestones(r.milestones_json) : null,
+    level: r.level || 'story',
+    parentId: r.parent_requirement_id || null,
+    roles: parseJson(r.roles_json, {}),
+    analysisFields: parseJson(r.analysis_fields_json, {}),
+    functions: parseJson(r.analysis_fields_json, {}).functions || [],
+    submitter: {
+      enterprise: r.submit_enterprise || '',
+      department: r.submit_department || '',
+      name: r.submitter_name || '',
+      position: r.submitter_position || '',
+      submittedAt: r.submitted_at || null,
+      stakeholderId: r.submitter_stakeholder_id || null,
+    },
   }
 }
 

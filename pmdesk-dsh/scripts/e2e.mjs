@@ -455,6 +455,46 @@ if (fs.existsSync(SEED_ZIP)) {
 const freshOverview = await call('GET', `/projects/${newProjectId}/overview`)
 record('the fresh project overview renders 17 cards', freshOverview.status === 200 && (freshOverview.body?.cards || []).length === 17, `cards=${(freshOverview.body?.cards || []).length}`)
 
+// --- phase two: project/requirement model -----------------------------
+const profileDoc = await call('GET', `/projects/${newProjectId}/profile-doc`)
+record('the profile document starts at revision 1', profileDoc.status === 200 && profileDoc.body?.profile?.revision === 1, `revision=${text(profileDoc.body?.profile?.revision)}`)
+
+const savedProfile = await call('PUT', `/projects/${newProjectId}/profile-doc`, {
+  organizations: [{ id: 'ORG-E2E', name: '运营部', type: 'business' }],
+  systems: [{ id: 'SYS-E2E', name: 'CRM', layer: 'platform', status: 'active' }],
+})
+record('the profile document saves and bumps the revision', savedProfile.status === 200 && savedProfile.body?.profile?.revision === 2, `revision=${text(savedProfile.body?.profile?.revision)}`)
+
+const person = await call('POST', `/projects/${newProjectId}/stakeholders`, { name: '王雨虹', affiliation: 'business', company: '易捷' })
+record('a stakeholder is registered once', person.status === 201 && person.body?.created === true, `status=${person.status}`)
+const personAgain = await call('POST', `/projects/${newProjectId}/stakeholders`, { name: '王雨虹' })
+record('registering the same name deduplicates', personAgain.status === 200 && personAgain.body?.created === false, `status=${personAgain.status}`)
+const personConfirm = await call('POST', `/projects/${newProjectId}/stakeholders/${personAgain.body?.stakeholder?.id}/confirm`, {})
+record('a stakeholder can be confirmed', personConfirm.status === 200 && personConfirm.body?.stakeholder?.confirmed === true, `status=${personConfirm.status}`)
+
+const statuses = await call('GET', `/projects/${newProjectId}/status-definitions`)
+record('the status catalogue carries 17 builtin entries', statuses.status === 200 && (statuses.body?.statuses || []).length === 17, `count=${text((statuses.body?.statuses || []).length)}`)
+const customStatus = await call('POST', `/projects/${newProjectId}/status-definitions`, { name: '自研评审中', stage: 'review' })
+record('a custom status maps to one of five stages', customStatus.status === 201 && customStatus.body?.status?.stage === 'review', `status=${customStatus.status}`)
+
+const epic = await call('POST', `/projects/${newProjectId}/requirements`, { title: '门店数字化改造', sourceText: '整体改造' })
+const epicLevel = await call('POST', `/requirements/${epic.body?.requirement?.id}/level`, { level: 'epic' })
+record('a requirement can be promoted to an epic', epicLevel.status === 200 && epicLevel.body?.requirement?.level === 'epic', `status=${epicLevel.status}`)
+const decomposed = await call('POST', `/requirements/${epic.body?.requirement?.id}/decompose`, { items: [{ title: '门店补货申请' }] })
+record('an epic decomposes into stories', decomposed.status === 201 && (decomposed.body?.created || []).length === 1, `count=${text((decomposed.body?.created || []).length)}`)
+
+const fn = await call('POST', `/requirements/${freshRequirementId}/functions`, { name: '提交补货单' })
+record('a function point gets a FUN code', fn.status === 201 && /^FUN-[A-Z0-9-]+-\d{4}$/.test(fn.body?.function?.code || ''), `code=${text(fn.body?.function?.code)}`)
+
+const settingsRead = await call('GET', `/settings/${newProjectId}`)
+record('settings fall back to the global scope', settingsRead.status === 200 && Boolean(settingsRead.body?.settings?.values), `status=${settingsRead.status}`)
+const settingsDenied = await call('PUT', '/settings/global', { values: { 'project.timezone': 'UTC' } }, 'pm')
+record('only admins may write settings', settingsDenied.status === 403, `status=${settingsDenied.status}`)
+
+const iterationRow = await call('POST', `/projects/${newProjectId}/iterations`, { name: '二期迭代', capacityDays: 10 })
+const releaseCheck = await call('GET', `/iterations/${iterationRow.body?.iteration?.id}/release-check`)
+record('an iteration without a spec cannot be released', releaseCheck.status === 409 && releaseCheck.body?.code === 'ITERATION_SPEC_MISSING', `status=${releaseCheck.status}`)
+
 console.log(`\n${passed} passed, ${failures.length} failed`)
 if (failures.length > 0) {
   for (const failure of failures) console.log(` - ${failure.name}: ${failure.detail}`)

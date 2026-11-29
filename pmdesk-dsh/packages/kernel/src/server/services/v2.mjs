@@ -102,6 +102,13 @@ export async function handleV2({ method = 'GET', parts = [], query = {}, body = 
       if (method === 'GET') return ok(200, { docs: listFunctionDocs(req.id) })
       if (method === 'POST') return ok(201, { doc: linkFunctionDoc(req, body) })
     }
+    if (method === 'GET' && action === 'session') {
+      const row = get('SELECT session_id, mode, model_override FROM requirement_sessions WHERE requirement_id = ?', req.id)
+      if (!row) return ok(200, { sessionId: null, mode: null, modelOverride: null })
+      let modelOverride = null
+      try { modelOverride = row.model_override ? JSON.parse(row.model_override) : null } catch { modelOverride = null }
+      return ok(200, { sessionId: row.session_id, mode: row.mode, modelOverride })
+    }
     if (method === 'POST' && action === 'session') {
       const mode = body.mode === 'existing' ? 'existing' : 'new'
       const sessionId = mode === 'existing' ? String(body.sessionId || '').trim() : `pmdesk-${req.id}`
@@ -171,6 +178,16 @@ export async function handleV2({ method = 'GET', parts = [], query = {}, body = 
   // --- settings ---------------------------------------------------------
   if (parts[0] === 'settings') {
     const scope = parts[1] && parts[1] !== 'global' ? `project:${parts[1]}` : 'global'
+    if (method === 'GET' && parts[2] === 'sections' && parts[3]) {
+      const section = SETTINGS_SECTIONS.find((item) => item.id === parts[3])
+      if (!section) return fail(400, `未知的设置分区：${parts[3]}`, 'SETTINGS_SECTION_UNKNOWN')
+      const settings = getSettings(scope)
+      const values = {}
+      for (const [key, value] of Object.entries(settings.values || {})) {
+        if (key.startsWith(`${section.id}.`)) values[key] = value
+      }
+      return ok(200, { section, values })
+    }
     if (method === 'GET') return ok(200, { settings: { ...getSettings(scope), sections: SETTINGS_SECTIONS } })
     if ((method === 'PUT' || method === 'POST') && parts.length === 2) {
       const result = setSettings(scope, body.values || body, actor, role)

@@ -76,7 +76,7 @@ test('sync writes Markdown, HTML spec, prototype pages and the flowchart into th
   assert.deepEqual(kinds, ['analysis', 'flowchart', 'prototype', 'prototype', 'spec', 'spec-md'])
 
   const analysis = files.find((item) => item.kind === 'analysis')
-  assert.equal(analysis.relPath, 'outputs/analysis/v1/REQ-WP-0001-需求分析-v1.md')
+  assert.equal(analysis.relPath, '04-analysis/REQ-WP-0001-需求分析-v1.md')
   const markdown = fs.readFileSync(analysis.absPath, 'utf8')
   assert.match(markdown, /^# REQ-WP-0001 客户资料导出/)
   assert.match(markdown, /## 功能清单/)
@@ -88,8 +88,8 @@ test('sync writes Markdown, HTML spec, prototype pages and the flowchart into th
 
   const pages = files.filter((item) => item.kind === 'prototype').map((item) => item.relPath).sort()
   assert.deepEqual(pages, [
-    'outputs/prototype/v1/p1-列表页.html',
-    'outputs/prototype/v1/p2-结果页.html',
+    '06-prototypes/pages/列表页.html',
+    '06-prototypes/pages/结果页.html',
   ])
 
   const workspace = outputs.projectWorkspace(project.id)

@@ -46,3 +46,22 @@
 2. 迭代说明书生成与导出（复用一期 `docx-render`/`pdf`）。
 3. 契约目录迁移（含已绑定会话地址的兼容处理）。
 4. 全量 e2e 与宿主重启验证，更新规范状态与提交。
+
+## 10. 二期收尾（2026-11-29 追加）
+
+- `GET /requirements/:id/session` 只读接口返回 `sessionId`/`mode`/`modelOverride`；agent 创建会话时读取 `requirement_sessions.model_override`，覆盖 `agentDefaultModel` 的 provider/model（tasks 6.2）。
+- 产物按契约目录落盘（tasks 8.1）：`04-analysis/`、`07-deliverables/`、`06-prototypes/pages/`、`05-visuals/rendered/`，`CONTRACT_DIRS` 与实现一致；旧 `outputs/**` 行保留，不自动迁移，避免已绑定会话的预览地址失效。
+- 功能点与文档关联（tasks 4.3）：`function_docs` 支持 flowchart/prototype/spec 三类，`linkFunctionDoc` 校验功能点存在，`markDocMissing` 标记失效。
+- 设置八分区（tasks 9.2/9.3/9.5）：`GET /settings/:scope/sections/:id` 读分区值，写仅 admin，审计落 `settings.update`。
+- 迭代四角色与发布门禁（tasks 7.1/7.2/7.5）：`saveIterationMeta` 写 purpose/scope/roles；`iterationDetailV2` 返回需求与说明书列表；`assertReleasable` 三码（SPEC_MISSING / BLOCKERS / OVER_CAPACITY）。
+- 验证：单测 167 pass / 0 fail；干净数据目录 e2e 108 passed / 0 failed（新增 15 条二期断言）。
+
+### 仍未完成
+- 2.4 迭代角色触发自动登记（仅需求提交方、四类人员已接入）。
+- 5.2 详情页「提交方 / 四类人员 / 功能点与文档」三卡已上线，但状态环节标签与文档锚点跳转未做。
+- 6.3/6.4 产物保存的 `baseUpdatedAt` 冲突检测与对应单测。
+- 7.3 迭代分析仅确定性统计，未接模型补充研判。
+- 7.4 说明书导出 Word/PDF 未接（HTML/Markdown 已可生成、发布、预览、标 stale）。
+- 8.5 目录命名与下载审计的单测。
+- 9.4 设置页八分区已上线，但「危险操作二次确认」只做了文案提示。
+- 10.1 单测目标 ≥170 条未达（当前 167）；10.2 宿主重启验证与 10.4 推送待做。

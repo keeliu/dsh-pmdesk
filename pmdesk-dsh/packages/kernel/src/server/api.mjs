@@ -5,7 +5,7 @@
  * every route stays testable with `node --test` and no sockets.
  */
 import { get, all, dataRoot, logEvent } from './db.mjs'
-import { STAGES, EXCEPTION_STATES, STATES, TRANSITIONS, can, statusLabel, ROLE_ACTIONS, recordAudit } from './core.mjs'
+import { STAGES, EXCEPTION_STATES, STATES, TRANSITIONS, can, statusLabel, statusStage, ROLE_ACTIONS, recordAudit } from './core.mjs'
 import { handleV2 } from './services/v2.mjs'
 import {
   CLARIFY_LABELS,
@@ -168,6 +168,19 @@ function requirementDossier(id, role) {
       createdAt: requirement.created_at,
       updatedAt: requirement.updated_at,
     },
+    levels: { level: requirement.level || 'story', parentId: requirement.parent_requirement_id || null },
+    status: { id: requirement.status_id || null, stage: statusStage(requirement.status) },
+    submitter: {
+      enterprise: requirement.submit_enterprise || '',
+      department: requirement.submit_department || '',
+      name: requirement.submitter_name || '',
+      position: requirement.submitter_position || '',
+      submittedAt: requirement.submitted_at || null,
+      stakeholderId: requirement.submitter_stakeholder_id || null,
+    },
+    roles: requirement.roles || {},
+    functions: requirement.functions || [],
+    functionDocs: all('SELECT * FROM function_docs WHERE requirement_id = ? ORDER BY created_at ASC', id),
     clarification: requirement.clarification || {},
     requester: requirement.requester || null,
     involvedApps: requirement.involvedApps || [],
