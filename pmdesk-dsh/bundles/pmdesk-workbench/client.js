@@ -3069,6 +3069,96 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    const PAGE_SIZE = 10
+
+    /** Keep a long list readable: one page of ten rows plus the pager. */
+    function slicePage(list, page) {
+      return list.slice((Math.max(1, page) - 1) * PAGE_SIZE, Math.max(1, page) * PAGE_SIZE)
+    }
+
+    function Pager(props) {
+      const total = props.total || 0
+      const size = props.size || PAGE_SIZE
+      const pages = Math.max(1, Math.ceil(total / size))
+      const at = Math.min(Math.max(1, props.page || 1), pages)
+      if (pages <= 1) return null
+      return h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0', fontSize: T.font.meta, color: C.sub } }, [
+        h(Btn, { key: 'prev', small: true, disabled: at <= 1, onClick: () => props.onChange(at - 1) }, '上一页'),
+        h('span', { key: 'at' }, '第 ' + at + ' / ' + pages + ' 页 · 共 ' + total + ' 条'),
+        h(Btn, { key: 'next', small: true, disabled: at >= pages, onClick: () => props.onChange(at + 1) }, '下一页'),
+      ])
+    }
+
+    const MILESTONE_FIELDS_UI = [
+      ['reviewedAt', '评审完成'],
+      ['submittedAt', '开发完成'],
+      ['testedAt', '测试完成'],
+      ['uatAt', 'UAT 完成'],
+      ['pilotAt', '试点完成'],
+      ['releasedAt', '上线推广'],
+    ]
+
+    const ROLE_UI = [
+      ['pm', '产品经理'],
+      ['tech', '技术负责人'],
+      ['test', '测试负责人'],
+      ['implement', '实施负责人'],
+    ]
+
+    /** Edit the owner, the four role slots and the six milestone dates of one requirement. */
+    function PeopleModal({ item, users, onClose, onSaved }) {
+      const [ownerId, setOwnerId] = useState(item.ownerId || '')
+      const [roles, setRoles] = useState(item.roles || {})
+      const [times, setTimes] = useState(function () {
+        const source = item.milestones || {}
+        const next = {}
+        for (const pair of MILESTONE_FIELDS_UI) next[pair[0]] = (source[pair[0]] || '').slice(0, 16)
+        return next
+      })
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+
+      async function save() {
+        setBusy('save')
+        setError('')
+        try {
+          await api('/requirements/' + item.id + '/people', { method: 'PATCH', body: { ownerId, roles } })
+          await api('/requirements/' + item.id + '/milestones', { method: 'PATCH', body: times })
+          onSaved()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      return h(Modal, { title: '人员与关键时间 · ' + (item.code || item.title), onClose, wide: true }, [
+        h('div', { key: 'p', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 8 } }, [
+          h(Field, { key: 'owner', label: '负责人' }, h('select', {
+            value: ownerId,
+            onChange: (e) => setOwnerId(e.target.value),
+            style: inputCss,
+          }, [h('option', { key: '', value: '' }, '未指定')].concat(users.map((user) => h('option', { key: user.id, value: user.id }, user.name + ' · ' + user.title))))),
+        ].concat(ROLE_UI.map((pair) => h(Field, { key: pair[0], label: pair[1] }, h('select', {
+          value: roles[pair[0]] || '',
+          onChange: (e) => setRoles(Object.assign({}, roles, { [pair[0]]: e.target.value })),
+          style: inputCss,
+        }, [h('option', { key: '', value: '' }, '未指定')].concat(users.map((user) => h('option', { key: user.id, value: user.id }, user.name)))))))),
+        h('div', { key: 'm', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8, marginTop: 8 } },
+          MILESTONE_FIELDS_UI.map((pair) => h(Field, { key: pair[0], label: pair[1] }, h('input', {
+            type: 'datetime-local',
+            value: times[pair[0]] || '',
+            onChange: (e) => setTimes(Object.assign({}, times, { [pair[0]]: e.target.value })),
+            style: inputCss,
+          })))),
+        error ? h(Notice, { key: 'err', text: error, tone: 'error' }) : null,
+        h('div', { key: 'f', style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 } }, [
+          h(Btn, { key: 'c', onClick: onClose }, '取消'),
+          h(Btn, { key: 's', tone: 'primary', busy: busy === 'save', onClick: save }, '保存'),
+        ]),
+      ])
+    }
+
     function RequirementsPanel({ projectId, onOpen }) {
       const reqs = useApi(projectId ? '/projects/' + projectId + '/requirements?limit=200' : '')
       const iterations = useApi(projectId ? '/projects/' + projectId + '/iterations' : '')
@@ -4225,6 +4315,44 @@ window.__ModuleLoader__.load({
       ])
     }
 
+
+    /**
+     * Keep one broken panel from blanking the whole surface: show the error and a retry.
+     */
+    class Boundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { error: null }
+      }
+
+      static getDerivedStateFromError(error) {
+        return { error }
+      }
+
+      componentDidCatch(error, info) {
+        try {
+          console.error('[pmdesk] panel crashed', error, info)
+        } catch (ignored) { /* the console may be unavailable */ }
+      }
+
+      render() {
+        if (!this.state.error) return this.props.children
+        const error = this.state.error
+        return h('div', { style: { padding: 16, display: 'flex', flexDirection: 'column', gap: 8 } }, [
+          h('strong', { key: 't', style: { color: C.err } }, 'Pmdesk 面板渲染出错'),
+          h('pre', { key: 's', style: { whiteSpace: 'pre-wrap', fontSize: 11, color: C.sub, margin: 0 } },
+            String((error && error.stack) || error)),
+          h('div', { key: 'a' }, h(Btn, { onClick: () => this.setState({ error: null }) }, '重试')),
+        ])
+      }
+    }
+
+    function guard(Component) {
+      return function Guarded(props) {
+        return h(Boundary, null, h(Component, props))
+      }
+    }
+
     function Workbench() {
       usePalette()
       const projects = useApi('/projects?includeArchived=1')
@@ -4595,16 +4723,16 @@ window.__ModuleLoader__.load({
           ctx.on('theme/change', sync)
         }
         ctx.slots.inject('main', () =>
-          ctx.slots.register({ name: 'main', key: PANEL_ID, label: 'Pmdesk' }, Workbench),
+          ctx.slots.register({ name: 'main', key: PANEL_ID, label: 'Pmdesk' }, guard(Workbench)),
         )
         ctx.slots.inject('sidebar.panellist', () =>
           ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: 'Pmdesk' }, Icon),
         )
         ctx.slots.inject('settings.section', () =>
-          ctx.slots.register({ name: 'settings.section', id: PANEL_ID, order: 40, label: 'Pmdesk 技能库' }, SettingsSkills),
+          ctx.slots.register({ name: 'settings.section', id: PANEL_ID, order: 40, label: 'Pmdesk 技能库' }, guard(SettingsSkills)),
         )
         ctx.slots.inject('tool.call.toolview', () =>
-          ctx.slots.register({ name: 'tool.call.toolview', key: 'pmdesk_propose_action' }, ProposalToolView),
+          ctx.slots.register({ name: 'tool.call.toolview', key: 'pmdesk_propose_action' }, guard(ProposalToolView)),
         )
       },
     }
