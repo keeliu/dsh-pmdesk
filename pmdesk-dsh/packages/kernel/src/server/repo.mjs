@@ -193,6 +193,8 @@ export function bindSession(requirementId, sessionId, createdBy = null) {
     now(),
     createdBy,
   )
+  // Artifacts synced before the session existed still need an address to preview.
+  run('UPDATE output_files SET session_id = ? WHERE requirement_id = ?', sessionId, requirementId)
   return sessionOf(requirementId)
 }
 

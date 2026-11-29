@@ -1131,10 +1131,18 @@ window.__ModuleLoader__.load({
           setError(err.message)
         }
       }
-      function openFile(item) {
+      async function openFile(item) {
         setError('')
-        if (!openInSidebar(item.sessionId, item.relPath)) {
-          setError(item.sessionId ? '侧栏没有接受这个文件地址：' + item.relPath : '该需求的会话还没建立，先在需求管理里打开一次会话')
+        if (item.sessionId && openInSidebar(item.sessionId, item.relPath)) return
+        try {
+          const body = await api('/outputs/' + item.id)
+          const content = body.output ? body.output.content : ''
+          setPreview({
+            title: item.label || item.relPath,
+            html: /\.md$/i.test(item.relPath || '') ? markdownToHtml(content) : content,
+          })
+        } catch (err) {
+          setError(err.message)
         }
       }
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, [
@@ -1156,7 +1164,7 @@ window.__ModuleLoader__.load({
                   h(Chip, { key: 'k', tone: C.idle }, item.kind),
                   h('code', { key: 'c', style: { color: C.sub } }, item.code || '未编号'),
                   h('span', { key: 't', style: { flex: 1 } }, item.label || item.relPath),
-                  h(Btn, { key: 'v', small: true, onClick: () => openFile(item) }, '侧栏预览'),
+                  h(Btn, { key: 'v', small: true, onClick: () => openFile(item) }, '预览'),
                 ]),
               ))
             : h(Empty, { key: 'e', text: '还没有产物文件。生成分析、原型或说明书后会自动落盘。' }),
@@ -1249,6 +1257,8 @@ window.__ModuleLoader__.load({
     function OutputsCard({ detail, onError, compact, onOpen }) {
       const [busy, setBusy] = useState('')
       const [local, setLocal] = useState(null)
+      const [preview, setPreview] = useState(null)
+      const [previewBusy, setPreviewBusy] = useState(false)
       const requirementId = detail && detail.requirement ? detail.requirement.id : ''
       const outputs = (local && local.outputs) || (detail && detail.outputs) || []
       const sessionId = (local && local.sessionId) || (detail && detail.sessionId) || ''
@@ -1266,13 +1276,21 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function preview(item) {
-        if (openInSidebar(sessionId, item.relPath)) return
-        if (!sidebarRight) {
-          onError('侧栏预览不可用：没有拿到 DSH 的 sidebarRight 服务')
-          return
+      async function openInline(item) {
+        setPreviewBusy(true)
+        try {
+          const body = await api('/outputs/' + item.id)
+          setPreview({ item, content: body.output ? body.output.content : '' })
+        } catch (error) {
+          onError(error.message)
+        } finally {
+          setPreviewBusy(false)
         }
-        onError('侧栏没有接受这个文件地址：' + item.relPath)
+      }
+
+      function previewFile(item) {
+        if (sessionId && openInSidebar(sessionId, item.relPath)) return
+        openInline(item)
       }
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
@@ -1291,9 +1309,22 @@ window.__ModuleLoader__.load({
                 onOpen && String(item.relPath || '').toLowerCase().endsWith('.md')
                   ? h(Btn, { key: 'o', small: true, onClick: () => onOpen(item) }, '查看/编辑')
                   : null,
-                h(Btn, { key: 'v', small: true, onClick: () => preview(item) }, '侧栏预览'),
+                h(Btn, { key: 'v', small: true, busy: previewBusy && preview && preview.item.id === item.id, onClick: () => previewFile(item) }, '预览'),
               ])))
           : h(Empty, { key: 'e', text: '还没有产物文件。生成分析、原型或说明书后会自动落盘。' }),
+        preview
+          ? h(Modal, {
+              key: 'pv',
+              wide: true,
+              title: preview.item.label || preview.item.relPath,
+              onClose: () => setPreview(null),
+              footer: sessionId ? h(Btn, { small: true, onClick: () => { if (openInSidebar(sessionId, preview.item.relPath)) setPreview(null) } }, '在侧栏打开') : null,
+            }, [
+              /\.md$/i.test(preview.item.relPath || '')
+                ? h('div', { key: 'md', style: { fontSize: 13, lineHeight: 1.75 }, dangerouslySetInnerHTML: { __html: markdownToHtml(preview.content || '') } })
+                : h('div', { key: 'html', style: { maxHeight: '62vh', overflow: 'auto' }, dangerouslySetInnerHTML: { __html: preview.content || '' } }),
+            ])
+          : null,
       ])
     }
 
@@ -1394,13 +1425,136 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    function TabPanels({ tab, projectId, onPick }) {
+    function IterationDetailPage({ iterationId, projectId, onBack }) {
+      const detail = useApi('/projects/' + projectId + '/iterations/' + iterationId)
+      const analysis = useApi('/iterations/' + iterationId + '/analysis')
+      const specs = useApi('/iterations/' + iterationId + '/specs')
+      const [notice, setNotice] = useState(null)
+      const [busy, setBusy] = useState('')
+      const [meta, setMeta] = useState(null)
+
+      useEffect(() => {
+        if (!detail.data) return
+        const it = detail.data.iteration || {}
+        setMeta({ purpose: it.purpose || '', scope: it.scope || {}, roles: it.roles || {} })
+      }, [detail.data])
+
+      async function run(key, task) {
+        setBusy(key); setNotice(null)
+        try {
+          await task()
+          if (detail.reload) detail.reload()
+          if (analysis.reload) analysis.reload()
+          if (specs.reload) specs.reload()
+        } catch (err) {
+          setNotice({ text: err.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const it = detail.data ? detail.data.iteration || {} : null
+      const planned = detail.data ? detail.data.plannedDays : 0
+      const capacity = it ? it.capacityDays : 0
+      const rows = detail.data ? detail.data.requirements || [] : []
+      const specList = specs.data ? specs.data.specs || [] : []
+      const stat = analysis.data ? analysis.data.analysis || analysis.data : null
+
+      const roleRow = (key, label) => h(Field, { key, label }, h('input', {
+        value: (meta && meta.roles && meta.roles[key]) || '',
+        onChange: (event) => setMeta((prev) => ({ ...prev, roles: Object.assign({}, prev.roles, { [key]: event.target.value }) })),
+        style: Object.assign({ width: '100%' }, inputCss),
+      }))
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.lg, maxWidth: T.contentMax, width: '100%', margin: '0 auto' } }, [
+        h('div', { key: 'head', style: Object.assign({}, card, { display: 'flex', flexDirection: 'column', gap: 8 }) }, [
+          h('div', { key: 'r1', style: rowCss }, [
+            h(Btn, { key: 'b', small: true, onClick: onBack }, '← 返回'),
+            h('strong', { key: 'n', style: { fontSize: T.font.title } }, it ? it.name : '迭代详情'),
+            it ? h(Chip, { key: 's', tone: it.status === 'released' ? C.ok : C.warn }, it.status) : null,
+            h('span', { key: 'd', style: { fontSize: 11, color: C.sub } }, it ? (it.startDate || '未定') + ' → ' + (it.endDate || '未定') : ''),
+            h('span', { key: 'sp', style: { flex: 1 } }),
+            h('span', { key: 'p', style: { fontSize: 11, color: C.sub } }, '已排 ' + planned + ' / 容量 ' + capacity + ' 人日'),
+          ]),
+          notice ? h(Notice, { key: 'msg', text: notice.text, tone: notice.tone }) : null,
+        ]),
+        h(Section, { key: 'meta', title: '基本信息与角色' }, meta ? [
+          h(Field, { key: 'p', label: '迭代目的' }, h('textarea', {
+            rows: 2,
+            value: meta.purpose,
+            onChange: (event) => setMeta((prev) => Object.assign({}, prev, { purpose: event.target.value })),
+            style: Object.assign({ width: '100%' }, inputCss),
+          })),
+          h('div', { key: 'roles', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: T.space.sm } }, [
+            roleRow('pm', '产品经理'), roleRow('tech', '研发负责人'), roleRow('test', '测试负责人'), roleRow('implement', '实施负责人'),
+          ]),
+          h('div', { key: 'save' }, h(Btn, {
+            tone: 'primary',
+            busy: busy === 'meta',
+            onClick: () => run('meta', () => api('/iterations/' + iterationId + '/meta', {
+              method: 'POST',
+              body: { purpose: meta.purpose, roles: meta.roles, scope: meta.scope },
+            })),
+          }, '保存')),
+        ] : [h(Spinner, { key: 's' })]),
+        h(Section, { key: 'reqs', title: '关联需求（' + rows.length + '）' }, rows.length
+          ? rows.map((item) => h('div', { key: item.id, style: Object.assign({}, card, { padding: 10 }) }, [
+              h('div', { style: rowCss }, [
+                h('code', { key: 'c', style: { fontSize: 11, color: C.sub } }, item.code || '未编号'),
+                h('span', { key: 't', style: { fontSize: 13 } }, item.title),
+                h(Chip, { key: 's', tone: statusTone(item.status) }, item.status),
+              ]),
+            ]))
+          : [h(Empty, { key: 'e', text: '还没有需求进入这个迭代。' })]),
+        h(Section, { key: 'spec', title: '迭代说明书' }, [
+          h('div', { key: 'bar', style: rowCss }, [
+            h(Btn, {
+              key: 'g', tone: 'primary', busy: busy === 'gen',
+              onClick: () => run('gen', async () => {
+                const body = await api('/iterations/' + iterationId + '/specs', { method: 'POST', body: {} })
+                const id = body.spec && body.spec.id
+                if (id) await api('/iterations/' + iterationId + '/specs/' + id + '/publish', { method: 'POST', body: {} })
+              }),
+            }, '生成并发布'),
+          ]),
+          specList.length
+            ? specList.map((spec) => h('div', { key: spec.id, style: Object.assign({}, card, { padding: 10 }) }, [
+                h('div', { style: rowCss }, [
+                  h('span', { key: 'v', style: { fontSize: 12 } }, 'v' + spec.version),
+                  h(Chip, { key: 's', tone: spec.status === 'published' ? C.ok : C.warn }, spec.status + (spec.stale ? ' · 已过期' : '')),
+                  h('span', { key: 'sp', style: { flex: 1 } }),
+                  h('a', { key: 'h', href: API + '/iterations/' + iterationId + '/specs/' + spec.id + '/export?format=html', target: '_blank', rel: 'noopener', style: { fontSize: 11 } }, 'HTML'),
+                  h('a', { key: 'm', href: API + '/iterations/' + iterationId + '/specs/' + spec.id + '/export?format=md', target: '_blank', rel: 'noopener', style: { fontSize: 11 } }, 'MD'),
+                  h('a', { key: 'd', href: API + '/iterations/' + iterationId + '/specs/' + spec.id + '/export?format=docx', target: '_blank', rel: 'noopener', style: { fontSize: 11 } }, 'Word'),
+                ]),
+              ]))
+            : [h(Empty, { key: 'e', text: '还没有生成迭代说明书；发布前必须有一份已发布且未过期的说明书。' })],
+        ]),
+        h(Section, { key: 'analysis', title: '迭代分析（确定性）' }, stat
+          ? [
+              h('div', { key: 'k', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: T.space.sm } }, [
+                ['需求总数', stat.totals ? stat.totals.requirements : 0],
+                ['缺口分析', (stat.missingAnalysis || []).length],
+                ['风险项', (stat.risks || []).length],
+              ].map(([label, value]) => h('div', { key: label, style: Object.assign({}, card, { padding: 10 }) }, [
+                h('div', { key: 'l', style: { fontSize: 11, color: C.sub } }, label),
+                h('div', { key: 'v', style: { fontSize: 18, fontWeight: 600 } }, String(value)),
+              ]))),
+              (stat.risks || []).length
+                ? h('div', { key: 'r', style: { fontSize: 12, color: C.warn } }, (stat.risks || []).map((risk) => risk.code).join(' · '))
+                : null,
+            ]
+          : [h(Spinner, { key: 's' })])
+      ])
+    }
+
+    function TabPanels({ tab, projectId, onPick, onOpenIteration }) {
       if (!projectId) return h(Notice, { text: '先选择一个项目', tone: 'warn' })
       if (tab === 'overview') return h(OverviewPanel, { projectId })
       if (tab === 'pool') return h(PoolPanel, { projectId, onPick })
       if (tab === 'tracking') return h(TrackingPanel, { projectId })
       if (tab === 'knowledge') return h(KnowledgePanel, { projectId })
-      if (tab === 'iterations') return h(IterationsPanel, { projectId })
+      if (tab === 'iterations') return h(IterationsPanel, { projectId, onOpenIteration })
       return null
     }
 
@@ -1656,6 +1810,69 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    function BindingBar({ requirementId, stage, onBound }) {
+      const [binding, setBinding] = useState(null)
+      const [picking, setPicking] = useState(false)
+      const [candidate, setCandidate] = useState('')
+      const [error, setError] = useState('')
+      const load = () => {
+        api('/requirements/' + requirementId + '/session')
+          .then((body) => setBinding(body))
+          .catch((err) => setError(err.message))
+      }
+      useEffect(() => { load() }, [requirementId])
+      async function bind(mode, sessionId) {
+        setError('')
+        try {
+          await api('/requirements/' + requirementId + '/session', {
+            method: 'POST',
+            body: { mode, sessionId },
+          })
+          setPicking(false)
+          setCandidate('')
+          load()
+          if (onBound) onBound()
+        } catch (err) {
+          setError(err.message)
+        }
+      }
+      function openInChat() {
+        if (!binding || !binding.sessionId) return
+        if (host && host.sessions && typeof host.sessions.open === 'function') host.sessions.open(binding.sessionId)
+      }
+      const bound = Boolean(binding && binding.sessionId)
+      return h('div', { style: { borderBottom: '1px solid ' + C.border, padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: 6 } }, [
+        h('div', { key: 'row', style: { display: 'flex', alignItems: 'center', gap: 6 } }, [
+          h('span', {
+            key: 'dot',
+            title: bound ? '已绑定会话' : '未绑定会话',
+            style: { width: 7, height: 7, borderRadius: '50%', background: bound ? C.ok : C.idle, flexShrink: 0 },
+          }),
+          h('span', { key: 'id', style: { fontSize: 11, color: C.sub, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+            bound ? binding.sessionId : '未绑定'),
+          bound && binding.mode ? h(Chip, { key: 'm', tone: 'idle' }, binding.mode === 'existing' ? '已有会话' : '新建会话') : null,
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          bound
+            ? h(Btn, { key: 'open', small: true, onClick: openInChat }, '在对话中打开')
+            : h(Btn, { key: 'new', small: true, onClick: () => bind('new') }, '新建会话'),
+          h(Btn, { key: 'pick', small: true, onClick: () => setPicking((v) => !v) }, bound ? '换绑' : '绑定已有'),
+        ]),
+        picking
+          ? h('div', { key: 'pick', style: { display: 'flex', gap: 6 } }, [
+              h('input', {
+                key: 'i',
+                value: candidate,
+                placeholder: '粘贴会话 id（会话历史里的 id）',
+                onChange: (event) => setCandidate(event.target.value),
+                style: { flex: 1, height: T.control.input, fontSize: 12, padding: '0 8px', border: '1px solid ' + C.border2, borderRadius: T.radius.control, background: C.bg, color: C.text },
+              }),
+              h(Btn, { key: 'b', small: true, disabled: !candidate.trim(), onClick: () => bind('existing', candidate.trim()) }, '绑定'),
+            ])
+          : null,
+        error ? h('div', { key: 'e', style: { color: C.err, fontSize: 11 } }, error) : null,
+      ])
+    }
+
     function SessionPane({ requirementId, stage, onActivity, width }) {
       const [session, setSession] = useState(null)
       const [messages, setMessages] = useState([])
@@ -1752,6 +1969,7 @@ window.__ModuleLoader__.load({
           h('span', { key: 'u', style: { marginLeft: 'auto', fontSize: 11, color: C.sub } },
             usage ? '输入 ' + usage.inputTokens + ' / 输出 ' + usage.outputTokens : ''),
         ]),
+        h(BindingBar, { key: 'bind', requirementId, stage, onBound: () => reload(true) }),
         prompts.length
           ? h('div', { key: 'prompts', style: { padding: '8px 12px 0', display: 'flex', gap: 6, flexWrap: 'wrap' } },
               prompts.map((item) => h(Btn, { key: item.label, small: true, disabled: busy || !session, onClick: () => send(item.text) }, item.label)))
@@ -2584,6 +2802,20 @@ window.__ModuleLoader__.load({
       const set = (key) => (event) => setDraft((prev) => ({ ...prev, [key]: event.target.value }))
       const steps = ['基本信息', '组织人员', '系统范围', '交付约定']
 
+      async function pickWorkspace() {
+        const picker = host && (host.uiWorkspace || (host.get && host.get('uiWorkspace')))
+        if (!picker || typeof picker.pickDirectory !== 'function') {
+          setError('当前宿主不提供目录选择，请直接粘贴绝对路径')
+          return
+        }
+        try {
+          const picked = await picker.pickDirectory()
+          if (picked) setDraft((prev) => ({ ...prev, workspacePath: picked }))
+        } catch (err) {
+          setError(err.message || '选择目录失败')
+        }
+      }
+
       async function submit() {
         setError('')
         if (!draft.name.trim()) { setError('项目名称不能为空'); setStep(0); return }
@@ -2601,6 +2833,7 @@ window.__ModuleLoader__.load({
               systemScope: { enterprise: draft.enterprise, apps: draft.apps.split(',').map((item) => item.trim()).filter(Boolean) },
               enterpriseScope: { departments: draft.departments.split(',').map((item) => item.trim()).filter(Boolean) },
               conventions: { branch: draft.branch, definitionOfDone: draft.dod },
+              workspacePath: (draft.workspacePath || '').trim() || undefined,
             },
           })
           setDraft({ name: '', code: '', type: 'product', description: '', ownerOrg: '', ownerName: '', enterprise: '', apps: '', departments: '', branch: '', dod: '', goals: '' })
@@ -2641,6 +2874,16 @@ window.__ModuleLoader__.load({
           h(Field, { key: 'e', label: '企业范围' }, h('input', { value: draft.enterprise, onChange: set('enterprise'), style: Object.assign({ width: '100%' }, inputCss) })),
           h(Field, { key: 'a', label: '涉及应用（逗号分隔）' }, h('input', { value: draft.apps, onChange: set('apps'), style: Object.assign({ width: '100%' }, inputCss) })),
           h(Field, { key: 'd', label: '涉及部门（逗号分隔）' }, h('input', { value: draft.departments, onChange: set('departments'), style: Object.assign({ width: '100%' }, inputCss) })),
+          h(Field, { key: 'w', label: '工作区（留空则用默认目录）' }, h('div', { style: { display: 'flex', gap: 6 } }, [
+            h('input', {
+              key: 'i',
+              value: draft.workspacePath || '',
+              placeholder: '选择或粘贴一个绝对路径',
+              onChange: set('workspacePath'),
+              style: Object.assign({ flex: 1 }, inputCss),
+            }),
+            h(Btn, { key: 'p', small: true, onClick: pickWorkspace }, '选择目录'),
+          ])),
         ]) : null,
         step === 3 ? h('div', { key: 's3' }, [
           h(Field, { key: 'b', label: '分支约定' }, h('input', { value: draft.branch, onChange: set('branch'), placeholder: 'feature/*', style: Object.assign({ width: '100%' }, inputCss) })),
@@ -2820,7 +3063,7 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    function IterationsPanel({ projectId }) {
+    function IterationsPanel({ projectId, onOpenIteration }) {
       const list = useApi(projectId ? '/projects/' + projectId + '/iterations' : '')
       const [form, setForm] = useState({ name: '', goal: '', startDate: '', endDate: '', capacityDays: 10 })
       const [creating, setCreating] = useState(false)
@@ -2897,7 +3140,7 @@ window.__ModuleLoader__.load({
               h('code', { key: 'c', style: { fontSize: 11, color: C.sub } }, item.code || ''),
               h('span', { key: 'd', style: { fontSize: 11, color: C.sub } }, (item.startDate || '未定') + ' → ' + (item.endDate || '未定')),
               h('span', { key: 'cap', style: { fontSize: 11, color: C.sub } }, '容量 ' + item.capacityDays + ' · 已排 ' + item.plannedDays + ' · 需求 ' + item.requirementCount + ' · 完成 ' + item.completedCount),
-              h(Btn, { key: 'v', onClick: () => openDetail(item.id) }, '详情'),
+              h(Btn, { key: 'v', onClick: () => (onOpenIteration ? onOpenIteration(item.id) : openDetail(item.id)) }, '详情'),
             ]),
             item.overCapacity ? h(Chip, { key: 'over', tone: C.err }, '超容量') : null,
           ]))),
@@ -3388,8 +3631,13 @@ window.__ModuleLoader__.load({
           setBusy('')
         }
       }
-      if (data.loading) return h(Loading, { text: '读取设置…' })
-      if (data.error) return h(ErrorBox, { text: data.error, onRetry: data.reload })
+      if (data.loading) return h(Spinner, { text: '读取设置…' })
+      if (data.error) {
+        return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+          h(Notice, { key: 'e', text: data.error, tone: 'error' }),
+          h('div', { key: 'r' }, h(Btn, { small: true, onClick: () => data.reload() }, '重试')),
+        ])
+      }
       const keys = Object.keys(values)
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
         notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone }) : null,
@@ -3848,12 +4096,14 @@ window.__ModuleLoader__.load({
           : section === 'pool'
             ? h(PoolPage, { key: 'pl', projectId, onManage: openManage, onDetail: openDossier })
             : section === 'iterations'
-              ? h(IterationsPanel, { key: 'it', projectId })
+              ? h(IterationsPanel, { key: 'it', projectId, onOpenIteration: (id) => setView({ mode: 'iteration', id }) })
               : section === 'deliverables'
                 ? h(DeliverablesPanel, { key: 'dl', projectId })
                 : h(SettingsHome, { key: 'st', projectId, onRefresh: refreshAll })
 
-      const body = view && view.mode === 'dossier'
+      const body = view && view.mode === 'iteration'
+        ? h(IterationDetailPage, { key: 'itd', iterationId: view.id, projectId, onBack: () => setView(null) })
+        : view && view.mode === 'dossier'
         ? h(DossierPage, { key: 'ds', requirementId: view.id, onBack: () => setView(null), onManage: () => openManage(view.id) })
         : view && view.mode === 'manage'
           ? h(RequirementWorkspace, { key: 'mg', requirementId: view.id, role, setRole, onBack: () => setView(null), onDossier: () => openDossier(view.id) })

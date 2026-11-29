@@ -74,8 +74,14 @@ export function writeOutput({ projectId, requirementId, kind, refId, version, la
   }
   const id = uid('OUT-')
   run('INSERT INTO output_files (id, project_id, requirement_id, kind, ref_id, version, label, rel_path, abs_path, session_id, created_at, updated_at, content_hash, generated_from, function_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-    id, projectId, requirementId || null, kind, String(refId), version == null ? null : Number(version), label || '', relPath, absPath, null, at, at, hash, generatedFrom || null, functionId || null)
-  return { id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version) }
+    id, projectId, requirementId || null, kind, String(refId), version == null ? null : Number(version), label || '', relPath, absPath, sessionIdOfRequirement(requirementId), at, at, hash, generatedFrom || null, functionId || null)
+  return { id, kind, label: label || '', relPath, absPath, sessionId: sessionIdOfRequirement(requirementId), version: version == null ? null : Number(version) }
+}
+
+function sessionIdOfRequirement(requirementId) {
+  if (!requirementId) return null
+  const row = get('SELECT session_id FROM requirement_sessions WHERE requirement_id = ?', requirementId)
+  return row ? row.session_id : null
 }
 
 /** Everything recorded for one requirement, newest first. */
@@ -86,6 +92,7 @@ export function listOutputs(requirementId) {
     label: row.label,
     relPath: row.rel_path,
     absPath: row.abs_path,
+    sessionId: row.session_id || null,
     version: row.version,
     updatedAt: row.updated_at,
     editedAt: row.edited_at || null,

@@ -75,7 +75,14 @@ export function createProject(payload = {}, actor) {
   } else if (parentProjectId) {
     throw fail(400, '主平台项目不能指定上级项目', 'PROJECT_PARENT_INVALID')
   }
-  const workspacePath = projectWorkspace(id)
+  const requestedWorkspace = clean(payload.workspacePath, 400)
+  let workspacePath = projectWorkspace(id)
+  if (requestedWorkspace) {
+    if (!path.isAbsolute(requestedWorkspace)) {
+      throw fail(400, '工作区必须是绝对路径', 'WORKSPACE_PATH_INVALID')
+    }
+    workspacePath = path.resolve(requestedWorkspace)
+  }
   const goals = Array.isArray(payload.goals) ? payload.goals.map((item) => clean(item, 200)).filter(Boolean) : []
   run(
     `INSERT INTO projects (id, code, name, description, background, goals_json, owner_org, owner_id,
