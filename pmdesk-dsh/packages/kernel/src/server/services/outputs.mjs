@@ -5,6 +5,7 @@
 // HTML/Markdown artifact we want previewable must exist on disk, under the directory we
 // handed the Agent as its cwd (`<dataRoot>/projects/<projectId>`), with a
 // workspace-relative path we can turn into an address.
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { all, dataRoot, get, now, run, uid } from '../db.mjs'
@@ -35,20 +36,45 @@ function writeFile(absPath, content) {
  * Write one artifact file and record it. Same (kind, refId, relPath) updates in place so
  * regenerating a version does not pile up duplicate rows.
  */
-export function writeOutput({ projectId, requirementId, kind, refId, version, label, relPath, content }) {
+export function writeOutput({ projectId, requirementId, kind, refId, version, label, relPath, content, generatedFrom, functionId }) {
   const root = projectWorkspace(projectId)
   const absPath = path.join(root, relPath.split('/').join(path.sep))
+  const hash = crypto.createHash('sha256').update(String(content)).digest('hex')
+  const existing = get('SELECT * FROM output_files WHERE kind = ? AND ref_id = ? AND rel_path = ?', kind, String(refId), relPath)
+  const diskHash = (() => {
+    try {
+      return crypto.createHash('sha256').update(fs.readFileSync(absPath)).digest('hex')
+    } catch {
+      return null
+    }
+  })()
+  if (existing && existing.content_hash === hash && diskHash === hash) {
+    run('UPDATE output_files SET label = ?, version = ?, requirement_id = ? WHERE id = ?',
+      label || '', version == null ? null : Number(version), requirementId || null, existing.id)
+    return { id: existing.id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version), skipped: true }
+  }
+  if (existing && existing.edited_at) {
+    const historyDir = path.join(root, '.history')
+    fs.mkdirSync(historyDir, { recursive: true })
+    const stamp = now().replace(/[:.]/g, '-')
+    try {
+      fs.copyFileSync(absPath, path.join(historyDir, `${stamp}-${path.basename(absPath)}`))
+    } catch {
+      // the file may already be gone; the new write still wins
+    }
+  }
   writeFile(absPath, content)
   const at = now()
-  const existing = get('SELECT * FROM output_files WHERE kind = ? AND ref_id = ? AND rel_path = ?', kind, String(refId), relPath)
   if (existing) {
-    run('UPDATE output_files SET updated_at = ?, abs_path = ?, label = ?, version = ?, requirement_id = ? WHERE id = ?',
-      at, absPath, label || '', version == null ? null : Number(version), requirementId || null, existing.id)
+    run(`UPDATE output_files SET updated_at = ?, abs_path = ?, label = ?, version = ?, requirement_id = ?,
+      content_hash = ?, generated_from = ?, function_id = COALESCE(?, function_id) WHERE id = ?`,
+    at, absPath, label || '', version == null ? null : Number(version), requirementId || null,
+    hash, generatedFrom || null, functionId || null, existing.id)
     return { id: existing.id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version) }
   }
   const id = uid('OUT-')
-  run('INSERT INTO output_files (id, project_id, requirement_id, kind, ref_id, version, label, rel_path, abs_path, session_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-    id, projectId, requirementId || null, kind, String(refId), version == null ? null : Number(version), label || '', relPath, absPath, null, at, at)
+  run('INSERT INTO output_files (id, project_id, requirement_id, kind, ref_id, version, label, rel_path, abs_path, session_id, created_at, updated_at, content_hash, generated_from, function_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    id, projectId, requirementId || null, kind, String(refId), version == null ? null : Number(version), label || '', relPath, absPath, null, at, at, hash, generatedFrom || null, functionId || null)
   return { id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version) }
 }
 
@@ -279,4 +305,30 @@ export function syncRequirementOutputs(requirementId) {
     })
   }
   return listOutputs(requirementId)
+}
+
+/** File body for a download response; null when the row or file is gone. */
+export function downloadOutput(id) {
+  const row = getOutput(id)
+  if (!row) return null
+  try {
+    return { row, body: fs.readFileSync(row.abs_path, 'utf8') }
+  } catch {
+    return null
+  }
+}
+
+/** Contract-relative directory for one artifact kind (see artifact-contracts). */
+export const CONTRACT_DIRS = {
+  analysis: '04-analysis',
+  'analysis-md': '04-analysis',
+  spec: '07-deliverables',
+  'spec-md': '07-deliverables',
+  prototype: '06-prototypes/pages',
+  flowchart: '05-visuals/rendered',
+  clarify: '01-discovery',
+  context: '02-context',
+  design: '03-design',
+  quality: '08-quality',
+  profile: '00-profile',
 }

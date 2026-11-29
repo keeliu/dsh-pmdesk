@@ -543,9 +543,85 @@ CREATE TABLE IF NOT EXISTS output_files (
   updated_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS output_files_ref ON output_files (kind, ref_id, rel_path);
+CREATE TABLE IF NOT EXISTS stakeholders (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  position TEXT,
+  affiliation TEXT,
+  org_id TEXT,
+  company TEXT,
+  email TEXT,
+  phone TEXT,
+  tel TEXT,
+  im_json TEXT,
+  responsibility TEXT,
+  type TEXT,
+  source TEXT,
+  sources_json TEXT,
+  aliases_json TEXT,
+  ambiguous INTEGER NOT NULL DEFAULT 0,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  confirmed INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS stakeholders_name ON stakeholders (project_id, name, IFNULL(email, ''), IFNULL(phone, ''));
+CREATE TABLE IF NOT EXISTS stakeholder_history (
+  id TEXT PRIMARY KEY,
+  stakeholder_id TEXT NOT NULL,
+  field TEXT NOT NULL,
+  before TEXT,
+  after TEXT,
+  actor_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS status_definitions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT,
+  name TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  terminal INTEGER NOT NULL DEFAULT 0,
+  rollback_json TEXT NOT NULL DEFAULT '[]',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS status_definitions_name ON status_definitions (IFNULL(project_id, ''), name);
+CREATE TABLE IF NOT EXISTS function_docs (
+  id TEXT PRIMARY KEY,
+  requirement_id TEXT NOT NULL,
+  function_id TEXT NOT NULL,
+  doc_kind TEXT NOT NULL,
+  doc_id TEXT NOT NULL,
+  anchor TEXT,
+  stale INTEGER NOT NULL DEFAULT 0,
+  missing_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS function_id_history (
+  id TEXT PRIMARY KEY,
+  requirement_id TEXT NOT NULL,
+  old_function_id TEXT NOT NULL,
+  new_function_id TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
 `
 
 db.exec(KERNEL_TABLES)
+
+// The first revision used (project_id, name); the registry now allows two
+// people with the same name when their contact details differ.
+try {
+  db.exec('DROP INDEX IF EXISTS stakeholders_name')
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS stakeholders_name ON stakeholders (project_id, name, IFNULL(email, ''), IFNULL(phone, ''))")
+} catch {
+  // older SQLite without expression indexes keeps the previous index
+}
 
 const KERNEL_COLUMNS = [
   ['output_files', 'edited_at', 'TEXT'],
@@ -585,6 +661,32 @@ const KERNEL_COLUMNS = [
   ['exports', 'updated_at', 'TEXT'],
   ['iteration_specs', 'published_at', 'TEXT'],
   ['iteration_specs', 'stale_reason', 'TEXT'],
+  // 2026-11-29 project / requirement model
+  ['projects', 'parent_project_id', 'TEXT'],
+  ['projects', 'kind', "TEXT DEFAULT 'master_platform'"],
+  ['projects', 'profile_json', 'TEXT'],
+  ['projects', 'workspace_path', 'TEXT'],
+  ['requirements', 'level', "TEXT DEFAULT 'story'"],
+  ['requirements', 'parent_requirement_id', 'TEXT'],
+  ['requirements', 'decomposed_at', 'TEXT'],
+  ['requirements', 'epic_json', 'TEXT'],
+  ['requirements', 'status_id', 'TEXT'],
+  ['requirements', 'submit_enterprise', 'TEXT'],
+  ['requirements', 'submit_department', 'TEXT'],
+  ['requirements', 'submitter_name', 'TEXT'],
+  ['requirements', 'submitter_position', 'TEXT'],
+  ['requirements', 'submitted_at', 'TEXT'],
+  ['requirements', 'submitter_stakeholder_id', 'TEXT'],
+  ['requirements', 'roles_json', 'TEXT'],
+  ['requirements', 'analysis_fields_json', 'TEXT'],
+  ['iterations', 'purpose', 'TEXT'],
+  ['iterations', 'scope_json', 'TEXT'],
+  ['iterations', 'roles_json', 'TEXT'],
+  ['output_files', 'function_id', 'TEXT'],
+  ['output_files', 'content_hash', 'TEXT'],
+  ['output_files', 'generated_from', 'TEXT'],
+  ['requirement_sessions', 'mode', "TEXT DEFAULT 'new'"],
+  ['requirement_sessions', 'model_override', 'TEXT'],
 ]
 
 for (const [table, column, type] of KERNEL_COLUMNS) {
@@ -605,6 +707,30 @@ UPDATE project_skills SET updated_at = created_at WHERE updated_at IS NULL;
 UPDATE exports SET status = 'ready' WHERE status IS NULL OR status = '';
 UPDATE exports SET updated_at = created_at WHERE updated_at IS NULL;
 `)
+
+// 2026-11-29 project / requirement model: defaults for databases created by the
+// old web app, plus a marker so re-running is idempotent and observable.
+db.exec(`
+UPDATE requirements SET level = 'story' WHERE level IS NULL OR level = '';
+UPDATE projects SET kind = 'master_platform' WHERE kind IS NULL OR kind = '';
+UPDATE requirement_sessions SET mode = 'new' WHERE mode IS NULL OR mode = '';
+`)
+
+export function backfillProjectWorkspaces() {
+  const rows = all("SELECT id, workspace_path FROM projects WHERE workspace_path IS NULL OR workspace_path = ''")
+  for (const row of rows) {
+    run('UPDATE projects SET workspace_path = ? WHERE id = ?', path.join(dataDir, 'projects', row.id), row.id)
+  }
+  return rows.length
+}
+
+backfillProjectWorkspaces()
+
+try {
+  db.exec("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('2026-11-29-project-requirement-model', datetime('now'))")
+} catch {
+  // migration table is created with the kernel tables above; ignore races
+}
 
 try {
   db.exec('CREATE INDEX IF NOT EXISTS idx_exports_requirement ON exports(requirement_id, created_at)')

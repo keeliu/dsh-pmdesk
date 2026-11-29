@@ -40,7 +40,8 @@ export function confirmRequirement({ req, project, user, body = {}, requester, a
   }
   const result = tx(() => {
     const seq = nextCounter(`req:${project.id}`)
-    const code = `REQ-${project.code}-${String(seq).padStart(4, '0')}`
+    const prefix = req.level === 'epic' ? 'EPI' : 'REQ'
+    const code = `${prefix}-${project.code}-${String(seq).padStart(4, '0')}`
     run(`UPDATE requirements SET code = ?, status = '待需求分析', snapshot_json = ?, requester_json = ?, priority_json = ?,
          milestones_json = ?, confirmed_at = ?, confirmed_by = ?,
          owner_id = ?, updated_at = ?, stall_since = ? WHERE id = ?`,

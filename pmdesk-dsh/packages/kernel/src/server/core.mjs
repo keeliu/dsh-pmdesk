@@ -275,6 +275,10 @@ export function publicUser(u) {
 export function projectView(p) {
   return {
     ...p,
+    kind: p.kind || 'master_platform',
+    parentProjectId: p.parent_project_id || null,
+    workspacePath: p.workspace_path || '',
+    profile: parseJson(p.profile_json, null),
     goals: parseJson(p.goals_json, []),
     systemScope: parseJson(p.system_scope_json, {}),
     enterpriseScope: parseJson(p.enterprise_scope_json, {}),

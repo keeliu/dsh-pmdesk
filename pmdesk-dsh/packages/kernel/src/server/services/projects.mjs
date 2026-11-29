@@ -5,9 +5,19 @@
  * skills and the requirement sessions all hang off it. Project codes stay
  * short and stable (`PRJ-001`) because requirement numbers embed them.
  */
+import fs from 'node:fs'
+import path from 'node:path'
 import { all, get, run, now, uid, nextCounter, logEvent, audit } from '../db.mjs'
 import { projectView, requireAction } from '../core.mjs'
 import { ensureProjectSkills } from './skills.mjs'
+import { projectWorkspace } from './outputs.mjs'
+
+export const PROJECT_KINDS = [
+  { value: 'master_platform', label: '主平台' },
+  { value: 'subproject', label: '子项目' },
+]
+
+export const WORKSPACE_DIRS = ['requirements', '项目画像', '产品基线', '设计规范']
 
 export const PROJECT_TYPES = [
   { value: 'product', label: '产品项目' },
@@ -52,18 +62,50 @@ export function createProject(payload = {}, actor) {
   }
   const id = uid('P-')
   const timestamp = now()
+  const kind = clean(payload.kind, 20) || 'master_platform'
+  if (!PROJECT_KINDS.some((item) => item.value === kind)) {
+    throw fail(400, '项目层次只能是主平台或子项目', 'PROJECT_KIND_INVALID')
+  }
+  const parentProjectId = clean(payload.parentProjectId, 40) || null
+  if (kind === 'subproject') {
+    const parent = parentProjectId ? get('SELECT id, kind FROM projects WHERE id = ?', parentProjectId) : null
+    if (!parent || parent.kind === 'subproject') {
+      throw fail(400, '子项目必须指定一个主平台作为上级', 'PROJECT_PARENT_INVALID')
+    }
+  } else if (parentProjectId) {
+    throw fail(400, '主平台项目不能指定上级项目', 'PROJECT_PARENT_INVALID')
+  }
+  const workspacePath = projectWorkspace(id)
   const goals = Array.isArray(payload.goals) ? payload.goals.map((item) => clean(item, 200)).filter(Boolean) : []
   run(
     `INSERT INTO projects (id, code, name, description, background, goals_json, owner_org, owner_id,
-      system_scope_json, enterprise_scope_json, conventions_json, type, status, created_at, updated_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'active', ?,?)`,
+      system_scope_json, enterprise_scope_json, conventions_json, type, status, kind, parent_project_id,
+      workspace_path, profile_json, created_at, updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'active', ?,?,?,?,?,?)`,
     id, code, name,
     clean(payload.description), clean(payload.background, 4000), JSON.stringify(goals),
     clean(payload.ownerOrg, 120), actor?.id || null,
     JSON.stringify(payload.systemScope || {}), JSON.stringify(payload.enterpriseScope || {}),
     JSON.stringify(payload.conventions || {}), clean(payload.type || 'product', 20),
+    kind, parentProjectId, workspacePath,
+    JSON.stringify({
+      schema_version: '1.0',
+      revision: 1,
+      project_id: id,
+      kind: kind === 'subproject' ? 'subproject_container' : 'master_platform',
+      basic: { name, code, description: clean(payload.description), project_type: clean(payload.type || 'product', 20) },
+      organizations: [],
+      stakeholders: [],
+      systems: [],
+      scope: { system_scope: payload.systemScope || {}, enterprise_scope: payload.enterpriseScope || {} },
+      confirmation: { status: 'pending_confirmation', confirmed_by: null, confirmed_at: null },
+      revision_history: [{ revision: 1, at: timestamp, by: actor?.id || null, fields: ['created'] }],
+    }),
     timestamp, timestamp,
   )
+  for (const dir of WORKSPACE_DIRS) {
+    fs.mkdirSync(path.join(workspacePath, dir), { recursive: true })
+  }
   run('INSERT INTO project_members (project_id, user_id, role, created_at) VALUES (?,?,?,?)',
     id, actor?.id || 'U-LOCAL', 'pm', timestamp)
   logEvent({

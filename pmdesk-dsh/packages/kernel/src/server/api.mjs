@@ -6,6 +6,7 @@
  */
 import { get, all, dataRoot, logEvent } from './db.mjs'
 import { STAGES, EXCEPTION_STATES, STATES, TRANSITIONS, can, statusLabel, ROLE_ACTIONS, recordAudit } from './core.mjs'
+import { handleV2 } from './services/v2.mjs'
 import {
   CLARIFY_LABELS,
   gapsOf,
@@ -855,6 +856,11 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       return ok({ requirements: [] })
     }
 
+    // Routes added by the 2026-11-29 project/requirement model change. They only see
+    // requests that no earlier branch claimed, so existing semantics keep priority.
+    const v2 = await handleV2({ method, parts, query, body, actor, role })
+    if (v2) return v2
+
     return fail(404, '接口不存在')
   } catch (error) {
     const status = Number(error.statusCode) || 500
@@ -864,3 +870,4 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
 }
 
 export { API_PREFIX, normalizeRole, gapsOf }
+
