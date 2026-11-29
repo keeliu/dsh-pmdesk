@@ -1139,7 +1139,6 @@ window.__ModuleLoader__.load({
       const files = useApi(projectId ? '/projects/' + projectId + '/outputs' : '')
       const [preview, setPreview] = useState(null)
       const [error, setError] = useState('')
-      const [delPage, setDelPage] = useState(1)
       if (data.error) return h(Notice, { text: data.error, tone: 'error' })
       if (!data.data) return h('div', { style: { color: C.sub } }, '加载中…')
       const view = data.data
@@ -3439,6 +3438,7 @@ window.__ModuleLoader__.load({
       const [detail, setDetail] = useState(null)
       const [error, setError] = useState('')
       const [busy, setBusy] = useState('')
+      const [delPage, setDelPage] = useState(1)
       const kinds = [['', '全部'], ['clarification', '澄清纪要'], ['analysis', '需求分析'], ['prototype', '原型'], ['spec', '需求说明书'], ['flowchart', '流程图'], ['iteration-spec', '迭代说明书'], ['export', '导出文件']]
 
       async function open(item) {
