@@ -186,3 +186,18 @@ test('the dossier exposes one requirement end to end', async () => {
   const missing = await call('GET', '/requirements/R-missing/dossier')
   assert.equal(missing.status, 404)
 })
+
+test('a pending clarification never breaks the detail bundle', async () => {
+  const created = await call('POST', '/projects/P-DEMO/requirements', { title: '待确认澄清的需求' })
+  const id = created.body.requirement.id
+  repo.createProposal({
+    requirementId: id,
+    action: 'update_clarification',
+    payload: { values: { goal: '让目标在右栏可见' } },
+    actorId: identity.LOCAL_USER_ID,
+  })
+  const detail = await call('GET', `/requirements/${id}`)
+  assert.equal(detail.status, 200)
+  assert.ok(detail.body.pendingClarify.proposalId.startsWith('PROP-'))
+  assert.deepEqual(detail.body.pendingClarify.fields, ['goal'])
+})

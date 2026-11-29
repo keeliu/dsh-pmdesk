@@ -282,7 +282,7 @@ function requirementDetail(id, role) {
           proposalId: pendingClarifyRow.id,
           values: normalized.values,
           ignored: normalized.ignored,
-          fields: clarifyFieldsWithChanges(normalized.values, req),
+          fields: clarifyFieldsWithChanges(normalized.values, requirement),
         }
       })()
     : null
