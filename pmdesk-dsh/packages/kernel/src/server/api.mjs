@@ -169,7 +169,7 @@ function requirementDossier(id, role) {
       updatedAt: requirement.updated_at,
     },
     levels: { level: requirement.level || 'story', parentId: requirement.parent_requirement_id || null },
-    status: { id: requirement.status_id || null, stage: statusStage(requirement.status) },
+    status: { id: requirement.status_id || null, stage: statusStage(requirement.status), stageLabel: STAGE_LABELS[statusStage(requirement.status)] || statusStage(requirement.status) },
     submitter: {
       enterprise: requirement.submit_enterprise || '',
       department: requirement.submit_department || '',
@@ -810,8 +810,11 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         if (actor.role !== 'pm' && actor.role !== 'admin') {
           return fail(403, '当前角色无权修改产物文件', { code: 'OUTPUT_FORBIDDEN' })
         }
-        const result = saveOutput(row.id, body && body.content, actor)
-        if (!result.ok) return fail(result.code === 'OUTPUT_READONLY' ? 400 : 400, result.message, { code: result.code })
+        const result = saveOutput(row.id, body && body.content, actor, { baseUpdatedAt: body && body.baseUpdatedAt })
+        if (!result.ok) {
+          const status = result.code === 'OUTPUT_CONFLICT' ? 409 : 400
+          return fail(status, result.message, { code: result.code, output: result.output })
+        }
         logEvent({
           projectId: row.project_id,
           requirementId: row.requirement_id || undefined,

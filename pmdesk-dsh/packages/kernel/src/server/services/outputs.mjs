@@ -135,9 +135,22 @@ export function readOutput(id) {
  * touch `requirements` or `requirement_versions`: business facts keep going
  * through the proposal gate, only the rendered document changes.
  */
-export function saveOutput(id, content, actor) {
+export function saveOutput(id, content, actor, options = {}) {
   const row = getOutput(id)
   if (!row) return { ok: false, code: 'OUTPUT_MISSING', message: '产物文件不存在' }
+  const baseUpdatedAt = options && options.baseUpdatedAt ? String(options.baseUpdatedAt) : null
+  if (baseUpdatedAt && baseUpdatedAt !== row.updated_at) {
+    let current = ''
+    try { current = fs.existsSync(row.abs_path) ? fs.readFileSync(row.abs_path, 'utf8') : '' } catch { current = '' }
+    if (current !== (typeof content === 'string' ? content : '')) {
+      return {
+        ok: false,
+        code: 'OUTPUT_CONFLICT',
+        message: '这份文档已经被更新过，请先载入最新内容再保存',
+        output: { id: row.id, updatedAt: row.updated_at, content: current },
+      }
+    }
+  }
   if (!editableOutput(row)) return { ok: false, code: 'OUTPUT_READONLY', message: '只有 Markdown 产物可以编辑' }
   const root = projectWorkspace(row.project_id)
   const relative = path.relative(root, row.abs_path)

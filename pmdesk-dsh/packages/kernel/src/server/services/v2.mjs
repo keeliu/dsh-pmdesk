@@ -190,7 +190,7 @@ export async function handleV2({ method = 'GET', parts = [], query = {}, body = 
     }
     if (method === 'GET') return ok(200, { settings: { ...getSettings(scope), sections: SETTINGS_SECTIONS } })
     if ((method === 'PUT' || method === 'POST') && parts.length === 2) {
-      const result = setSettings(scope, body.values || body, actor, role)
+      const result = setSettings(scope, body.values || body, actor, role, { confirm: body.confirm })
       return ok(200, { settings: result })
     }
     return null

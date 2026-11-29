@@ -162,3 +162,31 @@ test('an unchanged artifact is not rewritten and can be downloaded', async () =>
   assert.equal(download.status, 200)
   assert.match(download.body.body, /# 分析/)
 })
+
+test('a session cannot be shared by two requirements and the model override sticks', async () => {
+  const p = project()
+  const first = seedRequirement(p, { title: '需求甲' })
+  const second = seedRequirement(p, { title: '需求乙' })
+  const bound = await call('POST', `requirements/${first.id}/session`, { mode: 'existing', sessionId: 'pmdesk-shared-1', model: { provider: 'deepseek-account', model: 'deepseek-pro' } })
+  assert.equal(bound.status, 200)
+  assert.equal(bound.body.sessionId, 'pmdesk-shared-1')
+
+  const clash = await call('POST', `requirements/${second.id}/session`, { mode: 'existing', sessionId: 'pmdesk-shared-1' })
+  assert.equal(clash.status, 409)
+  assert.equal(clash.body.code, 'SESSION_ALREADY_BOUND')
+  assert.equal(clash.body.details.requirementId, first.id)
+
+  const info = await call('GET', `requirements/${first.id}/session`)
+  assert.equal(info.status, 200)
+  assert.equal(info.body.sessionId, 'pmdesk-shared-1')
+  assert.equal(info.body.modelOverride.model, 'deepseek-pro')
+})
+
+test('dangerous settings need an explicit confirmation', async () => {
+  const refused = await call('PUT', 'settings/global', { values: { 'danger.allowReopen': true } }, 'admin')
+  assert.equal(refused.status, 400)
+  assert.equal(refused.body.code, 'SETTINGS_CONFIRM_REQUIRED')
+  const accepted = await call('PUT', 'settings/global', { values: { 'danger.allowReopen': true }, confirm: '确认' }, 'admin')
+  assert.equal(accepted.status, 200)
+  assert.equal(accepted.body.settings.values['danger.allowReopen'], true)
+})

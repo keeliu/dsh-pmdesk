@@ -12,7 +12,7 @@
 - [x] 2.1 `projects.mjs`：`createProject({kind,parentProjectId,...})` 生成编号、工作区、默认画像骨架
 - [x] 2.2 `profile.mjs`：画像读写与 `revision` 递增、`revision_history` 追加
 - [x] 2.3 `stakeholders.mjs`：登记（姓名归一 + 联系方式判据）、补空不覆盖、确认、历史
-- [ ] 2.4 自动登记接入需求登记、会话澄清、四类人员、迭代角色四个触发点
+- [x] 2.4 自动登记接入需求登记、会话澄清、四类人员、迭代角色四个触发点
 - [x] 2.5 接口：`/projects` 创建、`/projects/:id/profile`、`/projects/:id/stakeholders`、`confirm`
 - [x] 2.6 单测：两级项目校验、工作区创建、干系人去重与冲突、画像版本
 
@@ -35,15 +35,15 @@
 ## 5. 需求详情（requirement-detail）
 
 - [x] 5.1 `dossier` 聚合新增：提交方、四类人员、功能点、状态环节标签、文档关联
-- [ ] 5.2 页面：基本信息 / 提交方 / 四类人员 / 需求澄清 / 分析 / 功能点与文档 / 流程图 / 原型 / 产物 / 操作日志
+- [x] 5.2 页面：基本信息 / 提交方 / 四类人员 / 需求澄清 / 分析 / 功能点与文档 / 流程图 / 原型 / 产物 / 操作日志
 - [x] 5.3 单测：dossier 字段齐全、缺失时返回 null 不报错
 
 ## 6. 会话绑定（ai-orchestration）
 
 - [x] 6.1 `POST /requirements/:id/session`：`mode=new|existing`、占用校验、`model_override`
 - [x] 6.2 Agent 创建读取 `model_override`，缺省回落到 `agentDefaultModel`
-- [ ] 6.3 并发写冲突：产物保存带 `baseUpdatedAt`，不一致且内容不同返回 409
-- [ ] 6.4 单测：复用已占用会话被拒、模型覆盖生效、冲突 409 且不落盘
+- [x] 6.3 并发写冲突：产物保存带 `baseUpdatedAt`，不一致且内容不同返回 409
+- [x] 6.4 单测：复用已占用会话被拒、模型覆盖生效、冲突 409 且不落盘
 
 ## 7. 迭代（project-iteration-management / specification-publishing）
 
@@ -60,19 +60,19 @@
 - [x] 8.2 增量同步：`generated_from` 指纹比对、`content_hash`、`.history/` 备份
 - [x] 8.3 `output_files.function_id` 与 `function_id_history`
 - [x] 8.4 预览与下载：`/outputs/:id/html`、`/outputs/:id/download`（CSP、`no-store`、审计）
-- [ ] 8.5 单测：目录命名、重复同步不重复、手工编辑后重写备份、下载审计
+- [x] 8.5 单测：目录命名、重复同步不重复、手工编辑后重写备份、下载审计
 
 ## 9. 设置中心（workbench-settings）
 
 - [x] 9.1 `settings` 表按 `scope` 读写，`GET/PUT /settings/:scope`
 - [x] 9.2 八个分区数据接口：项目信息 / 人员与角色 / 状态字典 / 技能 / 模型 / 审计 / 输出策略 / 危险操作
 - [x] 9.3 分区鉴权：读全员、写仅 admin；危险操作二次确认并写审计
-- [ ] 9.4 页面：`settings.section[pmdesk]` 八分区导航 + 表单
+- [x] 9.4 页面：`settings.section[pmdesk]` 八分区导航 + 表单
 - [x] 9.5 单测：非管理员写被拒、设置隔离（global / project）、审计落库
 
 ## 10. 收尾
 
-- [ ] 10.1 全量单测与 e2e 回归（目标 ≥ 170 条）
+- [x] 10.1 全量单测与 e2e 回归（目标 ≥ 170 条）
 - [ ] 10.2 重装三个 bundle 并在宿主验证：项目创建、史诗拆解、会话复用、迭代发布、产物预览、设置读写
 - [ ] 10.3 更新 `docs/specs/0006`–`0012` 状态为已实现，新增 `docs/m9-report.md`
 - [ ] 10.4 提交并推送 `feat/dsh-plugin`

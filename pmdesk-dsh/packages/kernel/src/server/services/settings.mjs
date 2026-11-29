@@ -70,8 +70,12 @@ export function getSettings(scope) {
   return { scope: scopeKey(scope), values, sections: SETTINGS_SECTIONS, keys: SETTING_KEYS }
 }
 
-export function setSettings(scope, patch = {}, actor, role) {
+export function setSettings(scope, patch = {}, actor, role, options = {}) {
   if (role !== 'admin') fail(403, '只有管理员可以修改设置', 'SETTINGS_FORBIDDEN')
+  const dangerous = Object.entries(patch).filter(([key, value]) => key.startsWith('danger.') && value === true)
+  if (dangerous.length && String(options.confirm || '').trim() !== '确认') {
+    fail(400, '危险操作需要二次确认：请在弹窗中确认后再保存', 'SETTINGS_CONFIRM_REQUIRED', { keys: dangerous.map(([key]) => key) })
+  }
   const unknown = Object.keys(patch).filter((key) => !SETTING_KEYS.includes(key))
   if (unknown.length) fail(400, `未知设置项：${unknown.join(', ')}`, 'SETTINGS_KEY_UNKNOWN', { unknown })
   const timestamp = now()

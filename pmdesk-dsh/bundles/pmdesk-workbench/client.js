@@ -1573,14 +1573,20 @@ window.__ModuleLoader__.load({
       async function save() {
         setBusy('save')
         try {
-          const body = await api('/outputs/' + outputId, { method: 'PUT', body: { content: draft } })
+          const baseUpdatedAt = docRef.current && docRef.current.updatedAt
+          const body = await api('/outputs/' + outputId, { method: 'PUT', body: { content: draft, baseUpdatedAt } })
           setDoc(body.output)
           docRef.current = body.output
           setDirty(false)
           setStale(false)
           if (onSaved) onSaved()
         } catch (error) {
-          onError(error.message)
+          if (error.status === 409) {
+            setStale(true)
+            onError('这份文档已被更新，请先点「有新版本，载入」再保存')
+          } else {
+            onError(error.message)
+          }
         } finally {
           setBusy('')
         }
@@ -3366,7 +3372,12 @@ window.__ModuleLoader__.load({
         setBusy('save')
         setNotice(null)
         try {
-          await api('/settings/' + scope, { method: 'PUT', body: { values } })
+          let confirm
+        if (section === 'danger') {
+          confirm = window.prompt('危险操作需要二次确认，请输入「确认」后继续', '')
+          if (confirm !== '确认') return
+        }
+        await api('/settings/' + scope, { method: 'PUT', body: { values, confirm } })
           setDraft(null)
           setNotice({ text: '已保存', tone: 'ok' })
           if (onSaved) onSaved()
@@ -3652,6 +3663,7 @@ window.__ModuleLoader__.load({
           kv([
             ['编号', r.code || '未编号'],
             ['状态', d.basic.statusLabel],
+          ['环节', (d.status && (d.status.stageLabel || d.status.stage)) || '—'],
             ['优先级', (d.basic.priority || {}).grade || '未评分'],
             ['所属迭代', d.basic.iterationId || '未排期'],
             ['提出人', [requester.enterprise, requester.department, requester.name].filter(Boolean).join(' / ')],

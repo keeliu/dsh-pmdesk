@@ -216,3 +216,45 @@ test('oversized documents are refused', async () => {
   assert.equal(refused.status, 400)
   assert.equal(refused.body.code, 'OUTPUT_TOO_LARGE')
 })
+
+test('a stale save is refused with 409 and leaves the file untouched', async () => {
+  const project = seedProject({ name: '并发项目', code: 'RACE' + Math.floor(Math.random() * 900 + 100) })
+  const requirement = seedRequirement(project, { title: '并发编辑需求' })
+  store.run(
+    'INSERT INTO requirement_versions (id, requirement_id, version, analysis_json, note, created_by, created_at) VALUES (?,?,?,?,?,?,?)',
+    'AV-RACE-1', requirement.id, 1,
+    JSON.stringify({ description: '并发', flows: ['a'], functions: [{ name: '导出并发' }], acceptance: 'ok' }),
+    '首版', pm.id, store.now(),
+  )
+  await api.handleApi({ method: 'POST', pathname: 'requirements/' + requirement.id + '/outputs/sync', query: {}, body: {}, role: 'pm' })
+  const list = await api.handleApi({ method: 'GET', pathname: 'requirements/' + requirement.id + '/outputs', query: {}, body: null, role: 'pm' })
+  const file = (list.body.outputs || []).find((item) => item.kind === 'analysis')
+  const first = await api.handleApi({ method: 'GET', pathname: 'outputs/' + file.id, query: {}, body: null, role: 'pm' })
+  const base = first.body.output.updatedAt
+  const saved = await api.handleApi({ method: 'PUT', pathname: 'outputs/' + file.id, query: {}, body: { content: first.body.output.content + '\n- 甲\n', baseUpdatedAt: base }, role: 'pm' })
+  assert.equal(saved.status, 200)
+  const stale = await api.handleApi({ method: 'PUT', pathname: 'outputs/' + file.id, query: {}, body: { content: '# 覆盖别人\n', baseUpdatedAt: base }, role: 'pm' })
+  assert.equal(stale.status, 409)
+  assert.equal(stale.body.code, 'OUTPUT_CONFLICT')
+  assert.ok(stale.body.output.content.includes('- 甲'))
+  const after = await api.handleApi({ method: 'GET', pathname: 'outputs/' + file.id, query: {}, body: null, role: 'pm' })
+  assert.ok(after.body.output.content.includes('- 甲'))
+  assert.ok(!after.body.output.content.includes('覆盖别人'))
+})
+
+test('repeating a sync keeps the same rows and contract directory', async () => {
+  const project2 = seedProject({ name: '重复项目', code: 'RPT' + Math.floor(Math.random() * 900 + 100) })
+  const requirement = seedRequirement(project2, { title: '重复同步需求' })
+  store.run(
+    'INSERT INTO requirement_versions (id, requirement_id, version, analysis_json, note, created_by, created_at) VALUES (?,?,?,?,?,?,?)',
+    'AV-RPT-1', requirement.id, 1,
+    JSON.stringify({ description: '重复', flows: ['b'], functions: [{ name: '重复同步' }], acceptance: 'ok' }),
+    '首版', pm.id, store.now(),
+  )
+  const first = await api.handleApi({ method: 'POST', pathname: 'requirements/' + requirement.id + '/outputs/sync', query: {}, body: {}, role: 'pm' })
+  const second = await api.handleApi({ method: 'POST', pathname: 'requirements/' + requirement.id + '/outputs/sync', query: {}, body: {}, role: 'pm' })
+  assert.equal((first.body.outputs || []).length, (second.body.outputs || []).length)
+  for (const row of second.body.outputs || []) {
+    assert.match(row.relPath, /^(04-analysis|06-prototypes|07-deliverables|05-visuals)\//)
+  }
+})

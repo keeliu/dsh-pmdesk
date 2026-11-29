@@ -5,6 +5,7 @@
 import { all, get, run, now, parseJson } from '../db.mjs'
 import { ROLE_KEYS, ROLE_LABELS } from './requirements-v2.mjs'
 import { STATUS_STAGE, STAGES, recordAudit } from '../core.mjs'
+import { rememberPerson } from './stakeholders.mjs'
 
 function fail(status, message, code, details) {
   const error = new Error(message)
@@ -40,6 +41,17 @@ export function saveIterationMeta(iterationId, patch = {}, actor) {
     roles ? JSON.stringify(roles) : null,
     now(), iterationId,
   )
+  if (roles) {
+    for (const [key, userId] of Object.entries(roles)) {
+      if (!userId) continue
+      try {
+        const user = get('SELECT name FROM users WHERE id = ?', userId)
+        if (user && user.name) rememberPerson(iteration.project_id, { name: user.name, role: ROLE_LABELS[key] }, 'iteration_role')
+      } catch {
+        /* registration is best effort */
+      }
+    }
+  }
   if (actor) {
     recordAudit({ projectId: iteration.project_id, user: actor }, 'iteration.meta.update', 'iteration', iterationId,
       parseJson(iteration.roles_json, null), { ...patch })
