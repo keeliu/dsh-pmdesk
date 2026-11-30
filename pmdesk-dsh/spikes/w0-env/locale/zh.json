@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pmdesk 运行时探测",
+    "description": "在 /pmdesk-spike/env 报告宿主 Node 版本、node:sqlite 可用性与存储后端。"
+  }
+}

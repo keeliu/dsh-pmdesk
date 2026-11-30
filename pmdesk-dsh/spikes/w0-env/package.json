@@ -1,0 +1,19 @@
+{
+  "name": "@local/pmdesk-spike-env",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "W0-S1 spike: report Host runtime capabilities (Node, node:sqlite, storage backends) for the pmdesk refactor.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "dependencies": {
+    "zod": "^3.25.76"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  }
+}

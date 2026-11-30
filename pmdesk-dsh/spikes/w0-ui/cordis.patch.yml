@@ -1,0 +1,3 @@
+- insert:
+    - id: pmdesk-spike-ui
+      name: '@local/pmdesk-spike-ui'

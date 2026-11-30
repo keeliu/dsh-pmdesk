@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pmdesk runtime probe",
+    "description": "Reports the Host Node version, node:sqlite availability and storage backends at /pmdesk-spike/env."
+  }
+}

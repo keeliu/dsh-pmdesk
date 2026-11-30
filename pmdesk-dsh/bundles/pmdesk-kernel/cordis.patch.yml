@@ -1,0 +1,3 @@
+- insert:
+    - id: pmdesk-kernel
+      name: '@local/pmdesk-kernel'

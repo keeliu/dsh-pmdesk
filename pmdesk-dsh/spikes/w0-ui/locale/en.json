@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pmdesk workbench probe",
+    "description": "A Pmdesk page in the main panel with a sidebar entry; reads the Host runtime probe on the same origin."
+  }
+}

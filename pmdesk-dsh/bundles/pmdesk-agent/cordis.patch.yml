@@ -1,0 +1,3 @@
+- insert:
+    - id: pmdesk-agent
+      name: '@local/pmdesk-agent'

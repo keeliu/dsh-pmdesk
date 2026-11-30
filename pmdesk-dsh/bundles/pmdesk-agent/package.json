@@ -1,0 +1,19 @@
+{
+  "name": "@local/pmdesk-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "pmdesk agent bundle: closed action tools, prompt section, 13 skill pack entries and requirement-session binding.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "skills.mjs", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "dependencies": {
+    "@pmdesk/kernel": "link:../../packages/kernel"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  }
+}
