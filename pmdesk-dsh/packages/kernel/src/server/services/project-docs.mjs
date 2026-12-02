@@ -18,6 +18,7 @@ export const DOC_SECTIONS = {
 export const UPLOAD_SECTIONS = {
   functions: '功能清单',
   manual: '操作手册',
+  spec: '需求规格说明书',
 }
 
 const ALL_DOC_SECTIONS = { ...DOC_SECTIONS, ...UPLOAD_SECTIONS }
@@ -96,6 +97,7 @@ export function docDirs(projectId, applicationId) {
         design: path.join(workspace, DOC_SECTIONS.design),
         functions: path.join(workspace, UPLOAD_SECTIONS.functions),
         manual: path.join(workspace, UPLOAD_SECTIONS.manual),
+        spec: path.join(workspace, UPLOAD_SECTIONS.spec),
       },
     }
   }
@@ -112,6 +114,7 @@ export function docDirs(projectId, applicationId) {
       design: path.join(base, DOC_SECTIONS.design),
       functions: path.join(base, UPLOAD_SECTIONS.functions),
       manual: path.join(base, UPLOAD_SECTIONS.manual),
+      spec: path.join(base, UPLOAD_SECTIONS.spec),
     },
   }
 }
@@ -334,7 +337,7 @@ export function listUploadedDocs(projectId) {
   return out
 }
 
-const UPLOAD_EXT = new Set(['.md', '.markdown', '.txt', '.html', '.htm', '.json', '.csv', '.docx', '.xlsx',
+const UPLOAD_EXT = new Set(['.md', '.markdown', '.txt', '.html', '.htm', '.json', '.csv', '.doc', '.pdf', '.docx', '.xlsx',
   '.png', '.jpg', '.jpeg', '.gif', '.webp'])
 export const DOC_UPLOAD_LIMIT = 50 * 1024 * 1024
 
@@ -380,6 +383,28 @@ export function saveProjectDoc(projectId, { section, applicationId, name, conten
     applicationName: resolved.application ? resolved.application.name : '',
     bytes: body.length,
     backup: backup ? path.relative(resolved.workspace, backup).split(path.sep).join('/') : null,
+  }
+}
+
+/**
+ * Append a design-spec source link to the scope's 设计规范/assets/links.md.
+ * assets is excluded from every listing, so the link list never masquerades
+ * as the spec itself; sessions read it with their file tools.
+ */
+export function registerDocLink(projectId, { applicationId, url, title } = {}) {
+  const resolved = docDirs(projectId, applicationId)
+  const raw = String(url || '').trim()
+  if (!raw || !/^https?:\/\//i.test(raw)) fail(400, '链接必须是 http(s) 地址', 'DOC_LINK_INVALID')
+  const dir = path.join(resolved.dirs.design, 'assets')
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, 'links.md')
+  const label = String(title || '').trim().slice(0, 120) || raw
+  fs.appendFileSync(file, `- ${label}：${raw}（登记于 ${new Date().toISOString().slice(0, 10)}）\n`)
+  return {
+    relPath: path.relative(resolved.workspace, file).split(path.sep).join('/'),
+    applicationId: resolved.application ? resolved.application.id : null,
+    url: raw,
+    title: label,
   }
 }
 

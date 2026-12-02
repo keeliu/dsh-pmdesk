@@ -51,13 +51,13 @@ test('memory starts empty and the page cannot write without a skill', async () =
     (error) => error.code === 'SKILL_NOT_LOADED',
   )
 
-  loadSkill(project.id, 'prd-analysis')
+  loadSkill(project.id, 'prd-profile')
   const row = propose('profile', PROFILE_V1)
   assert.equal(row.status, 'pending')
 })
 
 test('confirming a memory proposal writes the file and indexes the version', async () => {
-  loadSkill(project.id, 'prd-analysis')
+  loadSkill(project.id, 'prd-profile')
   const applied = apply(propose('profile', PROFILE_V1))
   assert.equal(applied.result.version, 1)
   assert.equal(applied.result.unchanged, false)

@@ -97,7 +97,7 @@ import { listOutputs, listProjectOutputs, syncRequirementOutputs, readOutput, sa
 import './services/actions.mjs'
 import { nextStatuses, gateIssues } from './services/status.mjs'
 import { milestoneView } from './services/milestones.mjs'
-import { listProjectDocs, readProjectDoc, readProjectDocFile, resolveRequirementDocs, saveProjectDoc } from './services/project-docs.mjs'
+import { listProjectDocs, readProjectDoc, readProjectDocFile, registerDocLink, resolveRequirementDocs, saveProjectDoc } from './services/project-docs.mjs'
 import { knowledgeSnapshot } from './services/knowledge.mjs'
 import { listMemory, readMemory, memoryRefreshPrompt, memorySnapshot } from './services/memory.mjs'
 import { versionInfo } from './services/version.mjs'
@@ -840,6 +840,28 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             { section: doc.section, relPath: doc.relPath, bytes: doc.bytes },
           )
           return { status: 201, body: { doc } }
+        } catch (error) {
+          return fail(error.statusCode || 400, error.message, { code: error.code })
+        }
+      }
+
+      if (parts[2] === 'doc-links' && method === 'POST') {
+        if (!can(actor.role, 'project.edit')) return fail(403, '无权登记链接', { code: 'FORBIDDEN' })
+        try {
+          const link = registerDocLink(project.id, {
+            applicationId: body.applicationId || null,
+            url: body.url,
+            title: body.title,
+          })
+          recordAudit(
+            { projectId: project.id, user: actor },
+            'project.doc.link',
+            'project',
+            project.id,
+            null,
+            { relPath: link.relPath, url: link.url },
+          )
+          return { status: 201, body: { link } }
         } catch (error) {
           return fail(error.statusCode || 400, error.message, { code: error.code })
         }

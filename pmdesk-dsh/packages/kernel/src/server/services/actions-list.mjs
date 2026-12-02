@@ -33,7 +33,7 @@ export const ACTION_NAMES = [
 
 /** Project memory kinds and the skill whose evidence unlocks them. */
 export const MEMORY_SKILLS = {
-  profile: ['prd-analysis'],
+  profile: ['prd-profile'],
   baseline: ['pmdesk-baseline'],
   'design-spec': ['prd-design-spec'],
 }

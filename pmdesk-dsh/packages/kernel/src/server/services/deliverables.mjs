@@ -121,6 +121,7 @@ const DOC_KIND = {
   baseline: 'feature-list',
   functions: 'feature-list',
   manual: 'manual',
+  spec: 'spec',
   design: 'other',
 }
 
@@ -231,7 +232,7 @@ export function listDeliverables(projectId, {
       }, cache))
     }
   }
-  if (wants('feature-list') || wants('manual') || wants('other')) {
+  if (wants('feature-list') || wants('manual') || wants('spec') || wants('other')) {
     for (const row of listUploadedDocs(projectId)) {
       const docKind = DOC_KIND[row.section] || 'other'
       if (wants(docKind)) items.push(docDeliverable(row))

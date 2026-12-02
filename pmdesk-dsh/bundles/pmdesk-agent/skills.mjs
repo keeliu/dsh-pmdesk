@@ -50,9 +50,9 @@ export const SKILLS = [
     name: 'prd-profile',
     label: '项目画像',
     stages: ['clarify'],
-    description: '从材料中提取组织、系统范围、应用清单与约定，形成项目画像更新提案。',
-    whenToUse: '新项目启动、或材料出现新的系统/组织信息时。',
-    content: `${base}\n画像变更写成提案，确认后才落库；无法确认的信息留空并在提案摘要里说明。`,
+    description: '持续收集项目基本信息、干系人信息与应用范围信息，形成项目画像更新提案，确认后才落库。',
+    whenToUse: '新项目启动、材料出现新的组织/干系人/系统信息，或项目画像记忆缺失、过期时。',
+    content: `${base}\n项目画像整理：先用 pmdesk_query kind=project 读项目信息，kind=applications 读应用（产品）清单，再从需求材料中收集①项目基本信息（名称、编号、类型、目标、背景）②干系人信息（提出方、产品经理、相关角色与职责）③应用范围信息（应用/中心/平台清单：编号、端类型、简介）。只写材料中可确认的事实；无法确认的留空并在提案摘要里说明。出现未登记的应用时在提案 basis 中列出，供确认分析时自动登记。画像变更写成提案（generate_memory_doc，kind=profile），确认后才落库；不要直接改工作区文件。`,
   },
   {
     name: 'prd-discovery',

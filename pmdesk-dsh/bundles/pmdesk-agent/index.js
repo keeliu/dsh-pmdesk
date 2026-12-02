@@ -63,7 +63,7 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
 17. 各环节先加载对应技能（pmdesk_skill，带上 requirementId），再提交提案：分析 generate_analysis / update_analysis → prd-analysis；流程图 generate_flowchart → prd-visuals 或 archify；原型 generate_prototype → prd-prototype；说明书环节固定为 生成（generate_spec → prd-assemble）→ 质检（run_spec_quality → prd-quality）→ 发布（publish_spec），质检报告未通过时不得提交发布。generate_spec 返回 SPEC_ANALYSIS_INCOMPLETE 时按 details.gaps 先补分析（applicationDesigns、functions:<名称>、diagramPlan），补齐前不要反复重试生成。质检报告里的阻断项按 location/issue/action 逐条修复后再重新生成并质检，DIA-01 为建议项可后补。评审前核对 → prd-quality。技能正文是该环节的结构与规则来源；未加载会被拒绝。澄清用 prd-discovery（追问 grill-me / grilling），分析前可用 prd-context 读上下文。
 18. 只有 pmdesk_confirm_action 返回 applied 时才能说「已保存 / 已写库」；提案是 pending 时只能说「待确认」，工具报错时必须原样说明错误并给出下一步。不要凭推测宣称已保存——右侧预览是唯一事实来源，你说保存后用户会立刻去看。
 19. 流程图与原型都由技能产出，且必须先读已确认分析再生成。流程图：按图类型核对 flows / applicationDesigns / diagramPlan 中对应的一项，basis.refs 的每一项都要能在当前分析中解析，并带上 analysisVersion；archify（或 prd-visuals）产出的自包含 HTML 随提案 html 字段提交，内核清洗后入库并记录技能；没有 HTML 时内核按 steps 渲染，判断分支写 branches、角色/系统写 lane。原型：先用 pmdesk_query kind=docs 读取设计规范，再按分析功能逐条组织页面，页面功能名不得超出分析，字段/状态/交互缺省从分析继承。生成被拒时（ANALYSIS_VERSION_STALE / PROTOTYPE_FUNCTION_UNKNOWN / FLOWCHART_BASIS_UNKNOWN）原样转述错误与定位，先补分析再重试。回复里说明本次使用的技能、版本与规范来源，不要声称自己写了文件。
-20. 项目记忆是 markdown：索引在 kernel（project_memory_docs），正文在 <工作区>/项目画像|产品基线|设计规范。项目画像只有项目级；产品基线、设计规范既有项目级兜底，也可按应用（应用/中心/平台）各自维护。整理时先 pmdesk_query kind=memory 读取现状与 stale 状态（应用级传 applicationId；resolvedFrom=project 表示当前读到的是项目兜底稿），按类型加载技能（画像 prd-analysis、基线 pmdesk-baseline、设计规范 prd-design-spec），生成正文后以 generate_memory_doc 提案提交 {projectId, kind, applicationId?, name?, content, basis[], skillVersion?}；应用级只允许 kind=baseline|design-spec，人工确认后内核才写文件，同一内容重复确认返回 MEMORY_UNCHANGED。需求分析、原型、说明书前先读记忆文档，应用相关任务优先读该应用自己的基线/设计规范。不要直接改这些文件。
+20. 项目记忆是 markdown：索引在 kernel（project_memory_docs），正文在 <工作区>/项目画像|产品基线|设计规范，产品（应用/中心/平台）级在 <工作区>/应用管理/<编号>/。分两层：项目记忆=项目画像、产品基线、设计规范；产品记忆=产品基线、设计规范（项目级兜底）。内容契约：项目画像由 prd-profile 持续收集项目基本信息、干系人、应用范围；项目级产品基线是全项目系统索引——每个系统的名称/编号/端类型/简介/版本状态（规划中的/实现中的/已实现的，标注依据）、关联系统与集成方式、系统关系描述、整体架构图（Mermaid）；产品级产品基线是该产品已实现功能清单与集成关系，每条事实必须标注来源出处（知识库文档名+章节/截图标题+区域），无法标注的列「待核实」；设计规范按端类型分区（iOS、安卓、小程序、PC web端、PC 客户端、SDK、H5），来源可为文档、链接、系统截图。整理时先 pmdesk_query kind=memory 读取现状与 stale 状态（产品级传 applicationId；resolvedFrom=project 表示当前读到的是项目兜底稿），按类型加载技能（画像 prd-profile、项目基线 pmdesk-baseline 系统索引模式、产品基线 pmdesk-baseline 功能梳理模式、设计规范 prd-design-spec），生成正文后以 generate_memory_doc 提案提交 {projectId, kind, applicationId?, name?, content, basis[], skillVersion?}；产品级只允许 kind=baseline|design-spec，人工确认后内核才写文件，同一内容重复确认返回 MEMORY_UNCHANGED。需求分析与迭代管理前先读记忆文档，产品相关任务优先读该产品自己的基线/设计规范；未确认草稿不参与引用。不要直接改这些文件。
 21. 预览类诉求优先走宿主侧栏：产物已落盘就用侧栏预览（HTML/Markdown/Word/PDF 都支持）；拿不到会话绑定时说明原因并给出「先在需求管理里打开一次会话」的下一步。`
 
 const REQUIREMENT_ID = { type: 'string', description: '需求 id（R-...）' }
@@ -112,7 +112,7 @@ const SKILL_GATES = {
   generate_prototype: { any: ['prd-prototype'], label: '界面原型' },
   generate_spec: { any: ['prd-assemble'], label: '说明书' },
   run_spec_quality: { any: ['prd-quality'], label: '说明书质检' },
-  generate_memory_doc: { any: ['prd-analysis', 'pmdesk-baseline', 'prd-design-spec'], label: '项目记忆' },
+  generate_memory_doc: { any: ['prd-profile', 'prd-analysis', 'pmdesk-baseline', 'prd-design-spec'], label: '项目记忆' },
 }
 
 /** Skills whose bundle SKILL.md is the single source written over the pack copy. */
@@ -650,9 +650,9 @@ export function apply(ctx) {
             applicationId: args.applicationId || null,
           })
           return Object.assign({}, snapshot, {
-            hint: '项目记忆：项目画像、产品基线、设计规范。应用级只有产品基线与设计规范，'
-              + '传 applicationId 读取；未单独生成时 resolvedFrom=project、fallback=true，表示当前读到的是项目级兜底稿。'
-              + '分析、原型、说明书都应先读它们；status=stale 表示依据已更新，可提示用户重新整理。',
+            hint: '项目记忆：项目画像（prd-profile 收集基本信息/干系人/应用范围）、产品基线（项目级=全项目系统索引：版本状态/简介/关联系统/架构图；产品级=已实现功能清单与集成关系，每条事实带来源出处）、设计规范（按端类型分区）。'
+              + '产品级传 applicationId 读取，只有产品基线与设计规范；未单独生成时 resolvedFrom=project、fallback=true，表示当前读到的是项目级兜底稿。'
+              + '需求分析与迭代管理都应先读它们；status=stale 表示依据已更新，可提示用户重新整理。',
           })
         }
         if (args.kind === 'applications') {
