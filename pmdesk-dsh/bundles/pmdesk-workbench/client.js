@@ -3996,7 +3996,7 @@ window.__ModuleLoader__.load({
           h(Field, { key: 'e', label: '企业范围' }, h('input', { value: draft.enterprise, onChange: set('enterprise'), style: Object.assign({ width: '100%' }, inputCss) })),
           h(Field, { key: 'd', label: '涉及部门（逗号分隔）' }, h('input', { value: draft.departments, onChange: set('departments'), style: Object.assign({ width: '100%' }, inputCss) })),
           h('div', { key: 'app-hint', style: { fontSize: 11, color: C.sub, marginBottom: T.space.md } },
-            '应用信息不在创建时填写：创建后到「设置 → 应用管理」补充类型与说明；需求分析里明确提出新应用时会自动登记（名称必填，其余字段后续可编辑）。'),
+            '产品信息不在创建时填写：创建后到「设置 → 项目记忆」补充类型与简介；需求分析里明确提出新应用时会自动登记（名称必填，其余字段后续可编辑）。'),
           h(Field, { key: 'w', label: '工作区（留空则用默认目录）' }, h('div', { style: { display: 'flex', gap: 6 } }, [
             h('input', {
               key: 'i',
@@ -4589,7 +4589,7 @@ window.__ModuleLoader__.load({
           ? h('div', { key: 'files', style: Object.assign({}, rowCss, { gap: 6 }) },
               uploads.slice(0, 12).map((item) => h(Chip, { key: item.relPath, tone: C.brand }, item.name))
                 .concat(uploads.length > 12 ? [h('span', { key: 'more', style: { fontSize: T.font.meta, color: C.sub } }, '等 ' + uploads.length + ' 份材料')] : []))
-          : h('div', { key: 'nofiles', style: { fontSize: T.font.small, color: C.sub } }, '还没有上传材料：可在应用管理上传功能清单、操作手册，或在需求中生成文档。'),
+          : h('div', { key: 'nofiles', style: { fontSize: T.font.small, color: C.sub } }, '还没有上传材料：可在「设置 → 项目记忆」上传功能清单、操作手册或需求规格说明书。'),
         pending ? h('div', { key: 'pending', style: Object.assign({}, card, { padding: 10, border: '1px solid ' + C.border2, background: C.bg }) }, [
           h('div', { key: 'h', style: Object.assign({}, rowCss, { justifyContent: 'space-between' }) }, [
             h('span', { key: 't', style: { fontSize: T.font.small, fontWeight: 600 } }, '待确认草稿' + (pending.name ? '：' + pending.name : '')),
@@ -4723,7 +4723,10 @@ window.__ModuleLoader__.load({
       function row(item) {
         const stamp = item.stale ? ' · 待更新' : ''
         return h('tr', { key: item.kind + ':' + item.id }, [
-          h('td', { key: 'k', style: td }, h(Chip, { tone: C.idle }, item.kindLabel || item.kind)),
+          h('td', { key: 'k', style: td }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
+            h(Chip, { key: 'c', tone: C.idle }, item.kindLabel || item.kind),
+            item.doc ? h(Chip, { key: 'd', tone: C.brand }, '上传') : null,
+          ])),
           h('td', { key: 't', style: Object.assign({}, td, { minWidth: 220 }) }, [
             h('div', { key: 'n', style: { fontWeight: 500 } }, item.title || '未命名产物'),
             item.doc ? h('div', { key: 's', style: muted }, (item.doc.applicationName || '全局') + ' · ' + item.doc.sectionLabel + (item.doc.previewable ? '' : ' · 不可预览')) : null,
@@ -4790,7 +4793,7 @@ window.__ModuleLoader__.load({
         ]),
         error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError('') }) : null,
         !list.data ? h(Spinner, { key: 'l' }) : items.length === 0
-          ? h(Empty, { key: 'empty', text: hasFilters ? '没有匹配的产物，可清空筛选后重试。' : '暂无产物：生成需求文档或在应用管理中上传文档后会出现在这里。' })
+          ? h(Empty, { key: 'empty', text: hasFilters ? '没有匹配的产物，可清空筛选后重试。' : '暂无产物：生成需求文档或在项目记忆中上传文档后会出现在这里。' })
           : h('div', { key: 'table' }, [
               h('div', { key: 'wrap', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) },
                 h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
@@ -5130,7 +5133,7 @@ window.__ModuleLoader__.load({
             },
           })
           const synced = result.profile && result.profile.synced ? result.profile.synced : []
-          setNotice(synced.length ? '已保存，并在应用管理中新增 ' + synced.map((item) => item.name).join('、') : '已保存。')
+          setNotice(synced.length ? '已保存，并在项目记忆中自动登记 ' + synced.map((item) => item.name).join('、') : '已保存。')
           profile.reload()
           if (onSaved) onSaved()
         } catch (err) {
@@ -5181,7 +5184,7 @@ window.__ModuleLoader__.load({
           field('modules', '模块（多个用逗号分隔）'),
           field('excluded', '不纳入范围（多个用逗号分隔）'),
           field('systemNotes', '范围说明', true),
-        ], '新增的平台与应用保存后自动登记到应用管理，并建立对应的产品基线与设计规范目录。'),
+        ], '新增的平台与应用保存后自动登记到项目记忆，并建立对应的产品基线与设计规范目录。'),
         group('enterprise', '企业范围', [
           h('label', { key: 'mode', style: { display: 'block', marginBottom: T.space.md } }, [
             h('span', { key: 'l', style: label }, '建设模式'),
@@ -5277,33 +5280,62 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Product baseline and design spec files for one scope (an application, or
-     * the project-level global scope). Preview always leaves the page: the DSH
-     * sidebar first, then a preview provider, then a download/new tab.
+     * 设置 → 项目记忆：项目记忆（项目画像/产品基线/设计规范）与产品记忆
+     * （各产品的产品基线与设计规范）。记忆本体是工作区里的 Markdown，由技能
+     * 生成提案、用户确认后落库；用户上传的原始材料一律进知识库，不在本页展示。
      */
-    const DOC_SECTION_LABELS = { baseline: '产品基线', design: '设计规范', functions: '功能清单', manual: '操作手册' }
+    const MEMORY_CONTRACTS = {
+      profile: {
+        project: '项目基本信息、干系人信息与应用范围信息，由 prd-profile 技能持续收集更新。',
+        skill: 'prd-profile',
+      },
+      baseline: {
+        project: '全项目系统索引：每个应用、中心、平台的版本状态（规划中/实现中/已实现）、简介、关联系统与整体架构图。',
+        product: '该产品已实现的功能清单与集成关系，每条事实标注来源出处（功能清单、操作手册、需求规格说明书）。',
+        skill: 'pmdesk-baseline',
+      },
+      'design-spec': {
+        project: '全项目通用设计规范，覆盖各端类型；可提供设计规范文档或链接作为来源。',
+        product: '该产品的设计规范，按端类型分区（iOS、安卓、小程序、PC web端、PC 客户端、SDK、H5）；可提供设计规范文档、链接或截图作为来源。',
+        skill: 'prd-design-spec',
+      },
+    }
+    const UPLOAD_ACCEPT = '.md,.markdown,.txt,.html,.htm,.json,.csv,.doc,.pdf,.docx,.xlsx,.png,.jpg,.jpeg,.gif,.webp'
 
-    function DocsPanel({ projectId, applicationId }) {
+    /** 一类记忆的卡片组：状态、契约说明与来源补充入口；查看始终走独立预览页。 */
+    function MemoryPanel({ projectId, applicationId }) {
       const query = applicationId ? '?applicationId=' + encodeURIComponent(applicationId) : ''
-      const data = useApi(projectId ? '/projects/' + projectId + '/docs' + query : '')
+      const data = useApi(projectId ? '/projects/' + projectId + '/memory' + query : '')
       const [busy, setBusy] = useState('')
       const [notice, setNotice] = useState(null)
-      const sections = (data.data && data.data.sections) || {}
-      async function open(item) {
-        setBusy(item.relPath)
-        const path = '/previews/doc?projectId=' + encodeURIComponent(projectId)
-          + '&path=' + encodeURIComponent(item.relPath)
-          + (applicationId ? '&applicationId=' + encodeURIComponent(applicationId) : '')
-        const opened = openPreview(path)
-        setNotice(opened
-          ? { text: '已在新页面打开：' + item.name, tone: 'ok' }
-          : { text: '无法打开预览：宿主未提供 HTTP 地址或浏览器拦截了新窗口', tone: 'error' })
-        setBusy('')
+      const [linkDoc, setLinkDoc] = useState(null)
+      const [linkDraft, setLinkDraft] = useState('')
+      const docs = (data.data && data.data.memory) || []
+      const toneOf = (status) => (status === 'active' ? C.ok : status === 'stale' ? C.warn : C.idle)
+      const labelOf = (status) => (status === 'active' ? '当前' : status === 'stale' ? '待更新' : '未生成')
+
+      async function refreshMemory() {
+        setBusy('refresh')
+        setNotice(null)
+        try {
+          const res = await api('/projects/' + projectId + '/memory/refresh', {
+            method: 'POST',
+            body: applicationId ? { applicationId } : {},
+          })
+          await api('/session/project/say', { method: 'POST', body: { projectId, text: res.prompt } })
+          setNotice({ text: '已在项目会话中发起整理；助手生成提案后需在工作台确认，确认后才写入文件。', tone: 'ok' })
+          data.reload()
+        } catch (error) {
+          setNotice({ text: error.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
       }
+
       function pickUpload(kind) {
         const input = document.createElement('input')
         input.type = 'file'
-        input.accept = '.md,.markdown,.txt,.html,.htm,.json,.csv,.docx,.xlsx,.png,.jpg,.jpeg,.gif,.webp'
+        input.accept = UPLOAD_ACCEPT
         input.onchange = async () => {
           const file = input.files && input.files[0]
           if (!file) return
@@ -5318,8 +5350,7 @@ window.__ModuleLoader__.load({
             const body = { section: kind, name: file.name, contentBase64: btoa(binary) }
             if (applicationId) body.applicationId = applicationId
             const result = await api('/projects/' + projectId + '/docs/upload', { method: 'POST', body })
-            setNotice({ text: '已上传 ' + result.doc.name + (result.doc.backup ? '，旧版本已备份' : ''), tone: 'ok' })
-            data.reload()
+            setNotice({ text: '已上传到知识库：' + result.doc.name, tone: 'ok' })
           } catch (error) {
             setNotice({ text: error.message, tone: 'error' })
           } finally {
@@ -5328,161 +5359,179 @@ window.__ModuleLoader__.load({
         }
         input.click()
       }
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
-        notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
-        ['baseline', 'design', 'functions', 'manual'].map((kind) => {
-          const info = sections[kind]
-          const title = DOC_SECTION_LABELS[kind]
-          return h(Section, { key: kind, title: title + '（' + (info ? info.items.length : 0) + '）' }, [
-            h('div', { key: 'bar', style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 } }, [
-              h('div', { key: 'hint', style: { flex: 1, fontSize: 12, color: C.sub } },
-                '文件存放在 ' + (info ? info.folder : title) + '/ 目录；可由技能生成，也可直接上传（≤50 MB，md/txt/html/json/csv/docx/xlsx/png/jpg/jpeg/gif/webp）。'),
-              h(Btn, { key: 'u', small: true, busy: busy === 'upload-' + kind, onClick: () => pickUpload(kind) }, '上传'),
-            ]),
-            !info || !info.items.length
-              ? h('div', { key: 'e', style: { fontSize: 12, color: C.sub } },
-                  applicationId ? '该应用还没有文件；产品基线与设计规范缺失时需求分析回落到全局文档。' : '还没有全局文件。')
-              : info.items.map((item) => h('div', { key: item.relPath, style: Object.assign({}, card, { padding: 10, marginBottom: 8 }) }, [
-                  h('div', { key: 'r', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
-                    h('code', { key: 'p', style: { fontSize: 11, color: C.sub } }, item.relPath),
-                    item.readable === false ? h('span', { key: 'nt', style: { fontSize: 10, color: C.sub, border: '1px solid ' + C.border, borderRadius: 999, padding: '0 6px' } }, ['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(String(item.ext || '').replace('.', '')) ? '图片' : '非文本') : null,
-                    h('span', { key: 'sp', style: { flex: 1 } }),
-                    h('span', { key: 's', style: { fontSize: 11, color: C.sub } }, Math.max(1, Math.round(item.bytes / 1024)) + ' KB · ' + String(item.updatedAt).slice(0, 10)),
-                    h(Btn, { key: 'v', small: true, busy: busy === item.relPath, onClick: () => open(item) }, '预览'),
-                  ]),
-                ])),
-          ])
-        }),
-      ])
-    }
 
-    /** 设置 → 应用管理 · 项目记忆：三类文档的版本、状态与查看/整理入口。 */
-    function MemoryPanel({ projectId }) {
-      const [scope, setScope] = useState('project')
-      const appsData = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
-      const applications = (appsData.data && appsData.data.applications) || []
-      const scopeQuery = scope === 'project' ? '' : '?applicationId=' + encodeURIComponent(scope)
-      const data = useApi(projectId ? '/projects/' + projectId + '/memory' + scopeQuery : '')
-      const [busy, setBusy] = useState('')
-      const [notice, setNotice] = useState(null)
-      const docs = (data.data && data.data.memory) || []
-      const toneOf = (status) => (status === 'active' ? C.ok : status === 'stale' ? C.warn : C.idle)
-      const labelOf = (status) => (status === 'active' ? '当前' : status === 'stale' ? '待更新' : '未生成')
-      async function refreshMemory() {
-        setBusy('refresh')
-        setNotice(null)
+      async function saveLink() {
+        const url = String(linkDraft || '').trim()
+        if (!url) { setNotice({ text: '链接不能为空。', tone: 'error' }); return }
+        setBusy('link')
         try {
-          const res = await api('/projects/' + projectId + '/memory/refresh', {
+          await api('/projects/' + projectId + '/doc-links', {
             method: 'POST',
-            body: scope === 'project' ? {} : { applicationId: scope },
+            body: { url, applicationId: applicationId || null },
           })
-          await api('/session/project/say', { method: 'POST', body: { projectId, text: res.prompt } })
-          setNotice({ text: '已在项目会话中发起整理；助手生成提案后需在工作台确认，确认后才写入文件。', tone: 'ok' })
-          data.reload()
+          setNotice({ text: '已登记设计规范来源链接，整理时供技能读取。', tone: 'ok' })
+          setLinkDoc(null)
+          setLinkDraft('')
         } catch (error) {
           setNotice({ text: error.message, tone: 'error' })
         } finally {
           setBusy('')
         }
       }
+
+      function sourceActions(doc) {
+        const actions = []
+        if (doc.kind === 'baseline' && applicationId) {
+          actions.push({ key: 'functions', label: '上传功能清单' })
+          actions.push({ key: 'manual', label: '上传操作手册' })
+          actions.push({ key: 'spec', label: '上传需求规格说明书' })
+        }
+        if (doc.kind === 'design-spec') {
+          actions.push({ key: 'design', label: '上传设计文档/截图' })
+          actions.push({ key: 'link', label: '登记链接' })
+        }
+        return actions
+      }
+
       const viewUrl = (kind) => '/previews/memory?projectId=' + encodeURIComponent(projectId)
         + '&kind=' + encodeURIComponent(kind)
-        + (scope === 'project' ? '' : '&applicationId=' + encodeURIComponent(scope))
-      return h('div', { style: card }, [
-        h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
-          h('strong', { key: 't', style: { fontSize: T.font.sub } }, '项目记忆'),
-          h('select', {
-            key: 'scope', value: scope,
-            onChange: (event) => { setScope(event.target.value); setNotice(null) },
-            style: { padding: '4px 8px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 12 },
-          }, [h('option', { key: 'project', value: 'project' }, '项目级')]
-            .concat(applications.map((app) => h('option', { key: app.id, value: app.id }, '应用 · ' + app.name)))),
-          h('span', { key: 's', style: { flex: 1, fontSize: T.font.meta, color: C.sub } },
-            scope === 'project'
-              ? '项目画像 · 产品基线 · 设计规范，分析时由助手按索引读取'
-              : '应用级产品基线与设计规范；未单独生成时沿用项目级兜底，分析时优先读取'),
-          h(Btn, { key: 'r', small: true, busy: busy === 'refresh', onClick: refreshMemory }, '立即整理'),
-        ]),
+        + (applicationId ? '&applicationId=' + encodeURIComponent(applicationId) : '')
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
         notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
         data.error ? h(Notice, { key: 'e', text: data.error, tone: 'error' }) : null,
-        h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 } },
-          docs.map((doc) => h('div', {
-            key: doc.kind,
-            style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', border: '1px solid ' + C.border, borderRadius: T.radius.box },
-          }, [
-            h('span', { key: 'k', style: { width: 76, fontSize: 12, color: C.text } }, doc.label),
-            h(Chip, { key: 'st', tone: toneOf(doc.status) }, labelOf(doc.status)),
-            doc.fallback ? h(Chip, { key: 'fb', tone: C.warn }, '沿用项目级兜底') : null,
-            h('span', { key: 'v', style: { fontSize: 11, color: C.sub } },
-              doc.version ? 'V' + doc.version + (doc.confirmedAt ? ' · ' + String(doc.confirmedAt).slice(0, 10) : '') : '尚未生成'),
-            h('span', { key: 'sp', style: { flex: 1 } }),
-            doc.status !== 'missing' && doc.relPath
-              ? h(Btn, {
-                  key: 'view', small: true,
-                  onClick: () => openPreview(viewUrl(doc.kind)),
-                }, '查看')
-              : null,
-          ]))),
+        h('div', { key: 'head', style: Object.assign({}, card, { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }) }, [
+          h('strong', { key: 't', style: { fontSize: T.font.sub } }, applicationId ? '产品记忆' : '项目记忆'),
+          h('span', { key: 's', style: { flex: 1, fontSize: T.font.meta, color: C.sub } },
+            applicationId
+              ? '产品基线 · 设计规范；未单独生成时沿用项目级兜底，分析时优先读取产品记忆。'
+              : '项目画像 · 产品基线 · 设计规范，需求分析与迭代管理时由助手按索引读取。'),
+          h(Btn, { key: 'r', small: true, busy: busy === 'refresh', onClick: refreshMemory }, '立即整理'),
+        ]),
+        h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: T.space.md } },
+          docs.map((doc) => {
+            const contract = MEMORY_CONTRACTS[doc.kind] || {}
+            const desc = applicationId ? (contract.product || '') : (contract.project || '')
+            const actions = sourceActions(doc)
+            return h('div', { key: doc.kind, style: Object.assign({}, card, { padding: '10px 12px' }) }, [
+              h('div', { key: 'r1', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
+                h('span', { key: 'k', style: { width: 76, fontSize: 12, color: C.text } }, doc.label),
+                h(Chip, { key: 'st', tone: toneOf(doc.status) }, labelOf(doc.status)),
+                doc.fallback ? h(Chip, { key: 'fb', tone: C.warn }, '沿用项目级兜底') : null,
+                h('span', { key: 'v', style: { fontSize: 11, color: C.sub } },
+                  doc.version ? 'V' + doc.version + (doc.confirmedAt ? ' · ' + String(doc.confirmedAt).slice(0, 10) : '') : '尚未生成'),
+                h('span', { key: 'sp', style: { flex: 1 } }),
+                doc.status !== 'missing' && doc.relPath
+                  ? h(Btn, { key: 'view', small: true, onClick: () => openPreview(viewUrl(doc.kind)) }, '查看')
+                  : null,
+              ]),
+              h('div', { key: 'd', style: { fontSize: 12, color: C.sub, marginTop: 6, lineHeight: 1.6 } }, desc),
+              actions.length
+                ? h('div', { key: 'src', style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 8 } }, [
+                    h('span', { key: 'hint', style: { fontSize: 11, color: C.sub } },
+                      '补充来源（上传材料存入知识库，整理时由 ' + contract.skill + ' 技能读取）：'),
+                    actions.map((action) => action.key === 'link'
+                      ? h(Btn, { key: action.key, small: true, busy: busy === 'link', onClick: () => { setLinkDoc(doc.kind); setLinkDraft('') } }, action.label)
+                      : h(Btn, { key: action.key, small: true, busy: busy === 'upload-' + action.key, onClick: () => pickUpload(action.key) }, action.label)),
+                  ])
+                : null,
+              linkDoc === doc.kind
+                ? h('div', { key: 'lk', style: { display: 'flex', gap: 6, marginTop: 8, alignItems: 'center' } }, [
+                    h('input', {
+                      key: 'i', value: linkDraft, placeholder: 'https:// 设计规范文档或页面地址',
+                      onChange: (event) => setLinkDraft(event.target.value),
+                      style: { flex: 1, padding: '6px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 12 },
+                    }),
+                    h(Btn, { key: 's', small: true, tone: 'primary', busy: busy === 'link', onClick: saveLink }, '保存'),
+                    h(Btn, { key: 'c', small: true, onClick: () => setLinkDoc(null) }, '取消'),
+                  ])
+                : null,
+            ])
+          })),
       ])
     }
 
-    /** 设置 → 应用管理：应用清单 + 全局条目，右侧切换查看该范围的两类文档。 */
-    function ApplicationsPanel({ projectId }) {
-      const list = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
-      const [selected, setSelected] = useState('global')
+    /** 新建产品弹框：产品名称、类型、简介。 */
+    function NewProductModal({ projectId, typeOptions, onClose, onCreated }) {
       const [draft, setDraft] = useState({ name: '', type: '', description: '' })
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState(null)
+      const fieldStyle = { width: '100%', padding: '7px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 13, marginBottom: 10, boxSizing: 'border-box' }
+      async function create() {
+        const clean = String(draft.name || '').trim()
+        if (!clean) { setError('产品名称不能为空。'); return }
+        setBusy('create')
+        setError(null)
+        try {
+          const created = await api('/projects/' + projectId + '/applications', {
+            method: 'POST',
+            body: { name: clean, type: draft.type, description: draft.description },
+          })
+          onCreated(created.application)
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      return h(Modal, {
+        title: '新建产品',
+        onClose,
+        footer: h(Btn, { key: 'c', small: true, tone: 'primary', busy: busy === 'create', onClick: create }, '创建'),
+      }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error' }) : null,
+        h('label', { key: 'ln', style: { display: 'block', fontSize: 12, color: C.sub, marginBottom: 4 } }, '产品名称 *（编号自动分配）'),
+        h('input', {
+          key: 'n', value: draft.name, placeholder: '例如：收银对账中心',
+          onChange: (event) => setDraft((prev) => ({ ...prev, name: event.target.value })),
+          style: fieldStyle,
+        }),
+        h('label', { key: 'lt', style: { display: 'block', fontSize: 12, color: C.sub, marginBottom: 4 } }, '类型'),
+        h('select', {
+          key: 't', value: draft.type,
+          onChange: (event) => setDraft((prev) => ({ ...prev, type: event.target.value })),
+          style: fieldStyle,
+        }, [h('option', { key: '', value: '' }, '类型（可选）')]
+          .concat(typeOptions.map((item) => h('option', { key: item.value, value: item.value }, item.label)))),
+        h('label', { key: 'ld', style: { display: 'block', fontSize: 12, color: C.sub, marginBottom: 4 } }, '简介'),
+        h('textarea', {
+          key: 'd', rows: 3, value: draft.description, placeholder: '一句话说明这个产品做什么',
+          onChange: (event) => setDraft((prev) => ({ ...prev, description: event.target.value })),
+          style: Object.assign({ resize: 'vertical', marginBottom: 0 }, fieldStyle),
+        }),
+      ])
+    }
+
+    /** 设置 → 项目记忆：项目记忆区 + 产品记忆区（产品清单与详情）。 */
+    function ProjectMemoryPanel({ projectId }) {
+      const list = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
+      const [selected, setSelected] = useState('')
+      const [showNew, setShowNew] = useState(false)
       const [edit, setEdit] = useState(null)
       const [busy, setBusy] = useState('')
       const [notice, setNotice] = useState(null)
       const canManage = actRole === 'pm' || actRole === 'admin'
       const applications = (list.data && list.data.applications) || []
       const typeOptions = (list.data && list.data.types) || []
-      const globalEntry = list.data && list.data.global
-      const current = selected === 'global' ? null : applications.find((item) => item.id === selected) || null
+      const current = applications.find((item) => item.id === selected) || null
       const typeLabel = (value) => (typeOptions.find((item) => item.value === value) || {}).label || '未设置类型'
+      const fieldStyle = { width: '100%', padding: '7px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 13, boxSizing: 'border-box' }
 
-      function selectRow(key) {
-        setSelected(key)
-        const app = applications.find((item) => item.id === key) || null
-        setEdit(app ? { name: app.name, type: app.type || '', description: app.description || '' } : null)
-      }
-
-      async function create() {
-        const clean = String(draft.name || '').trim()
-        if (!clean) { setNotice({ text: '应用名称不能为空。', tone: 'error' }); return }
-        setBusy('create')
-        try {
-          const created = await api('/projects/' + projectId + '/applications', {
-            method: 'POST',
-            body: { name: clean, type: draft.type, description: draft.description },
-          })
-          setDraft({ name: '', type: '', description: '' })
-          setSelected(created.application.id)
-          setEdit({
-            name: created.application.name,
-            type: created.application.type || '',
-            description: created.application.description || '',
-          })
-          setNotice({ text: '已创建应用 ' + created.application.code + '，并初始化产品基线与设计规范目录。', tone: 'ok' })
-          list.reload()
-        } catch (error) {
-          setNotice({ text: error.message, tone: 'error' })
-        } finally {
-          setBusy('')
-        }
+      function selectRow(app) {
+        setSelected(app.id)
+        setEdit({ name: app.name, type: app.type || '', description: app.description || '' })
       }
 
       async function saveEdit() {
         if (!current || !edit) return
         const clean = String(edit.name || '').trim()
-        if (!clean) { setNotice({ text: '应用名称不能为空。', tone: 'error' }); return }
+        if (!clean) { setNotice({ text: '产品名称不能为空。', tone: 'error' }); return }
         setBusy('save')
         try {
           await api('/applications/' + current.id, {
             method: 'PATCH',
             body: { name: clean, type: edit.type, description: edit.description },
           })
-          setNotice({ text: '应用信息已保存。', tone: 'ok' })
+          setNotice({ text: '产品信息已保存。', tone: 'ok' })
           list.reload()
         } catch (error) {
           setNotice({ text: error.message, tone: 'error' })
@@ -5495,69 +5544,54 @@ window.__ModuleLoader__.load({
         const docs = entry && entry.docs ? entry.docs[kind] : null
         return docs ? docs.count + ' 个文件' + (docs.lastUpdated ? ' · ' + String(docs.lastUpdated).slice(0, 10) : '') : '—'
       }
-      const fieldStyle = { width: '100%', padding: '7px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 13 }
-      const rows = [{ key: 'global', title: '全局', sub: '项目级兜底文档', docs: globalEntry && globalEntry.docs }]
-        .concat(applications.map((app) => ({
-          key: app.id,
-          title: app.name,
-          sub: app.code + (app.typeLabel ? ' · ' + app.typeLabel : '') + (app.status === 'disabled' ? ' · 已停用' : ''),
-          docs: app.docs,
-        })))
+
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
         notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
-        h(MemoryPanel, { key: 'memory', projectId }),
-        canManage
-          ? h('div', { key: 'new', style: Object.assign({}, card, { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }) }, [
-              h('input', {
-                key: 'name', value: draft.name, placeholder: '新应用名称 *（编号自动分配）',
-                onChange: (event) => setDraft((prev) => ({ ...prev, name: event.target.value })),
-                style: Object.assign({ flex: '1 1 200px' }, fieldStyle),
-              }),
-              h('select', {
-                key: 'type', value: draft.type,
-                onChange: (event) => setDraft((prev) => ({ ...prev, type: event.target.value })),
-                style: Object.assign({ flex: '0 0 150px' }, fieldStyle),
-              }, [h('option', { key: '', value: '' }, '类型（可选）')]
-                .concat(typeOptions.map((item) => h('option', { key: item.value, value: item.value }, item.label)))),
-              h('input', {
-                key: 'desc', value: draft.description, placeholder: '应用说明（可选）',
-                onChange: (event) => setDraft((prev) => ({ ...prev, description: event.target.value })),
-                style: Object.assign({ flex: '1 1 220px' }, fieldStyle),
-              }),
-              h(Btn, { key: 'add', busy: busy === 'create', onClick: create }, '新建应用'),
-            ])
-          : null,
-        h('div', { key: 'body', style: { display: 'grid', gridTemplateColumns: '260px minmax(0, 1fr)', gap: T.space.md } }, [
-          h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-            rows.map((row) => h('div', {
-              key: row.key,
-              onClick: () => selectRow(row.key),
-              style: Object.assign({}, card, {
-                padding: '10px 12px', cursor: 'pointer',
-                borderColor: selected === row.key ? C.brand : C.border,
-              }),
-            }, [
-              h('div', { key: 't', style: { fontSize: 13, fontWeight: 600, color: C.text } }, row.title),
-              h('div', { key: 's', style: { fontSize: 11, color: C.sub, margin: '2px 0 4px' } }, row.sub),
-              h('div', { key: 'd', style: { fontSize: 11, color: C.sub } }, '基线 ' + summary(row, 'baseline')),
-              h('div', { key: 'g', style: { fontSize: 11, color: C.sub } }, '规范 ' + summary(row, 'design')),
-            ]))),
-          !applications.length && selected !== 'global'
-            ? h(Empty, { key: 'e', text: '还没有应用。登记应用后，需求可关联应用专属的产品基线与设计规范。' })
-            : h('div', { key: 'docs', style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
-                current
-                  ? h('div', { key: 'info', style: Object.assign({}, card) }, [
+        h('div', { key: 'intro', style: Object.assign({}, card) }, [
+          h('div', { key: 't', style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } }, [
+            h('strong', { key: 'n', style: { fontSize: T.font.sub } }, '项目记忆'),
+            h('span', { key: 'd', style: { fontSize: T.font.meta, color: C.sub } }, '为需求分析与迭代管理提供必要记忆'),
+          ]),
+          h('div', { key: 'h', style: { fontSize: T.font.meta, color: C.sub, marginTop: 6, lineHeight: 1.6 } },
+            '项目记忆由项目画像、产品基线与设计规范构成，每个产品的产品基线与设计规范构成产品记忆。记忆由技能生成提案，确认后才保存为正式版本；正文以 Markdown 存放在工作区，可在本页直接预览。'),
+        ]),
+        h(MemoryPanel, { key: 'project-memory', projectId, applicationId: null }),
+        h('div', { key: 'pm-head', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
+          h('strong', { key: 't', style: { fontSize: T.font.sub } }, '产品记忆'),
+          h('span', { key: 's', style: { flex: 1, fontSize: T.font.meta, color: C.sub } }, '选择产品查看其产品基线与设计规范；上传的材料统一存放到知识库。'),
+          canManage ? h(Btn, { key: 'n', small: true, tone: 'primary', onClick: () => setShowNew(true) }, '新建产品') : null,
+        ]),
+        applications.length
+          ? h('div', { key: 'body', style: { display: 'grid', gridTemplateColumns: '260px minmax(0, 1fr)', gap: T.space.md } }, [
+              h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                applications.map((app) => h('div', {
+                  key: app.id,
+                  onClick: () => selectRow(app),
+                  style: Object.assign({}, card, {
+                    padding: '10px 12px', cursor: 'pointer',
+                    borderColor: selected === app.id ? C.brand : C.border,
+                  }),
+                }, [
+                  h('div', { key: 't', style: { fontSize: 13, fontWeight: 600, color: C.text } }, app.name),
+                  h('div', { key: 's', style: { fontSize: 11, color: C.sub, margin: '2px 0 4px' } },
+                    app.code + (app.typeLabel ? ' · ' + app.typeLabel : '') + (app.status === 'disabled' ? ' · 已停用' : '')),
+                  h('div', { key: 'd', style: { fontSize: 11, color: C.sub } }, '基线 ' + summary(app, 'baseline')),
+                  h('div', { key: 'g', style: { fontSize: 11, color: C.sub } }, '规范 ' + summary(app, 'design')),
+                ]))),
+              current
+                ? h('div', { key: 'detail', style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
+                    h('div', { key: 'info', style: Object.assign({}, card) }, [
                       h('div', { key: 'head', style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } }, [
                         h('strong', { key: 'n', style: { fontSize: T.font.sub } }, current.name),
                         h('span', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, current.code),
                         h(Chip, { key: 't', tone: C.idle }, typeLabel(current.type)),
                       ]),
                       h('div', { key: 'd', style: { fontSize: 12, color: C.sub, marginTop: 6, whiteSpace: 'pre-wrap' } },
-                        current.description || '暂无应用说明。'),
+                        current.description || '暂无产品简介。'),
                       canManage && edit
                         ? h('div', { key: 'edit', style: { display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 150px', gap: 8, marginTop: 12 } }, [
                             h('input', {
-                              key: 'en', value: edit.name, placeholder: '应用名称 *',
+                              key: 'en', value: edit.name, placeholder: '产品名称 *',
                               onChange: (event) => setEdit((prev) => ({ ...prev, name: event.target.value })),
                               style: fieldStyle,
                             }),
@@ -5568,20 +5602,34 @@ window.__ModuleLoader__.load({
                             }, [h('option', { key: '', value: '' }, '未设置类型')]
                               .concat(typeOptions.map((item) => h('option', { key: item.value, value: item.value }, item.label)))),
                             h('textarea', {
-                              key: 'ed', rows: 2, value: edit.description, placeholder: '应用说明',
+                              key: 'ed', rows: 2, value: edit.description, placeholder: '产品简介',
                               onChange: (event) => setEdit((prev) => ({ ...prev, description: event.target.value })),
                               style: Object.assign({ gridColumn: '1 / -1', resize: 'vertical' }, fieldStyle),
                             }),
                             h('div', { key: 'ea', style: { gridColumn: '1 / -1', display: 'flex', justifyContent: 'flex-end' } },
-                              h(Btn, { small: true, tone: 'primary', busy: busy === 'save', onClick: saveEdit }, '保存应用信息')),
+                              h(Btn, { small: true, tone: 'primary', busy: busy === 'save', onClick: saveEdit }, '保存产品信息')),
                           ])
                         : null,
-                    ])
-                  : h('div', { key: 'who', style: { fontSize: 12, color: C.sub } },
-                      '全局文档：应用没有专属文档时回落到这里。'),
-                h(DocsPanel, { key: 'panel', projectId, applicationId: current ? current.id : null }),
-              ]),
-        ]),
+                    ]),
+                    h(MemoryPanel, { key: 'memory', projectId, applicationId: current.id }),
+                  ])
+                : h('div', { key: 'pick', style: Object.assign({}, card, { display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 220 }) },
+                    h('div', { key: 'e', style: { textAlign: 'center', fontSize: 12, color: C.sub } },
+                      '从左侧选择一个产品，查看它的产品基线与设计规范。')),
+            ])
+          : h(Empty, { key: 'empty', text: '还没有产品。点击「新建产品」登记第一个产品。' }),
+        showNew
+          ? h(NewProductModal, {
+              key: 'new-modal', projectId, typeOptions, onClose: () => setShowNew(false),
+              onCreated: (app) => {
+                setShowNew(false)
+                setSelected(app.id)
+                setEdit({ name: app.name, type: app.type || '', description: app.description || '' })
+                setNotice({ text: '已创建产品 ' + app.code + '，并初始化产品基线与设计规范目录。', tone: 'ok' })
+                list.reload()
+              },
+            })
+          : null,
       ])
     }
 
@@ -5664,7 +5712,7 @@ window.__ModuleLoader__.load({
       const tabs = [
         { key: 'project', label: '项目信息' },
         { key: 'people', label: '人员与角色' },
-        { key: 'apps', label: '应用管理' },
+        { key: 'apps', label: '项目记忆' },
         { key: 'skills', label: '技能管理' },
         { key: 'model', label: '模型与凭据' },
         { key: 'audit', label: '审计' },
@@ -5673,7 +5721,7 @@ window.__ModuleLoader__.load({
       const panel = tab === 'project'
         ? h(ProjectInfoPanel, { key: 'p', projectId, onSaved: onRefresh })
         : tab === 'apps'
-          ? h(ApplicationsPanel, { key: 'apps', projectId })
+          ? h(ProjectMemoryPanel, { key: 'apps', projectId })
         : tab === 'skills'
           ? h(SkillsPanel, { key: 's', projectId })
           : tab === 'about'
