@@ -17,7 +17,7 @@ export const PROJECT_KINDS = [
   { value: 'subproject', label: '子项目' },
 ]
 
-export const WORKSPACE_DIRS = ['requirements', '项目画像', '产品基线', '设计规范']
+export const WORKSPACE_DIRS = ['requirements', '项目画像', '产品基线', '设计规范', '应用管理']
 
 export const PROJECT_TYPES = [
   { value: 'product', label: '产品项目' },

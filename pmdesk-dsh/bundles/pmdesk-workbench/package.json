@@ -10,6 +10,14 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-client-ui-sidebar-right": "*",
+    "@deepseek-ai/dsh-client-ui-sidebar-documentpreview": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-client-ui-sidebar-right": { "optional": true },
+    "@deepseek-ai/dsh-client-ui-sidebar-documentpreview": { "optional": true }
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

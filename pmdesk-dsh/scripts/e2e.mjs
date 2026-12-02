@@ -18,7 +18,23 @@ import { fileURLToPath } from 'node:url'
 
 const BASE = process.env.PMDESK_BASE || 'http://127.0.0.1:53855/pmdesk/api'
 const ROLE = process.env.PMDESK_ROLE || 'pm'
-const SEED_ZIP = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'seed', 'qoder-prd-skill-pack-v1.3.1.zip')
+const SEED_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'seed')
+const SEED_ZIP = (() => {
+  const version = (name) => (String(name).match(/v(\d+(?:\.\d+)*)\.zip$/) || [])[1] || null
+  const candidates = fs.existsSync(SEED_DIR)
+    ? fs.readdirSync(SEED_DIR).filter((name) => /^qoder-prd-skill-pack-v\d+(?:\.\d+)*\.zip$/.test(name) && version(name))
+    : []
+  candidates.sort((a, b) => {
+    const left = version(a).split('.').map(Number)
+    const right = version(b).split('.').map(Number)
+    for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+      const diff = (left[i] || 0) - (right[i] || 0)
+      if (diff) return diff
+    }
+    return 0
+  })
+  return candidates.length ? path.join(SEED_DIR, candidates[candidates.length - 1]) : path.join(SEED_DIR, 'qoder-prd-skill-pack-v1.4.0.zip')
+})()
 
 let passed = 0
 const failures = []
@@ -157,60 +173,165 @@ const events = await call('GET', `/requirements/${requirementId}/events`)
 const types = (events.body?.events || []).map((event) => event.type)
 record('events record intake, proposal and confirmation', ['intake', 'proposal-apply'].every((type) => types.includes(type)), `types=${types.join(',')}`)
 
-// --- analysis -> prototype -> spec -> review -> change --------------------
-const analysisAction = await call('POST', `/requirements/${requirementId}/actions`, {
+// --- stage skill gate ------------------------------------------------------
+// Artifact stages may only run inside the requirement session via the agent;
+// the page path must be refused with a coded 409 instead of writing rows.
+const gatedAnalysis = await call('POST', `/requirements/${requirementId}/actions`, {
   action: 'generate_analysis',
-  payload: { analysis: { description: '批量导入客户资料', flows: ['录入', '校验', '导入'], functions: [{ name: '导入客户资料' }], integration: ['CRM'], acceptance: ['一次导入 500 条'] } },
+  payload: { analysis: { description: '批量导入客户资料', functions: [{ name: '导入客户资料' }] } },
 })
-record('an analysis version is written', analysisAction.status === 200 && analysisAction.body?.proposal?.status === 'applied', `status=${text(analysisAction.body?.proposal?.status ?? analysisAction.body)}`)
-
-const earlySpec = await call('POST', `/requirements/${requirementId}/actions`, { action: 'generate_spec', payload: {} })
-record('the spec needs a confirmed prototype', earlySpec.status === 400 && earlySpec.body?.code === 'PROTOTYPE_UNCONFIRMED', `status=${earlySpec.status} code=${text(earlySpec.body?.code)}`)
-
-await call('POST', `/requirements/${requirementId}/actions`, {
-  action: 'generate_prototype',
-  payload: { pages: [{ name: '列表页', functions: ['导入客户资料'] }, { name: '导入结果页', functions: ['查看失败清单'] }] },
-})
-const goConfirm = await call('POST', `/requirements/${requirementId}/actions`, { action: 'confirm_prototype', payload: {} })
-record('the prototype is confirmed', goConfirm.status === 200 && goConfirm.body?.proposal?.status === 'applied', `status=${text(goConfirm.body?.proposal?.status ?? goConfirm.body)}`)
-
-const spec = await call('POST', `/requirements/${requirementId}/actions`, { action: 'generate_spec', payload: {} })
-record('the spec is assembled from analysis and prototype', spec.status === 200 && spec.body?.proposal?.status === 'applied', `version=${text(spec.body?.result?.version ?? spec.body?.proposal?.status ?? spec.body)}`)
-
-const publish = await call('POST', `/requirements/${requirementId}/actions`, { action: 'publish_spec', payload: {} })
-record('the spec is published', publish.status === 200 && publish.body?.proposal?.status === 'applied', `version=${text(publish.body?.result?.version ?? publish.body?.proposal?.status ?? publish.body)}`)
-
-const review = await call('POST', `/requirements/${requirementId}/actions`, { action: 'start_review', payload: { reviewers: ['评审甲', '评审乙'] } })
-record('a review round starts with two reviewers', review.status === 200 && review.body?.proposal?.status === 'applied', `round=${text(review.body?.result?.round ?? review.body?.proposal?.status ?? review.body)}`)
-
-const detailReview = await call('GET', `/requirements/${requirementId}`)
-record('the requirement is in review', detailReview.body?.requirement?.status === '需求评审中', `status=${detailReview.body?.requirement?.status}`)
 record(
-  'the detail exposes every artifact version',
-  (detailReview.body?.versions || []).length === 1 &&
-    (detailReview.body?.prototypes || [])[0]?.status === 'confirmed' &&
-    (detailReview.body?.specs || [])[0]?.status === 'published' &&
-    (detailReview.body?.reviews || [])[0]?.round === 1,
-  `versions=${(detailReview.body?.versions || []).length} prototypes=${(detailReview.body?.prototypes || []).length} specs=${(detailReview.body?.specs || []).length} reviews=${(detailReview.body?.reviews || []).length}`,
+  'stage analysis is refused on the page path (skill required)',
+  gatedAnalysis.status === 409 && gatedAnalysis.body?.code === 'SKILL_REQUIRED',
+  `status=${gatedAnalysis.status} code=${text(gatedAnalysis.body?.code)}`,
 )
 
-const note = await call('POST', `/requirements/${requirementId}/actions`, {
-  action: 'add_annotation',
-  payload: { section: '功能清单', content: '缺少失败回滚说明', suggestion: { title: '补充回滚说明', detail: '说明回滚策略', expected: '新增一节' } },
-}, 'reviewer')
-record('a reviewer annotation becomes a suggestion', note.status === 200 && Boolean(note.body?.result?.suggestionId), `suggestionId=${text(note.body?.result?.suggestionId ?? note.body)}`)
+for (const [action, payload] of [
+  ['generate_flowchart', { steps: [{ name: '开始' }] }],
+  ['generate_prototype', { pages: [{ name: '列表页', functions: ['导入客户资料'] }] }],
+  ['generate_spec', {}],
+]) {
+  const denied = await call('POST', `/requirements/${requirementId}/actions`, { action, payload })
+  record(
+    `page cannot run ${action} without the session skill`,
+    denied.status === 409 && denied.body?.code === 'SKILL_REQUIRED',
+    `status=${denied.status} code=${text(denied.body?.code)}`,
+  )
+}
 
-const closeSuggestion = await call('POST', `/requirements/${requirementId}/actions`, {
-  action: 'close_suggestion',
-  payload: { suggestionId: note.body?.result?.suggestionId, note: '已补充' },
-})
-record('the suggestion is closed against the published version', closeSuggestion.status === 200 && closeSuggestion.body?.result?.status === '已消除', `status=${text(closeSuggestion.body?.result?.status ?? closeSuggestion.body)}`)
+const grouped = await call('GET', `/requirements/${requirementId}`)
+record('the project workspace is exposed to the preview layer', Boolean(grouped.body?.project?.workspacePath), text(grouped.body?.project?.workspacePath))
+record(
+  'the refused stages left no version, prototype or spec behind',
+  (grouped.body?.versions || []).length === 0 &&
+    (grouped.body?.prototypes || []).length === 0 &&
+    (grouped.body?.specs || []).length === 0,
+  `versions=${(grouped.body?.versions || []).length} prototypes=${(grouped.body?.prototypes || []).length} specs=${(grouped.body?.specs || []).length}`,
+)
 
-const change = await call('POST', `/requirements/${requirementId}/actions`, {
-  action: 'request_change',
-  payload: { reason: '验收口径变化', content: '需要补充集成字段' },
-})
-record('a change is graded from its content', change.status === 200 && change.body?.result?.grade === '重大', `grade=${text(change.body?.result?.grade ?? change.body)}`)
+// --- artifact previews (best effort, needs a session-built requirement) ----
+const candidates = await call('GET', `/projects/${projectId}/requirements?limit=200`)
+let donor = null
+for (const item of candidates.body?.requirements || []) {
+  const detail = await call('GET', `/requirements/${item.id}`)
+  if ((detail.body?.specs || []).length) { donor = detail.body; break }
+}
+
+if (!donor) {
+  console.log('SKIP artifact preview/thumbnail checks — no requirement has a spec yet; run the workbench session once, then re-run')
+} else {
+  const donorId = donor.requirement.id
+  const flow = (donor.flowcharts || [])[0]
+  const proto = (donor.prototypes || [])[0]
+  const spec = (donor.specs || [])[0]
+
+  if (flow) {
+    record('a flowchart exposes a thumbnail url', /\/requirements\/.+\/thumbnail\?kind=flowchart/.test(flow.thumbnailUrl || ''), text(flow.thumbnailUrl))
+    const thumb = await callRaw('GET', String(flow.thumbnailUrl || '').replace(/^\/pmdesk\/api/, ''))
+    record('the flowchart thumbnail renders a png', thumb.status === 200 && thumb.headers.get('content-type') === 'image/png', `status=${thumb.status} type=${thumb.headers.get('content-type')}`)
+  }
+  if (proto) {
+    const pages = proto.pages || []
+    record('prototype pages expose thumbnail urls', pages.length > 0 && pages.every((page) => /kind=prototype/.test(page.thumbnailUrl || '')), `pages=${pages.length}`)
+    if (pages.length) {
+      const thumb = await callRaw('GET', String(pages[0].thumbnailUrl || '').replace(/^\/pmdesk\/api/, ''))
+      record('the prototype thumbnail renders a png', thumb.status === 200 && thumb.headers.get('content-type') === 'image/png', `status=${thumb.status} type=${thumb.headers.get('content-type')}`)
+    }
+  }
+
+  const previewSpec = await call('POST', `/requirements/${donorId}/preview`, { kind: 'spec', id: spec.id })
+  record(
+    'the spec preview file lands in the project workspace for the browser tab',
+    previewSpec.status === 200 && Boolean(previewSpec.body?.preview?.absPath) && fs.existsSync(previewSpec.body.preview.absPath),
+    text(previewSpec.body?.preview?.relPath ?? previewSpec.body?.error),
+  )
+
+  const embed = await callRaw('GET', `/specs/${spec.id}/html?embed=1`)
+  record(
+    'the spec html allows same-origin framing only when embed=1',
+    embed.status === 200 && /frame-ancestors 'self'/.test(embed.headers.get('content-security-policy') || ''),
+    text(embed.headers.get('content-security-policy')),
+  )
+  const plain = await callRaw('GET', `/specs/${spec.id}/html`)
+  record(
+    'the plain spec html stays unframeable',
+    plain.status === 200 && /frame-ancestors 'none'/.test(plain.headers.get('content-security-policy') || ''),
+    text(plain.headers.get('content-security-policy')),
+  )
+
+  const unified = await callRaw('GET', `/previews/artifact/spec/${spec.id}`)
+  record(
+    'the unified preview route serves the spec html',
+    unified.status === 200 && /text\/html/.test(unified.headers.get('content-type') || ''),
+    `status=${unified.status} type=${text(unified.headers.get('content-type'))}`,
+  )
+
+  // --- generate -> quality -> publish -------------------------------------
+  const qualityRun = await call('POST', `/requirements/${donorId}/actions`, {
+    action: 'run_spec_quality',
+    payload: { specId: spec.id },
+    summary: 'e2e 说明书质检',
+  })
+  const quality = qualityRun.body?.result?.quality || null
+  record(
+    'run_spec_quality writes a report with a conclusion',
+    qualityRun.status === 200 && Boolean(qualityRun.body?.result?.reportId) && ['pass', 'blocked'].includes(quality?.conclusion),
+    `status=${qualityRun.status} conclusion=${text(quality?.conclusion)}`,
+  )
+
+  const publishRun = await call('POST', `/requirements/${donorId}/actions`, {
+    action: 'publish_spec',
+    payload: { specId: spec.id },
+    summary: 'e2e 发布说明书',
+  })
+  if (spec.status === 'published') {
+    record(
+      'an already published spec reports without republishing',
+      publishRun.status === 200 && publishRun.body?.result?.alreadyPublished === true,
+      `status=${publishRun.status}`,
+    )
+  } else if (quality && quality.conclusion === 'pass') {
+    record('a spec with a passing report publishes', publishRun.status === 200, `status=${publishRun.status} ${text(publishRun.body?.error ?? '')}`)
+    const html = (await callRaw('GET', `/specs/${spec.id}/html`)).body.toString('utf8')
+    record(
+      'the published spec follows the seven-chapter contract',
+      ['overview', 'flow', 'requirements', 'functions', 'integration', 'appendix-a', 'appendix-b']
+        .every((id) => html.includes(`id="${id}"`)),
+      'appendix-b present',
+    )
+    record(
+      'appendix A carries inline thumbnails or placeholders',
+      /data:image\/(?:png|jpeg|webp);base64,|thumb-missing/.test(html),
+      'thumbnail or placeholder',
+    )
+  } else {
+    record(
+      'a blocked spec refuses publishing with findings',
+      publishRun.status === 409 && publishRun.body?.code === 'SPEC_QUALITY_BLOCKED',
+      `status=${publishRun.status} code=${text(publishRun.body?.code)}`,
+    )
+  }
+
+  const refreshedDetail = await call('GET', `/requirements/${donorId}`)
+  const refreshedSpec = (refreshedDetail.body?.specs || []).find((item) => item.id === spec.id)
+  record(
+    'the requirement detail exposes the latest quality summary',
+    Boolean(refreshedSpec?.quality?.conclusion),
+    text(refreshedSpec?.quality),
+  )
+  const unifiedMissing = await call('GET', '/previews/artifact/spec/SPEC-DOES-NOT-EXIST')
+  record(
+    'a missing artifact preview answers 404 instead of a blank page',
+    unifiedMissing.status === 404 && unifiedMissing.body?.code === 'PREVIEW_NOT_FOUND',
+    `status=${unifiedMissing.status} code=${text(unifiedMissing.body?.code)}`,
+  )
+  const unsupportedKind = await call('GET', '/previews/artifact/nonsense/XYZ')
+  record(
+    'an unsupported preview kind is rejected with a code',
+    unsupportedKind.status === 400 && unsupportedKind.body?.code === 'PREVIEW_UNSUPPORTED',
+    `status=${unsupportedKind.status} code=${text(unsupportedKind.body?.code)}`,
+  )
+}
 
 // --- relations + iteration scheduling ------------------------------------
 const sibling = await call('POST', `/projects/P-DEMO/requirements`, { title: '客户资料导出' })
@@ -340,6 +461,11 @@ record('a planning iteration can be edited', editedIteration.status === 200 && N
 
 const emptyIteration = await call('GET', `/projects/${newProjectId}/iterations/${freshIterationId}`)
 record('iteration detail reports an empty plan', emptyIteration.status === 200 && emptyIteration.body?.plannedDays === 0 && emptyIteration.body?.canRelease === false, `planned=${text(emptyIteration.body?.plannedDays)}`)
+record(
+  'iteration detail reports the spec quality summary',
+  emptyIteration.status === 200 && Boolean(emptyIteration.body?.quality) && emptyIteration.body.quality.ready === false,
+  text(emptyIteration.body?.quality),
+)
 
 const earlyRelease = await call('POST', `/projects/${newProjectId}/iterations/${freshIterationId}/release`)
 record('an empty iteration cannot be released', earlyRelease.status === 409, `status=${earlyRelease.status} ${text(earlyRelease.body?.error ?? '')}`)
@@ -372,47 +498,65 @@ const freshAnalysis = await call('POST', `/requirements/${freshRequirementId}/ac
   action: 'generate_analysis',
   payload: { analysis: { description: '端到端分析', flows: ['录入', '校验'], functions: [{ name: '导入' }], integration: ['CRM'], acceptance: ['可导入'] } },
 })
-record('the new requirement writes an analysis version', freshAnalysis.status === 200 && freshAnalysis.body?.proposal?.status === 'applied', `status=${text(freshAnalysis.body?.proposal?.status ?? freshAnalysis.body)}`)
+record(
+  'the new requirement also refuses page-side analysis (skill required)',
+  freshAnalysis.status === 409 && freshAnalysis.body?.code === 'SKILL_REQUIRED',
+  `status=${freshAnalysis.status} code=${text(freshAnalysis.body?.code)}`,
+)
 
 const freshDeliverables = await call('GET', `/projects/${newProjectId}/deliverables?kind=analysis`)
 const analysisItem = (freshDeliverables.body?.items || []).find((item) => item.kind === 'analysis' && item.requirementId === freshRequirementId)
-record('the analysis appears as a deliverable', freshDeliverables.status === 200 && Boolean(analysisItem), `total=${text(freshDeliverables.body?.total)}`)
 
-const freshSummary = await call('GET', `/projects/${newProjectId}/deliverables/summary`)
-record('the deliverable summary counts analysis', (freshSummary.body?.counts?.analysis || 0) >= 1, `analysis=${text(freshSummary.body?.counts?.analysis)}`)
+if (!analysisItem) {
+  console.log('SKIP deliverable/analysis + output-file checks — the fresh project has no session-built analysis (run the workbench session once, then re-run)')
+} else {
+  record('the analysis appears as a deliverable', freshDeliverables.status === 200 && Boolean(analysisItem), `total=${text(freshDeliverables.body?.total)}`)
 
-const analysisDetail = await call('GET', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}`)
-record('the analysis deliverable previews as JSON', analysisDetail.status === 200 && analysisDetail.body?.preview?.type === 'json', `type=${text(analysisDetail.body?.preview?.type)}`)
+  const freshSummary = await call('GET', `/projects/${newProjectId}/deliverables/summary`)
+  record('the deliverable summary counts analysis', (freshSummary.body?.counts?.analysis || 0) >= 1, `analysis=${text(freshSummary.body?.counts?.analysis)}`)
 
-const analysisExport = await call('POST', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/export`, { format: 'json' })
-record('a deliverable exports to a hashed file', analysisExport.status === 201 && /^[a-f0-9]{64}$/.test(analysisExport.body?.sha256 || ''), `status=${analysisExport.status}`)
+  const analysisDetail = await call('GET', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}`)
+  record('the analysis deliverable previews as JSON', analysisDetail.status === 200 && analysisDetail.body?.preview?.type === 'json', `type=${text(analysisDetail.body?.preview?.type)}`)
 
-const analysisDownload = await callRaw('GET', `/projects/${newProjectId}/exports/${analysisExport.body?.exportId}/download`)
-record('the exported file downloads with a checksum header', analysisDownload.status === 200 && analysisDownload.headers.get('x-checksum-sha256') === analysisExport.body?.sha256, `status=${analysisDownload.status}`)
+  const analysisHtml = await callRaw('GET', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/html`)
+  record(
+    'the analysis deliverable opens as a rendered HTML page in the browser',
+    analysisHtml.status === 200 &&
+      /text\/html/.test(analysisHtml.headers.get('content-type') || '') &&
+      /需求描述/.test(analysisHtml.body.toString('utf8')),
+    `status=${analysisHtml.status} type=${analysisHtml.headers.get('content-type')}`,
+  )
 
-const badFormat = await call('POST', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/export`, { format: 'pdf' })
-record('unsupported export formats are refused', badFormat.status === 400, `status=${badFormat.status}`)
+  const analysisExport = await call('POST', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/export`, { format: 'json' })
+  record('a deliverable exports to a hashed file', analysisExport.status === 201 && /^[a-f0-9]{64}$/.test(analysisExport.body?.sha256 || ''), `status=${analysisExport.status}`)
 
-const guestExport = await call('POST', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/export`, { format: 'json' }, 'guest')
-record('guests cannot export deliverables', guestExport.status === 403, `status=${guestExport.status}`)
+  const analysisDownload = await callRaw('GET', `/projects/${newProjectId}/exports/${analysisExport.body?.exportId}/download`)
+  record('the exported file downloads with a checksum header', analysisDownload.status === 200 && analysisDownload.headers.get('x-checksum-sha256') === analysisExport.body?.sha256, `status=${analysisDownload.status}`)
 
-const syncedOutputs = await call('POST', `/requirements/${freshRequirementId}/outputs/sync`, {})
-const outputRows = syncedOutputs.body?.outputs || []
-record('artifacts are materialized as real files', syncedOutputs.status === 200 && outputRows.length >= 1, `files=${outputRows.length}`)
-const analysisFile = outputRows.find((item) => item.kind === 'analysis')
-record('the analysis markdown lands under the contract directory', Boolean(analysisFile && /^04-analysis\//.test(analysisFile.relPath)), `path=${text(analysisFile?.relPath)}`)
-record('every artifact row carries the workspace path used by the sidebar', outputRows.every((item) => item.relPath && item.absPath), `files=${outputRows.length}`)
-const projectOutputs = await call('GET', `/projects/${newProjectId}/outputs`)
-record('the project lists every artifact file', projectOutputs.status === 200 && (projectOutputs.body?.outputs || []).length >= outputRows.length, `files=${(projectOutputs.body?.outputs || []).length}`)
+  const badFormat = await call('POST', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/export`, { format: 'pdf' })
+  record('unsupported export formats are refused', badFormat.status === 400, `status=${badFormat.status}`)
 
-const readBack = await call('GET', `/outputs/${analysisFile?.id}`)
-record('an artifact file reads back as markdown', readBack.status === 200 && String(readBack.body?.output?.content || '').startsWith('#'), `status=${readBack.status}`)
-const edited = await call('PUT', `/outputs/${analysisFile?.id}`, { content: String(readBack.body?.output?.content || '') + '\n\n- 手工补充：导出仅限本部门\n' })
-record('a markdown artifact saves a human edit', edited.status === 200 && edited.body?.output?.edited === true, `status=${edited.status}`)
-const afterEdit = await call('GET', `/outputs/${analysisFile?.id}`)
-record('the saved edit is what the reader sees', String(afterEdit.body?.output?.content || '').includes('手工补充'), `edited=${afterEdit.body?.output?.edited}`)
-const forbiddenEdit = await call('PUT', `/outputs/${analysisFile?.id}`, { content: '# x' }, 'guest')
-record('guests cannot edit artifacts', forbiddenEdit.status === 403, `status=${forbiddenEdit.status}`)
+  const guestExport = await call('POST', `/projects/${newProjectId}/deliverables/analysis/${analysisItem?.id}/export`, { format: 'json' }, 'guest')
+  record('guests cannot export deliverables', guestExport.status === 403, `status=${guestExport.status}`)
+
+  const syncedOutputs = await call('POST', `/requirements/${freshRequirementId}/outputs/sync`, {})
+  const outputRows = syncedOutputs.body?.outputs || []
+  record('artifacts are materialized as real files', syncedOutputs.status === 200 && outputRows.length >= 1, `files=${outputRows.length}`)
+  const analysisFile = outputRows.find((item) => item.kind === 'analysis')
+  record('the analysis markdown lands under the contract directory', Boolean(analysisFile && /^04-analysis\//.test(analysisFile.relPath)), `path=${text(analysisFile?.relPath)}`)
+  record('every artifact row carries the workspace path used by preview files', outputRows.every((item) => item.relPath && item.absPath), `files=${outputRows.length}`)
+  const projectOutputs = await call('GET', `/projects/${newProjectId}/outputs`)
+  record('the project lists every artifact file', projectOutputs.status === 200 && (projectOutputs.body?.outputs || []).length >= outputRows.length, `files=${(projectOutputs.body?.outputs || []).length}`)
+
+  const readBack = await call('GET', `/outputs/${analysisFile?.id}`)
+  record('an artifact file reads back as markdown', readBack.status === 200 && String(readBack.body?.output?.content || '').startsWith('#'), `status=${readBack.status}`)
+  const edited = await call('PUT', `/outputs/${analysisFile?.id}`, { content: String(readBack.body?.output?.content || '') + '\n\n- 手工补充：导出仅限本部门\n' })
+  record('a markdown artifact saves a human edit', edited.status === 200 && edited.body?.output?.edited === true, `status=${edited.status}`)
+  const afterEdit = await call('GET', `/outputs/${analysisFile?.id}`)
+  record('the saved edit is what the reader sees', String(afterEdit.body?.output?.content || '').includes('手工补充'), `edited=${afterEdit.body?.output?.edited}`)
+  const forbiddenEdit = await call('PUT', `/outputs/${analysisFile?.id}`, { content: '# x' }, 'guest')
+  record('guests cannot edit artifacts', forbiddenEdit.status === 403, `status=${forbiddenEdit.status}`)
+}
 
 if (fs.existsSync(SEED_ZIP)) {
   const importedPack = await call('POST', '/skills/import', { fileName: path.basename(SEED_ZIP), base64: fs.readFileSync(SEED_ZIP).toString('base64') })
@@ -494,6 +638,88 @@ record('only admins may write settings', settingsDenied.status === 403, `status=
 const iterationRow = await call('POST', `/projects/${newProjectId}/iterations`, { name: '二期迭代', capacityDays: 10 })
 const releaseCheck = await call('GET', `/iterations/${iterationRow.body?.iteration?.id}/release-check`)
 record('an iteration without a spec cannot be released', releaseCheck.status === 409 && releaseCheck.body?.code === 'ITERATION_SPEC_MISSING', `status=${releaseCheck.status}`)
+
+// --- agent workbench convergence: analysis-stage planning, four formats, field edits ---
+const analysisCandidates = await call('GET', `/projects/${newProjectId}/iterations/${freshIterationId}/candidates`)
+record(
+  'a requirement in analysis is a scheduling candidate',
+  analysisCandidates.status === 200 && (analysisCandidates.body?.candidates || []).some((item) => item.id === freshRequirementId),
+  `candidates=${(analysisCandidates.body?.candidates || []).length}`,
+)
+const analysisAssign = await call('POST', `/projects/${newProjectId}/iterations/${freshIterationId}/assign`, { requirementId: freshRequirementId })
+record('a requirement in analysis can be scheduled', analysisAssign.status === 200, `status=${analysisAssign.status} ${text(analysisAssign.body?.error ?? '')}`)
+
+const formatSpec = await call('POST', `/iterations/${freshIterationId}/specs`)
+const formatSpecId = formatSpec.body?.spec?.id
+const formats = formatSpec.body?.spec?.formats || {}
+record(
+  'an iteration spec freezes markdown, word and html',
+  formatSpec.status === 201 && Boolean(formatSpecId) && formats.md?.ok === true && formats.docx?.ok === true && formats.html?.ok === true,
+  `formats=${text(Object.keys(formats))}`,
+)
+const formatOutputs = await call('GET', `/projects/${newProjectId}/outputs`)
+const specOutputs = (formatOutputs.body?.outputs || []).filter((item) => item.kind === 'iteration-spec' && item.refId && String(item.refId).includes(formatSpecId))
+record('each frozen format is registered as an output file', specOutputs.length >= 3, `rows=${specOutputs.length}`)
+const formatExport = await callRaw('GET', `/iterations/${freshIterationId}/specs/${formatSpecId}/export?format=md`)
+record('the frozen markdown exports raw', formatExport.status === 200 && formatExport.body.length > 0, `status=${formatExport.status}`)
+
+const beforePatch = await call('GET', `/requirements/${freshRequirementId}`)
+const patchedTitle = await call('PATCH', `/requirements/${freshRequirementId}`, {
+  title: 'E2E 需求（字段级编辑）',
+  baseUpdatedAt: beforePatch.body?.requirement?.updatedAt,
+})
+record('a requirement title edits with a freshness token', patchedTitle.status === 200 && patchedTitle.body?.requirement?.title === 'E2E 需求（字段级编辑）', `status=${patchedTitle.status}`)
+const stalePatch = await call('PATCH', `/requirements/${freshRequirementId}`, {
+  title: '过期写入',
+  baseUpdatedAt: '2000-01-01T00:00:00.000Z',
+})
+record('a stale title edit is refused', stalePatch.status === 409 && stalePatch.body?.code === 'REQUIREMENT_CONFLICT', `status=${stalePatch.status} code=${text(stalePatch.body?.code)}`)
+
+const docDossier = await call('GET', `/requirements/${freshRequirementId}/dossier`)
+record(
+  'the dossier reports document resolution',
+  docDossier.status === 200 && Array.isArray(docDossier.body?.docSources?.docs) && docDossier.body.docSources.docs.length >= 2,
+  `docs=${(docDossier.body?.docSources?.docs || []).length} gaps=${(docDossier.body?.docSources?.gaps || []).length}`,
+)
+record(
+  'the dossier hands the detail page transition and gap summaries',
+  docDossier.status === 200 && Array.isArray(docDossier.body?.transitions) && Array.isArray(docDossier.body?.gapLabels),
+  `transitions=${(docDossier.body?.transitions || []).length} gapLabels=${(docDossier.body?.gapLabels || []).length}`,
+)
+record(
+  'the dossier carries the scheduled iteration and its latest spec',
+  docDossier.status === 200 && docDossier.body?.iteration?.id === freshIterationId && Boolean(docDossier.body?.iteration?.spec?.id),
+  `iteration=${text(docDossier.body?.iteration?.id)} spec=${text(docDossier.body?.iteration?.spec?.id)}`,
+)
+
+// --- knowledge base: materials, baseline draft gate, iteration board ---
+const knowledgeSnap = await call('GET', `/projects/${newProjectId}/knowledge`)
+record(
+  'the knowledge base lists uploads, shipped requirements and pending baselines',
+  knowledgeSnap.status === 200 && Array.isArray(knowledgeSnap.body?.uploads) && Array.isArray(knowledgeSnap.body?.shipped) &&
+    knowledgeSnap.body?.stats && typeof knowledgeSnap.body.stats.uploads === 'number',
+  `uploads=${knowledgeSnap.body?.stats?.uploads} shipped=${knowledgeSnap.body?.stats?.shipped}`,
+)
+
+const boardDetail = await call('GET', `/projects/${newProjectId}/iterations/${freshIterationId}`)
+record(
+  'the iteration board exposes metrics, coverage, distribution and milestones',
+  boardDetail.status === 200 && Boolean(boardDetail.body?.metrics) && Boolean(boardDetail.body?.coverage) &&
+    Array.isArray(boardDetail.body?.statusDistribution) && Array.isArray(boardDetail.body?.milestones) &&
+    Array.isArray(boardDetail.body?.blockerItems),
+  `total=${boardDetail.body?.metrics?.total} distribution=${(boardDetail.body?.statusDistribution || []).length}`,
+)
+
+const batchMilestone = await call('POST', `/projects/${newProjectId}/iterations/${freshIterationId}/milestones`, {
+  requirementIds: [freshRequirementId],
+  field: 'reviewedAt',
+  date: '2026-11-10',
+})
+record(
+  'batch milestone writes one date for the selected requirement',
+  batchMilestone.status === 200 && batchMilestone.body?.succeeded === 1 && batchMilestone.body?.failed === 0,
+  `status=${batchMilestone.status} succeeded=${batchMilestone.body?.succeeded} failed=${batchMilestone.body?.failed}`,
+)
 
 console.log(`\n${passed} passed, ${failures.length} failed`)
 if (failures.length > 0) {

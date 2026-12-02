@@ -9,7 +9,8 @@
 import { get, all, run, now, uid, parseJson, tx, logEvent } from './db.mjs'
 import { requirementView, projectView } from './core.mjs'
 import { normalizeRequester, requesterComplete } from './services/requester.mjs'
-import { ACTION_NAMES } from './services/actions-list.mjs'
+import { ACTION_NAMES, MEMORY_SKILLS } from './services/actions-list.mjs'
+import { projectWorkspaceRoot } from './services/workspace.mjs'
 
 export const CLARIFY_LABELS = {
   requester: '提出方信息',
@@ -84,7 +85,7 @@ export function requirementBundle(requirementId) {
   const project = getProject(req.project_id)
   return {
     requirement: requirementView(req),
-    project: projectView(project),
+    project: { ...projectView(project), workspacePath: projectWorkspaceRoot(project.id) },
     gaps: gapsOf(req, project),
   }
 }
@@ -92,6 +93,209 @@ export function requirementBundle(requirementId) {
 // --- proposals --------------------------------------------------------------
 
 export const PROPOSAL_STATUS = ['pending', 'applied', 'discarded', 'failed']
+
+/**
+ * Artifact-generating actions only run after the matching skill was loaded in
+ * the requirement's session. The table lives in the kernel so a page request or
+ * a cold-started process cannot bypass it.
+ */
+export const SKILL_REQUIRED_ACTIONS = {
+  generate_analysis: { any: ['prd-analysis'], label: '需求分析' },
+  update_analysis: { any: ['prd-analysis'], label: '需求分析' },
+  generate_flowchart: { any: ['prd-visuals', 'archify'], label: '流程图' },
+  generate_prototype: { any: ['prd-prototype'], label: '界面原型' },
+  generate_spec: { any: ['prd-assemble'], label: '说明书' },
+  run_spec_quality: { any: ['prd-quality'], label: '说明书质检' },
+  generate_memory_doc: { any: ['prd-analysis', 'pmdesk-baseline', 'prd-design-spec'], label: '项目记忆' },
+}
+
+const SKILL_EVIDENCE_WINDOW_MS = 12 * 60 * 60 * 1000
+
+/**
+ * Versioned artifacts stamp the version they were drafted against, so confirming
+ * a stale draft is refused instead of silently writing over newer content.
+ * Flowcharts are not listed: every confirmation writes a new row.
+ */
+export const PROPOSAL_BASE_TABLES = {
+  generate_analysis: 'requirement_versions',
+  update_analysis: 'requirement_versions',
+  generate_prototype: 'prototypes',
+  revise_prototype: 'prototypes',
+  generate_spec: 'specs',
+}
+
+/** Latest version number for a versioned artifact, 0 when none exists. */
+export function latestVersionOf(requirementId, table) {
+  if (!requirementId || !table) return 0
+  const row = get(`SELECT MAX(version) AS version FROM ${table} WHERE requirement_id = ?`, requirementId)
+  return (row && Number(row.version)) || 0
+}
+
+/** Recent `skill-loaded` event for one of the slugs, or null. */
+export function latestSkillEvidence(requirementId, slugs, { sessionId = null, windowMs = SKILL_EVIDENCE_WINDOW_MS } = {}) {
+  if (!requirementId || !Array.isArray(slugs) || !slugs.length) return null
+  const rows = all(
+    "SELECT * FROM events WHERE requirement_id = ? AND type = 'skill-loaded' ORDER BY created_at DESC LIMIT 20",
+    requirementId,
+  )
+  const cutoff = Date.now() - windowMs
+  for (const row of rows) {
+    const at = Date.parse(row.created_at)
+    if (!Number.isFinite(at) || at < cutoff) continue
+    const payload = parseJson(row.payload_json, {}) || {}
+    if (!slugs.includes(payload.slug)) continue
+    if (sessionId && payload.sessionId && payload.sessionId !== sessionId) continue
+    return {
+      slug: payload.slug,
+      version: payload.version || '',
+      pack: payload.pack || '',
+      at: row.created_at,
+      sessionId: payload.sessionId || null,
+    }
+  }
+  return null
+}
+
+/** Recent `skill-loaded` event anywhere in a project, for project-level proposals. */
+export function latestProjectSkillEvidence(projectId, slugs, { sessionId = null, windowMs = SKILL_EVIDENCE_WINDOW_MS } = {}) {
+  if (!projectId || !Array.isArray(slugs) || !slugs.length) return null
+  const rows = all(
+    "SELECT * FROM events WHERE project_id = ? AND type = 'skill-loaded' ORDER BY created_at DESC LIMIT 40",
+    projectId,
+  )
+  const cutoff = Date.now() - windowMs
+  for (const row of rows) {
+    const at = Date.parse(row.created_at)
+    if (!Number.isFinite(at) || at < cutoff) continue
+    const payload = parseJson(row.payload_json, {}) || {}
+    if (!slugs.includes(payload.slug)) continue
+    if (sessionId && payload.sessionId && payload.sessionId !== sessionId) continue
+    return {
+      slug: payload.slug,
+      version: payload.version || '',
+      pack: payload.pack || '',
+      at: row.created_at,
+      sessionId: payload.sessionId || null,
+    }
+  }
+  return null
+}
+
+export function saveSpecQuality({
+  requirementId, specId, specVersion, conclusion, findings, checks, sources,
+  skillSlug = null, skillVersion = null, createdBy = null,
+}) {
+  const id = uid('SQ-')
+  const createdAt = now()
+  run(
+    `INSERT INTO spec_quality_checks (id, requirement_id, spec_id, spec_version, conclusion, findings_json,
+      checks_json, sources_json, skill_slug, skill_version, created_by, created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    id, requirementId, specId, Number(specVersion) || 0, conclusion,
+    JSON.stringify(findings || []), JSON.stringify(checks || []), JSON.stringify(sources || []),
+    skillSlug, skillVersion, createdBy, createdAt,
+  )
+  return { id, requirementId, specId, specVersion: Number(specVersion) || 0, conclusion, findings: findings || [], createdAt }
+}
+
+export function latestSpecQuality(specId) {
+  const row = get(
+    'SELECT * FROM spec_quality_checks WHERE spec_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+    specId,
+  )
+  if (!row) return null
+  return {
+    id: row.id,
+    requirementId: row.requirement_id,
+    specId: row.spec_id,
+    specVersion: row.spec_version,
+    conclusion: row.conclusion,
+    findings: parseJson(row.findings_json, []) || [],
+    checks: parseJson(row.checks_json, []) || [],
+    sources: parseJson(row.sources_json, []) || [],
+    skillSlug: row.skill_slug,
+    skillVersion: row.skill_version,
+    createdBy: row.created_by,
+    createdAt: row.created_at,
+  }
+}
+
+export function specQualitySummary(specId) {
+  const report = latestSpecQuality(specId)
+  if (!report) return null
+  const blockers = report.findings.filter((item) => item.level === 'blocker').length
+  return {
+    conclusion: report.conclusion,
+    blockers,
+    suggestions: report.findings.length - blockers,
+    checkedAt: report.createdAt,
+    findings: report.findings.slice(0, 8),
+  }
+}
+
+/** Latest published spec of a requirement plus its newest quality report. */
+export function requirementQualitySummary(requirementId) {
+  const spec = get(
+    "SELECT id, version FROM specs WHERE requirement_id = ? AND status = 'published' ORDER BY version DESC LIMIT 1",
+    requirementId,
+  )
+  if (!spec) return { status: 'unpublished', specVersion: null, blockers: 0, checkedAt: null }
+  const report = latestSpecQuality(spec.id)
+  if (!report) return { status: 'unchecked', specVersion: spec.version, blockers: 0, checkedAt: null }
+  const blockers = report.findings.filter((item) => item.level === 'blocker').length
+  return {
+    status: report.conclusion === 'pass' ? 'pass' : 'blocked',
+    specVersion: spec.version,
+    blockers,
+    checkedAt: report.createdAt,
+  }
+}
+
+function assertSkillEvidence({ requirementId, action, payload, sessionId, source }) {
+  const gate = SKILL_REQUIRED_ACTIONS[action]
+  if (!gate) return
+  // Project-level proposals do not produce a requirement artifact.
+  if (action === 'create_project') return
+  if (action === 'publish_baseline' && payload && payload.projectId) return
+  if (action === 'generate_memory_doc') {
+    const projectId = payload && payload.projectId
+    if (!projectId) return
+    const skills = MEMORY_SKILLS[payload.kind] || gate.any
+    if (source !== 'agent') {
+      const error = new Error('项目记忆只能在项目或需求会话里由助手加载技能后生成，请从设置 → 应用管理点「立即整理」。')
+      error.statusCode = 409
+      error.code = 'SKILL_REQUIRED'
+      error.details = { action, skills, source }
+      throw error
+    }
+    if (!latestProjectSkillEvidence(projectId, skills, { sessionId })) {
+      const error = new Error(`「${gate.label}」需要先在会话中加载技能 ${skills.join(' 或 ')}（pmdesk_skill），再提交提案。`)
+      error.statusCode = 409
+      error.code = 'SKILL_NOT_LOADED'
+      error.details = { action, skills, sessionId }
+      throw error
+    }
+    return
+  }
+  if (!requirementId) return
+  // Deterministic-only rechecks from the workbench need no skill; semantic
+  // findings are reviewed by prd-quality and still require the evidence.
+  if (action === 'run_spec_quality' && !(Array.isArray(payload?.findings) && payload.findings.length)) return
+  if (source !== 'agent') {
+    const error = new Error(`「${gate.label}」只能在需求会话里由助手加载技能后生成，请到该需求的会话中发起该环节。`)
+    error.statusCode = 409
+    error.code = 'SKILL_REQUIRED'
+    error.details = { action, skills: gate.any, source }
+    throw error
+  }
+  if (!latestSkillEvidence(requirementId, gate.any, { sessionId })) {
+    const error = new Error(`「${gate.label}」需要先在会话中加载技能 ${gate.any.join(' 或 ')}（pmdesk_skill），再提交提案。`)
+    error.statusCode = 409
+    error.code = 'SKILL_NOT_LOADED'
+    error.details = { action, skills: gate.any, sessionId }
+    throw error
+  }
+}
 
 export function createProposal({ requirementId = null, action, payload, summary = '', actorId, sessionId = null, callId = null, source = 'page' }) {
   if (!ACTION_NAMES.includes(action)) {
@@ -108,6 +312,10 @@ export function createProposal({ requirementId = null, action, payload, summary 
       throw error
     }
   }
+  assertSkillEvidence({ requirementId, action, payload, sessionId, source })
+  const stored = payload && typeof payload === 'object' ? { ...payload } : {}
+  const baseTable = requirementId ? PROPOSAL_BASE_TABLES[action] : null
+  if (baseTable) stored.baseVersion = latestVersionOf(requirementId, baseTable)
   const id = uid('PROP-')
   run(
     `INSERT INTO proposals (id, requirement_id, action, payload_json, diff_json, status, created_by, created_at, session_id, call_id, source)
@@ -115,7 +323,7 @@ export function createProposal({ requirementId = null, action, payload, summary 
     id,
     requirementId,
     action,
-    JSON.stringify(payload || {}),
+    JSON.stringify(stored),
     JSON.stringify({ summary }),
     'pending',
     actorId || null,
@@ -177,23 +385,65 @@ export function markProposal(proposalId, { status, decidedBy = null, appliedAt =
 
 // --- requirement <-> session binding ---------------------------------------
 
-export function bindSession(requirementId, sessionId, createdBy = null) {
+/** One session serves one requirement; the later binder is refused. */
+function assertSessionFree(sessionId, requirementId) {
+  const occupied = get(
+    'SELECT requirement_id FROM requirement_sessions WHERE session_id = ? AND requirement_id <> ?',
+    sessionId,
+    requirementId,
+  )
+  if (occupied) {
+    const error = new Error('该会话已绑定其它需求')
+    error.statusCode = 409
+    error.code = 'SESSION_ALREADY_BOUND'
+    error.details = { requirementId: occupied.requirement_id }
+    throw error
+  }
+}
+
+export function bindSession(requirementId, sessionId, createdBy = null, cwd = null) {
   const existing = sessionOf(requirementId)
   if (existing && existing.session_id !== sessionId) {
     const error = new Error('该需求已绑定其它会话')
     error.statusCode = 409
+    error.code = 'SESSION_BINDING_LOCKED'
     error.details = { sessionId: existing.session_id }
     throw error
   }
-  if (existing) return existing
+  if (existing) {
+    if (cwd) run('UPDATE requirement_sessions SET cwd = ? WHERE requirement_id = ?', cwd, requirementId)
+    return sessionOf(requirementId)
+  }
+  assertSessionFree(sessionId, requirementId)
   run(
-    'INSERT INTO requirement_sessions (requirement_id, session_id, created_at, created_by) VALUES (?,?,?,?)',
+    'INSERT INTO requirement_sessions (requirement_id, session_id, created_at, created_by, cwd) VALUES (?,?,?,?,?)',
     requirementId,
     sessionId,
     now(),
     createdBy,
+    cwd || null,
   )
   // Artifacts synced before the session existed still need an address to preview.
+  run('UPDATE output_files SET session_id = ? WHERE requirement_id = ?', sessionId, requirementId)
+  return sessionOf(requirementId)
+}
+
+/**
+ * Point a requirement at a rebuilt session (workspace move). The old session row
+ * is replaced in place; the host keeps the old conversation, it just stops
+ * being the requirement's session.
+ */
+export function rebindSession(requirementId, sessionId, createdBy = null, cwd = null) {
+  assertSessionFree(sessionId, requirementId)
+  run(
+    'INSERT INTO requirement_sessions (requirement_id, session_id, created_at, created_by, cwd) VALUES (?,?,?,?,?) ' +
+      'ON CONFLICT (requirement_id) DO UPDATE SET session_id = excluded.session_id, cwd = excluded.cwd, created_by = COALESCE(requirement_sessions.created_by, excluded.created_by)',
+    requirementId,
+    sessionId,
+    now(),
+    createdBy,
+    cwd || null,
+  )
   run('UPDATE output_files SET session_id = ? WHERE requirement_id = ?', sessionId, requirementId)
   return sessionOf(requirementId)
 }

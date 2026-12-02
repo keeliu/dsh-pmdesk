@@ -1,7 +1,7 @@
 import { get, run, now, parseJson, tx, nextCounter, logEvent } from '../db.mjs'
 import { buildPriority } from './priority.mjs'
 import { applyMilestones, normalizeMilestones } from './milestones.mjs'
-import { requesterSnapshot } from './requester.mjs'
+import { requesterSnapshot, submitProjection } from './requester.mjs'
 
 export function confirmRequirement({ req, project, user, body = {}, requester, apps, clar, scopeAll }) {
   const source = parseJson(req.source_json, {})
@@ -42,11 +42,17 @@ export function confirmRequirement({ req, project, user, body = {}, requester, a
     const seq = nextCounter(`req:${project.id}`)
     const prefix = req.level === 'epic' ? 'EPI' : 'REQ'
     const code = `${prefix}-${project.code}-${String(seq).padStart(4, '0')}`
+    const submit = submitProjection(requester)
     run(`UPDATE requirements SET code = ?, status = '待需求分析', snapshot_json = ?, requester_json = ?, priority_json = ?,
          milestones_json = ?, confirmed_at = ?, confirmed_by = ?,
+         submit_enterprise = COALESCE(NULLIF(?, ''), submit_enterprise),
+         submit_department = COALESCE(NULLIF(?, ''), submit_department),
+         submitter_name = COALESCE(NULLIF(?, ''), submitter_name),
+         submitter_position = COALESCE(NULLIF(?, ''), submitter_position),
          owner_id = ?, updated_at = ?, stall_since = ? WHERE id = ?`,
       code, JSON.stringify(snapshot), JSON.stringify(requester), JSON.stringify(priority),
       JSON.stringify(msResult.milestones), now(), user.id,
+      submit.enterprise, submit.department, submit.name, submit.position,
       body.ownerId || req.owner_id || user.id, now(), now(), req.id)
     logEvent({
       projectId: project.id, requirementId: req.id, type: 'confirm',

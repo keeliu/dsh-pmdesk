@@ -4,8 +4,26 @@
  * Each entry keeps the pack's name, stage mapping and methodology, but the
  * artifact template and the validation rules stay in the kernel: a skill is
  * advice for the model, never a script we execute.
+ *
+ * Pack 1.4.0 adds `pmdesk-baseline` (application-level product baseline) and a
+ * full `prd-design-spec` body. The kernel seeds both as built-in library skills
+ * on boot, so existing projects see them in 设置 → 技能管理 and can bind them to
+ * the analysis stage; no data migration is required, and unconfirmed drafts stay
+ * out of requirement references.
  */
-export const SKILL_PACK = { name: 'qoder-prd-skill-pack', version: '1.3.1' }
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export const SKILL_PACK = { name: 'qoder-prd-skill-pack', version: '1.4.0' }
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+
+/** Skills with a standalone SKILL.md use that file as the single source. */
+function readSkill(slug) {
+  const text = fs.readFileSync(path.join(here, 'skills', slug, 'SKILL.md'), 'utf8')
+  return text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim()
+}
 
 const base = `工作方式：先读取需求详情（pmdesk_query kind=requirement），确认当前环节与缺口，
 再用 pmdesk_propose_action 提交提案；不要直接把结论写进数据库。
@@ -16,9 +34,9 @@ export const SKILLS = [
     name: 'prd-assemble',
     label: '说明书组装',
     stages: ['spec'],
-    description: '把分析版本与原型版本组装成一需求一份的需求分析说明书（正文五章 + 附录 A–Q）。',
+    description: '把分析版本、流程图、原型与设计规范组装为七章说明书，生成 Markdown、自包含 HTML 与 DOCX，生成后须质检通过才能发布。',
     whenToUse: '需要生成或重新生成需求分析说明书时。',
-    content: `${base}\n说明书由确定性代码组装，不调用模型：你只负责确认章节素材是否齐备，缺章节时提出补充提案。`,
+    content: `${base}\n${readSkill('prd-assemble')}`,
   },
   {
     name: 'prd-pipeline',
@@ -66,39 +84,47 @@ export const SKILLS = [
     stages: ['analysis'],
     description: '收集产品基线、相邻需求与历史决策，形成分析的上下文索引。',
     whenToUse: '进入需求分析前，需要确认参考了哪些基线时。',
-    content: `${base}\n只引用已存在的基线与需求编号；缺失的引用标为待补充，不虚构来源。`,
+    content: `${base}\n先用 pmdesk_query kind=memory 读取项目画像、产品基线、设计规范，再收集相邻需求与历史决策；\n只引用已存在的基线与需求编号；缺失的引用标为待补充，不虚构来源。`,
+  },
+  {
+    name: 'pmdesk-baseline',
+    label: '产品基线梳理',
+    stages: ['analysis'],
+    description: '从已登记的历史文档、功能清单、操作手册与源代码梳理应用已实现功能，逐条记录来源，草稿确认后才成为正式基线。',
+    whenToUse: '新建应用、新增来源材料，或需求分析前需要确认应用现有功能时。',
+    content: `${base}\n${readSkill('pmdesk-baseline')}`,
   },
   {
     name: 'prd-design-spec',
     label: '设计规范',
     stages: ['analysis', 'prototype'],
-    description: '把设计决策固化为可复用的界面规范（布局、组件、交互、无障碍）。',
-    whenToUse: '分析或原型阶段需要沉淀设计决策时。',
-    content: `${base}\n规范条目必须可被原型页面直接引用；与既有规范冲突时先提变更提案。`,
+    description: '把设计决策固化为可复用的界面规范（布局、组件、交互、无障碍），整理为项目级设计规范记忆文档，确认后才生效。',
+    whenToUse: '分析或原型阶段需要沉淀设计决策，或设计规范记忆缺失、过期时。',
+    content: `${base}\n${readSkill('prd-design-spec')}`,
   },
   {
     name: 'prd-analysis',
     label: '结构化分析',
     stages: ['analysis'],
-    description: '产出四段式分析：业务描述、流程、功能清单、集成与验收口径。',
+    description: '按业务建模、领域建模与数据流把需求转成可开发、可联调、可验收的功能设计；项目内应用逐个展开，范围外系统归入集成。',
     whenToUse: '需求已确认编号，需要生成分析初稿或改稿时。',
-    content: `${base}\n功能名用动宾结构，不得与需求标题相同；每个功能至少一条验收口径。`,
+    content: `${base}\n${readSkill('prd-analysis')}`,
   },
   {
     name: 'prd-visuals',
     label: '图表生成',
     stages: ['analysis', 'prototype'],
-    description: '根据分析内容规划流程图与架构图，并选择确定性渲染器。',
+    description: '从分析版本推导图表清单，生成业务流程图与关系图；流程图经 generate_flowchart 提交，由内核渲染为自包含 HTML。',
     whenToUse: '分析稿需要配图，或用户要求补流程图时。',
-    content: `${base}\n只描述图的结构与节点，具体渲染交给代码；渲染失败要在提案摘要里明示，不静默降级。`,
+    content: `${base}\n${readSkill('prd-visuals')}`,
   },
   {
     name: 'prd-prototype',
     label: '界面原型',
     stages: ['prototype'],
-    description: '按功能清单生成自包含 HTML 原型，覆盖默认/空/加载/错误/无权限五态。',
+    description: '按分析结果把每个功能落到具体页面，标注所属应用与模块，覆盖默认、空、错误、成功等状态。',
     whenToUse: '功能清单已稳定，需要出可点击原型或按意见改稿时。',
-    content: `${base}\n每个页面至少挂一条功能说明；不得引用外部脚本或外链资源。`,
+    content: `${base}\n${readSkill('prd-prototype')}`,
   },
   {
     name: 'archify',
@@ -112,8 +138,8 @@ export const SKILLS = [
     name: 'prd-quality',
     label: '全链路质检',
     stages: ['review'],
-    description: '按完整性、一致性、可验收性、安全性四项检查产物，列出阻断项。',
-    whenToUse: '提交评审前，或用户问「能不能过评审」时。',
-    content: `${base}\n只报告可验证的问题，并给出对应字段或章节；不代替评审人下结论。`,
+    description: '对澄清、分析、图表、原型与说明书做一致性检查，覆盖章节契约、应用覆盖、追踪闭环与术语一致；说明书发布前必须提交质检报告。',
+    whenToUse: '提交评审前、说明书发布前，或用户问「能不能过评审」时。',
+    content: `${base}\n${readSkill('prd-quality')}`,
   },
 ]

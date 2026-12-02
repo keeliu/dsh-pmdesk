@@ -10,10 +10,22 @@ import { now, parseJson, logEvent, run, get, all, uid } from '../db.mjs'
 import { recordAudit, requireAction } from '../core.mjs'
 import { ProposalError, registerAction } from './proposals.mjs'
 import { transitionRequirement } from './status.mjs'
-import { renderSpecTemplate, assertSpecSafety, DEFAULT_SPEC_TEMPLATE } from './spec-template.mjs'
+import { renderSpecTemplate, assertSpecSafety, assertSpecStructure, DEFAULT_SPEC_TEMPLATE } from './spec-template.mjs'
+import { chapterTitle, groupByModule, textOf, nameOf } from './spec-contract.mjs'
+import { projectWorkspaceRoot } from './workspace.mjs'
+import fs from 'node:fs'
+import path from 'node:path'
 import { createProject } from './projects.mjs'
 import { createIteration, assignRequirement } from './iterations.mjs'
 import { exportDeliverable } from './deliverables.mjs'
+import { resolveRequirementDocs, resolveDesignSpecSource, applicationsOfRequirement } from './project-docs.mjs'
+import { writeBaseline } from './knowledge.mjs'
+import { writeMemoryDoc, MEMORY_KINDS } from './memory.mjs'
+import { listApplications, createApplication } from './applications.mjs'
+import { normalizeFlowchartSteps, renderFlowchartHtml } from './flowchart-html.mjs'
+import { latestSkillEvidence, saveSpecQuality, latestSpecQuality } from '../repo.mjs'
+import { evaluateSpecQuality, mergeFindings } from './spec-quality.mjs'
+import crypto from 'node:crypto'
 
 const ANALYSIS_STATUSES = ['待需求分析', '需求分析中']
 const REVIEW_STATUSES = ['需求评审中']
@@ -48,7 +60,10 @@ const ANALYSIS_ALIASES = {
   rules: 'rules', 业务规则: 'rules', 规则: 'rules',
   supportFunctions: 'supportFunctions', 支撑功能: 'supportFunctions',
   integration: 'integration', 集成: 'integration', 集成与接口: 'integration',
+  applicationDesigns: 'applicationDesigns', 应用功能设计: 'applicationDesigns', 按应用功能设计: 'applicationDesigns', 应用设计: 'applicationDesigns',
+  integrationSystems: 'integrationSystems', 集成系统: 'integrationSystems', 外部系统集成: 'integrationSystems', 集成说明: 'integrationSystems',
   acceptance: 'acceptance', 验收: 'acceptance', 验收口径: 'acceptance',
+  diagramPlan: 'diagramPlan', diagram_plan: 'diagramPlan', 图表计划: 'diagramPlan', 图表清单: 'diagramPlan',
 }
 
 function asFunctionList(raw) {
@@ -57,6 +72,124 @@ function asFunctionList(raw) {
     return raw.split(/\n|、|;|；/).map(line => line.replace(/^[-*\d.\s]+/, '').trim()).filter(Boolean)
   }
   return []
+}
+
+const FIELD_TYPES = {
+  text: '文本', string: '文本', 文本: '文本', 字符串: '文本',
+  number: '数字', 数字: '数字', 数值: '数字',
+  date: '日期', datetime: '日期', 日期: '日期', 时间: '日期',
+  enum: '枚举', select: '枚举', 枚举: '枚举', 下拉: '枚举',
+  money: '金额', amount: '金额', 金额: '金额',
+  file: '附件', upload: '附件', 附件: '附件',
+  boolean: '布尔', bool: '布尔', 布尔: '布尔', 开关: '布尔',
+}
+
+function normalizeFields(raw) {
+  const list = Array.isArray(raw) ? raw : []
+  return list.map((item) => {
+    const source = typeof item === 'string' ? { name: item } : (item || {})
+    const required = source.required === true || source.required === '是' || source.required === '必填'
+    return {
+      name: String(source.name || source.label || source.field || '').trim(),
+      type: FIELD_TYPES[String(source.type || source.dataType || '').trim().toLowerCase()] || '文本',
+      required,
+      note: String(source.note || source.description || source.remark || '').trim(),
+    }
+  }).filter((field) => field.name)
+}
+
+function normalizeStates(raw) {
+  const list = Array.isArray(raw) ? raw : []
+  return list.map((item) => {
+    const source = typeof item === 'string' ? { name: item } : (item || {})
+    return {
+      name: String(source.name || source.state || '').trim(),
+      description: String(source.description || source.note || '').trim(),
+    }
+  }).filter((state) => state.name)
+}
+
+/** Delivery fields the prototype and spec renderers consume. */
+function normalizeFunctionEntry(item) {
+  const source = typeof item === 'string' ? { name: item } : (item || {})
+  return {
+    ...source,
+    name: String(source.name || source.title || '').trim(),
+    description: String(source.description || source.desc || source.summary || '').trim(),
+    acceptance: String(source.acceptance || '').trim(),
+    fields: normalizeFields(source.fields),
+    states: normalizeStates(source.states),
+    interactions: asFunctionList(source.interactions || source.interaction),
+  }
+}
+
+function asFunctionObjects(raw) {
+  return asFunctionList(raw).map(normalizeFunctionEntry).filter((item) => item && (item.name || Object.keys(item).length))
+}
+
+const DIAGRAM_PLAN_TYPES = {
+  business: 'business', 业务: 'business', 业务流程: 'business', 业务流程图: 'business',
+  function: 'function', 功能: 'function', 功能流程: 'function', 功能流程图: 'function',
+  dataflow: 'dataflow', 数据: 'dataflow', 数据流程: 'dataflow', 数据流程图: 'dataflow',
+  architecture: 'architecture', 架构: 'architecture', 技术架构: 'architecture', 系统架构: 'architecture',
+  sequence: 'sequence', 时序: 'sequence', 时序图: 'sequence',
+}
+
+function normalizeDiagramPlan(raw) {
+  const list = Array.isArray(raw) ? raw : []
+  return list.map((item) => {
+    const source = typeof item === 'string' ? { title: item } : (item || {})
+    const type = DIAGRAM_PLAN_TYPES[String(source.type || source.diagramType || '').trim()] || ''
+    return {
+      type,
+      title: String(source.title || source.name || '').trim(),
+      scenario: String(source.scenario || source.description || '').trim(),
+      refs: (Array.isArray(source.refs) ? source.refs : asFunctionList(source.refs))
+        .map((ref) => String(ref || '').trim()).filter(Boolean),
+    }
+  }).filter((plan) => plan.type && plan.title)
+}
+
+function designName(item) {
+  return String((item && (item.name || item.app || item.application || item.title)) || '').trim()
+}
+
+/** Per-application design entries; each keeps its own functions/rules/support. */
+function normalizeApplicationDesigns(raw) {
+  if (!Array.isArray(raw)) return []
+  return raw.map((item) => {
+    const source = typeof item === 'string' ? { name: item } : (item || {})
+    return {
+      ...source,
+      name: designName(source),
+      summary: String(source.summary || source.description || '').trim(),
+      functions: asFunctionObjects(source.functions),
+      rules: asFunctionList(source.rules),
+      supportFunctions: asFunctionList(source.supportFunctions || source.支撑功能),
+    }
+  })
+}
+
+/** Out-of-scope systems and their integration points. */
+function normalizeIntegrationSystems(raw) {
+  if (!Array.isArray(raw)) return []
+  return raw.map((item) => {
+    const source = typeof item === 'string' ? { system: item } : (item || {})
+    const points = Array.isArray(source.items || source.points) ? (source.items || source.points) : asFunctionList(source.items)
+    return {
+      ...source,
+      system: String(source.system || source.name || source.app || source.application || '').trim(),
+      direction: String(source.direction || '').trim(),
+      description: String(source.description || '').trim(),
+      items: points.map((point) => (typeof point === 'string'
+        ? { name: point, detail: '' }
+        : { ...point, name: String(point?.name || point?.title || '').trim(), detail: String(point?.detail || '').trim() })),
+    }
+  })
+}
+
+function docsForAnalysis(req, project) {
+  return resolveRequirementDocs(project.id, parseJson(req.involved_apps_json, []) || [])
 }
 
 function normalizeAnalysis(value) {
@@ -72,13 +205,106 @@ function normalizeAnalysis(value) {
     }
     normalized[field] = raw
   }
-  const functions = asFunctionList(normalized.functions).map(item => (
-    typeof item === 'string' ? { name: item } : item
-  ))
-  if (functions.length === 0) {
-    throw new ProposalError('分析至少需要一条功能说明（functions 或「功能清单」）', { code: 'ANALYSIS_INCOMPLETE' })
+  const functions = asFunctionObjects(normalized.functions)
+  const applicationDesigns = normalizeApplicationDesigns(normalized.applicationDesigns)
+  const integrationSystems = normalizeIntegrationSystems(normalized.integrationSystems)
+  // Keep the flat lists working for older renderers, tests and the spec
+  // template: when a proposal only describes per-application designs, derive
+  // the flat lists instead of demanding duplicates.
+  const collect = (field) => {
+    const seen = new Set()
+    const merged = []
+    for (const design of applicationDesigns) {
+      for (const item of design[field]) {
+        const key = typeof item === 'string' ? item : item.name
+        if (!key || seen.has(key)) continue
+        seen.add(key)
+        merged.push(item)
+      }
+    }
+    return merged
   }
-  return { ...normalized, functions }
+  const rules = asFunctionList(normalized.rules)
+  const supportFunctions = asFunctionList(normalized.supportFunctions)
+  const mergedFunctions = functions.length ? functions : collect('functions')
+  if (mergedFunctions.length === 0) {
+    throw new ProposalError('分析至少需要一条功能说明（applicationDesigns[].functions 或「功能清单」）', { code: 'ANALYSIS_INCOMPLETE' })
+  }
+  return {
+    ...normalized,
+    functions: mergedFunctions,
+    rules: rules.length ? rules : collect('rules'),
+    supportFunctions: supportFunctions.length ? supportFunctions : collect('supportFunctions'),
+    applicationDesigns,
+    integrationSystems,
+    diagramPlan: normalizeDiagramPlan(normalized.diagramPlan),
+  }
+}
+
+/** Names of the applications registered for the project. */
+function registeredApplicationNames(projectId) {
+  try {
+    return listApplications(projectId, { includeDisabled: true }).map((app) => app.name)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * An analysis may name an application the project has not registered yet.
+ * Register it by name only (type / description are filled in settings later);
+ * a failure never blocks the analysis, it only keeps the name in the warning.
+ */
+function registerAnalysisApplications(analysis, project, user) {
+  const registered = new Set(registeredApplicationNames(project.id).map((name) => name.toLowerCase()))
+  const created = []
+  const failed = []
+  for (const design of analysis.applicationDesigns) {
+    if (registered.has(design.name.toLowerCase())) continue
+    try {
+      const detail = createApplication(project.id, { name: design.name }, user)
+      registered.add(design.name.toLowerCase())
+      created.push({ id: detail.application.id, code: detail.application.code, name: detail.application.name, type: detail.application.type })
+    } catch (error) {
+      failed.push({ name: design.name, message: String((error && error.message) || error) })
+    }
+  }
+  return { created, failed }
+}
+
+/**
+ * Validate the per-application / per-system structure. Blocking problems throw;
+ * naming drift (unknown app) only warns so an unregistered application can be
+ * analysed before it is registered.
+ */
+function checkAnalysisScope(analysis, project) {
+  const designNames = []
+  for (const design of analysis.applicationDesigns) {
+    if (!design.name) throw new ProposalError('应用功能设计缺少应用名称', { code: 'APPLICATION_DESIGN_NAME' })
+    if (design.functions.length === 0) {
+      throw new ProposalError(`应用「${design.name}」缺少功能清单`, { code: 'APPLICATION_DESIGN_INCOMPLETE' })
+    }
+    if (designNames.some((name) => name.toLowerCase() === design.name.toLowerCase())) {
+      throw new ProposalError(`应用「${design.name}」重复出现`, { code: 'APPLICATION_DESIGN_DUPLICATE' })
+    }
+    designNames.push(design.name)
+  }
+  const systemNames = []
+  for (const system of analysis.integrationSystems) {
+    if (!system.system) throw new ProposalError('集成系统缺少系统名称', { code: 'INTEGRATION_SYSTEM_NAME' })
+    if (designNames.some((name) => name.toLowerCase() === system.system.toLowerCase())) {
+      throw new ProposalError(`应用「${system.system}」同时出现在范围内应用与集成系统中，请二选一`, { code: 'ANALYSIS_SCOPE_CONFLICT' })
+    }
+    systemNames.push(system.system)
+  }
+  const registered = new Set(registeredApplicationNames(project.id).map((name) => name.toLowerCase()))
+  const unknownApplications = registered.size
+    ? designNames.filter((name) => !registered.has(name.toLowerCase()))
+    : []
+  const scope = parseJson(project.system_scope_json, {}) || {}
+  const inScope = new Set([...(scope.platforms || []), ...(scope.applications || [])].map((name) => String(name).toLowerCase()))
+  const outOfScopeSolutions = systemNames.filter((name) => inScope.has(name.toLowerCase()) && !designNames.some((d) => d.toLowerCase() === name.toLowerCase()))
+  return { unknownApplications, inScopeIntegrations: outOfScopeSolutions }
 }
 
 /** Function names must read as "verb + object" and must not repeat the title. */
@@ -94,8 +320,15 @@ function checkFunctionNames(functions, title) {
 registerAction('generate_analysis', ({ payload, req, user, project }) => {
   requireAction(user.role, 'requirement.analyze')
   requireStatus(req, ANALYSIS_STATUSES, `需求「${req.status}」还不能生成分析，请先确认入池`)
-  const analysis = normalizeAnalysis(payload.analysis || payload)
+  const docSources = docsForAnalysis(req, project)
+  const analysis = { ...normalizeAnalysis(payload.analysis || payload), docSources }
+  const scopeCheck = checkAnalysisScope(analysis, project)
+  const autoRegistered = registerAnalysisApplications(analysis, project, user)
+  analysis.autoRegisteredApplications = autoRegistered.created
+  analysis.unknownApplications = autoRegistered.failed.map((item) => item.name)
+  analysis.inScopeIntegrations = scopeCheck.inScopeIntegrations
   checkFunctionNames(analysis.functions, req.title)
+  for (const design of analysis.applicationDesigns) checkFunctionNames(design.functions, req.title)
   const version = nextVersion('requirement_versions', req.id)
   run(
     'INSERT INTO requirement_versions (id, requirement_id, version, analysis_json, note, created_by, created_at) VALUES (?,?,?,?,?,?,?)',
@@ -118,11 +351,18 @@ registerAction('generate_analysis', ({ payload, req, user, project }) => {
     requirementId: req.id,
     type: 'analysis-version',
     message: `生成分析版本 V${version}`,
-    payload: { version, functions: analysis.functions.length },
+    payload: {
+      version,
+      functions: analysis.functions.length,
+      docGaps: docSources.gaps,
+      autoRegisteredApplications: autoRegistered.created,
+      unknownApplications: analysis.unknownApplications,
+    },
     actorId: user.id,
   })
-  recordAudit({ user, projectId: project.id }, 'analysis.generate', 'requirement', req.id, null, { version })
-  return { version, status: advanced || req.status }
+  recordAudit({ user, projectId: project.id }, 'analysis.generate', 'requirement', req.id, null,
+    { version, autoRegisteredApplications: autoRegistered.created.map((item) => item.name) })
+  return { version, status: advanced || req.status, autoRegisteredApplications: autoRegistered.created, unknownApplications: analysis.unknownApplications }
 })
 
 registerAction('update_analysis', ({ payload, req, user, project }) => {
@@ -131,11 +371,18 @@ registerAction('update_analysis', ({ payload, req, user, project }) => {
   const base = latest('requirement_versions', req.id)
   if (!base) throw new ProposalError('还没有分析版本，请先生成分析', { code: 'ANALYSIS_MISSING' })
   const previous = parseJson(base.analysis_json, {}) || {}
-  const merged = normalizeAnalysis({ ...previous, ...(payload.analysis || {}) })
+  const docSources = docsForAnalysis(req, project)
+  const merged = { ...normalizeAnalysis({ ...previous, ...(payload.analysis || {}) }), docSources }
   if (!payload.analysis || typeof payload.analysis !== 'object') {
     throw new ProposalError('更新分析需要提供 analysis 对象', { code: 'ANALYSIS_INVALID' })
   }
+  const scopeCheck = checkAnalysisScope(merged, project)
+  const autoRegistered = registerAnalysisApplications(merged, project, user)
+  merged.autoRegisteredApplications = autoRegistered.created
+  merged.unknownApplications = autoRegistered.failed.map((item) => item.name)
+  merged.inScopeIntegrations = scopeCheck.inScopeIntegrations
   checkFunctionNames(merged.functions, req.title)
+  for (const design of merged.applicationDesigns) checkFunctionNames(design.functions, req.title)
   const version = nextVersion('requirement_versions', req.id)
   run(
     'INSERT INTO requirement_versions (id, requirement_id, version, analysis_json, note, created_by, created_at) VALUES (?,?,?,?,?,?,?)',
@@ -152,35 +399,448 @@ registerAction('update_analysis', ({ payload, req, user, project }) => {
     requirementId: req.id,
     type: 'analysis-version',
     message: `更新分析版本 V${version}`,
-    payload: { version, note: payload.note || '' },
+    payload: {
+      version,
+      note: payload.note || '',
+      autoRegisteredApplications: autoRegistered.created,
+      unknownApplications: merged.unknownApplications,
+    },
     actorId: user.id,
   })
-  return { version }
+  return { version, autoRegisteredApplications: autoRegistered.created, unknownApplications: merged.unknownApplications }
 })
+
+function flowchartSkill(projectId, requested) {
+  const rows = all(
+    `SELECT s.slug, s.version FROM project_skills ps JOIN skills s ON s.id = ps.skill_id
+      WHERE ps.project_id = ? AND ps.enabled = 1 AND s.slug IN ('archify', 'prd-visuals')`,
+    projectId,
+  )
+  const bound = new Map(rows.map((row) => [row.slug, row]))
+  const slug = ['archify', 'prd-visuals'].find((name) => (name === requested && bound.has(name)) || bound.has(name)) || ''
+  return slug ? { slug, version: bound.get(slug).version } : null
+}
+
+const DIAGRAM_TYPES = {
+  business: '业务流程图',
+  architecture: '系统架构图',
+  function: '功能流程图',
+  dataflow: '数据流程图',
+  sequence: '时序图',
+}
+
+const DIAGRAM_ALIASES = {
+  business: 'business', 业务流程: 'business', 业务流程图: 'business',
+  architecture: 'architecture', 系统架构: 'architecture', 系统架构图: 'architecture', 架构图: 'architecture',
+  function: 'function', 功能流程: 'function', 功能流程图: 'function', 流程: 'function',
+  dataflow: 'dataflow', data_flow: 'dataflow', 数据流: 'dataflow', 数据流程图: 'dataflow', 数据流图: 'dataflow',
+  sequence: 'sequence', 时序: 'sequence', 时序图: 'sequence', 序列图: 'sequence',
+}
+
+function normalizeDiagramType(value) {
+  const key = String(value || '').trim()
+  if (!key) return 'function'
+  const type = DIAGRAM_ALIASES[key]
+  if (!type) {
+    throw new ProposalError(`不支持的图类型：${key}`, {
+      code: 'FLOWCHART_DIAGRAM_TYPE_INVALID',
+      details: { diagramTypes: Object.keys(DIAGRAM_TYPES) },
+    })
+  }
+  return type
+}
+
+/** 时序图用参与方消息表达，其它图类型用节点与边。 */
+function flowchartStepsOf(payload) {
+  if (Array.isArray(payload.steps) || Array.isArray(payload.nodes)) return payload.steps || payload.nodes
+  if (Array.isArray(payload.messages)) {
+    return payload.messages.map((message) => {
+      const source = message && typeof message === 'object' ? message : { text: message }
+      const from = String(source.from || source.source || '').trim()
+      const to = String(source.to || source.target || '').trim()
+      const text = String(source.text || source.name || source.message || '').trim()
+      return { name: [from, to].filter(Boolean).join(' → ') + (text ? '：' + text : '') }
+    })
+  }
+  return []
+}
+
+/**
+ * Why the chart looks the way it does: the skill must state the business
+ * scenario and which analysis fields it read before a chart is accepted.
+ */
+function flowchartBasis(payload) {
+  const source = payload && typeof payload.basis === 'object' && payload.basis ? payload.basis : null
+  if (!source) {
+    throw new ProposalError('生成流程图前需先说明业务场景与引用的分析内容（basis）', {
+      code: 'FLOWCHART_BASIS_REQUIRED',
+      details: { fields: ['scenario', 'refs'] },
+    })
+  }
+  const scenario = String(source.scenario || '').trim()
+  const refs = (Array.isArray(source.refs) ? source.refs : [])
+    .map((ref) => String(ref || '').trim())
+    .filter(Boolean)
+  if (scenario.length < 10) {
+    throw new ProposalError('流程图生成依据中的业务场景说明过短（至少 10 字）', { code: 'FLOWCHART_BASIS_EMPTY' })
+  }
+  if (refs.length === 0) {
+    throw new ProposalError('流程图生成依据需要至少引用一条分析内容（flows、功能设计、集成等）', { code: 'FLOWCHART_BASIS_EMPTY' })
+  }
+  return { scenario, refs }
+}
+
+function namesOf(list) {
+  return (Array.isArray(list) ? list : [])
+    .map((item) => String(typeof item === 'string' ? item : (item && (item.name || item.title || item.system)) || '').trim())
+    .filter(Boolean)
+}
+
+/** Everything a chart may legitimately cite from the confirmed analysis. */
+function analysisRefIndex(analysis) {
+  const designs = Array.isArray(analysis.applicationDesigns) ? analysis.applicationDesigns : []
+  const systems = Array.isArray(analysis.integrationSystems) ? analysis.integrationSystems : []
+  return {
+    flows: namesOf(analysis.flows),
+    functions: [...namesOf(analysis.functions), ...designs.flatMap((design) => namesOf(design.functions))],
+    rules: [...namesOf(analysis.rules), ...designs.flatMap((design) => namesOf(design.rules))],
+    integrations: [
+      ...namesOf(analysis.integration || analysis.integrations),
+      ...systems.map((system) => system.system),
+      ...systems.flatMap((system) => namesOf(system.items)),
+    ],
+  }
+}
+
+const REF_PREFIXES = {
+  flows: 'flows', flow: 'flows', 流程: 'flows',
+  functions: 'functions', function: 'functions', 功能: 'functions',
+  rules: 'rules', rule: 'rules', 规则: 'rules',
+  integrations: 'integrations', integration: 'integrations', systems: 'integrations', 集成: 'integrations',
+}
+
+/** True when a ref names (or quotes) an analysis item; loose enough for arrows. */
+function refResolvable(ref, index) {
+  const text = String(ref || '').trim()
+  if (!text) return false
+  const split = text.indexOf(':')
+  const prefix = split > 0 ? REF_PREFIXES[text.slice(0, split).trim().toLowerCase()] : ''
+  const value = split > 0 ? text.slice(split + 1).trim() : text
+  const pools = prefix ? [index[prefix]] : Object.values(index)
+  return pools.some((pool) => (pool || []).some((name) => (
+    value === name || value.includes(name) || name.includes(value)
+  )))
+}
+
+function assertAnalysisVersion(payload, analysis) {
+  const declared = payload && payload.analysisVersion != null ? payload.analysisVersion : payload && payload.analysis_version
+  if (declared == null || String(declared).trim() === '') return
+  if (Number(declared) !== Number(analysis.version)) {
+    throw new ProposalError(`提案依据的分析版本 V${declared} 已过期，当前为 V${analysis.version}，请重新读取分析`, {
+      code: 'ANALYSIS_VERSION_STALE',
+      details: { declared: Number(declared), current: Number(analysis.version) },
+    })
+  }
+}
+
+const FLOWCHART_HTML_LIMIT = 2 * 1024 * 1024
+
+/**
+ * Skill-authored chart HTML is stored and served as-is, so scripts, embedded
+ * frames, external styles/scripts and event handlers are stripped first.
+ */
+function sanitizeSkillHtml(raw) {
+  const html = String(raw || '').trim()
+  if (!html) return ''
+  if (Buffer.byteLength(html) > FLOWCHART_HTML_LIMIT) {
+    throw new ProposalError('技能产出的流程图 HTML 超过 2 MB 上限', {
+      code: 'FLOWCHART_HTML_TOO_LARGE',
+      details: { limit: FLOWCHART_HTML_LIMIT, bytes: Buffer.byteLength(html) },
+    })
+  }
+  return html
+    .replace(/<(script|iframe|object|embed|base)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<(script|iframe|object|embed|base|link)\b[^>]*\/?>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(href|src|xlink:href)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"')
+    .replace(/(href|src|xlink:href)\s*=\s*javascript:[^\s>]+/gi, '$1="#"')
+    .trim()
+}
+
+registerAction('generate_flowchart', ({ payload, req, user, project }) => {
+  requireAction(user.role, 'requirement.analyze')
+  requireStatus(req, ['需求分析中', '需求评审中'], '只有分析中或评审中的需求可以生成流程图')
+  const analysis = latest('requirement_versions', req.id)
+  if (!analysis) throw new ProposalError('生成流程图前需要先有分析版本', { code: 'ANALYSIS_MISSING' })
+  assertAnalysisVersion(payload, analysis)
+  const analysisData = parseJson(analysis.analysis_json, {}) || {}
+  const diagramType = normalizeDiagramType(payload.diagramType || payload.diagram_type)
+  const basis = flowchartBasis(payload)
+  const unresolved = basis.refs.filter((ref) => !refResolvable(ref, analysisRefIndex(analysisData)))
+  if (unresolved.length) {
+    throw new ProposalError(`流程图依据引用了分析中不存在的内容：${unresolved.join('、')}`, {
+      code: 'FLOWCHART_BASIS_UNKNOWN',
+      details: { unresolved },
+    })
+  }
+  const steps = normalizeFlowchartSteps(flowchartStepsOf(payload))
+  if (steps.length === 0) {
+    throw new ProposalError('流程图至少需要一个有效步骤（steps、nodes 或 messages）', { code: 'FLOWCHART_EMPTY' })
+  }
+  const requested = String(payload.renderer || '').trim()
+  const skill = flowchartSkill(project.id, requested)
+  if (diagramType !== 'function' && (!skill || skill.slug !== 'archify')) {
+    throw new ProposalError(`「${DIAGRAM_TYPES[diagramType]}」需要项目启用 archify 技能后生成`, {
+      code: 'FLOWCHART_RENDERER_REQUIRED',
+      details: { diagramType },
+    })
+  }
+  if (String(payload.html || '').trim() && !skill) {
+    throw new ProposalError('提交技能 HTML 前需先在项目中启用 archify 或 prd-visuals', {
+      code: 'FLOWCHART_HTML_NOT_ALLOWED',
+      details: { requested },
+    })
+  }
+  const skillHtml = sanitizeSkillHtml(payload.html)
+  const renderer = skill ? (requested || skill.slug) : 'builtin'
+  const title = nonEmpty(
+    payload.title || req.title + ' · ' + DIAGRAM_TYPES[diagramType],
+    '流程图缺少标题',
+    'FLOWCHART_TITLE_REQUIRED',
+  )
+  const htmlSource = skillHtml ? 'skill' : 'builtin'
+  const html = skillHtml || renderFlowchartHtml({
+    title,
+    steps,
+    renderer,
+    skill: skill ? `${skill.slug}@${skill.version}` : '内置确定性渲染器',
+  })
+  const id = uid('FC-')
+  run(
+    `INSERT INTO flowcharts (id, requirement_id, analysis_version, renderer, skill_slug, skill_version,
+      source_json, html, html_size, html_sha256, created_by, created_at, updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    id, req.id, analysis.version, renderer, skill ? skill.slug : '', skill ? skill.version : '',
+    JSON.stringify({ title, diagramType, steps, basis, htmlSource, skillTrace: payload.skillTrace || [] }),
+    html, Buffer.byteLength(html),
+    crypto.createHash('sha256').update(html).digest('hex'), user.id, now(), now(),
+  )
+  logEvent({
+    projectId: project.id,
+    requirementId: req.id,
+    type: 'flowchart-version',
+    message: `生成${DIAGRAM_TYPES[diagramType]} ${id}`,
+    payload: { id, renderer, skill: skill ? skill.slug : 'builtin', diagramType, steps: steps.length, htmlSource },
+    actorId: user.id,
+  })
+  recordAudit({ user, projectId: project.id }, 'flowchart.generate', 'requirement', req.id, null,
+    { flowchartId: id, renderer, diagramType, htmlSource })
+  return { flowchartId: id, renderer, skill: skill ? skill.slug : 'builtin', diagramType, steps: steps.length, htmlSource }
+})
+
+const DESIGN_TOKEN_RULES = {
+  accent: 'color', text: 'color', muted: 'color', background: 'color', border: 'color',
+  radius: 'length', fontSize: 'length', fontFamily: 'text',
+}
+const DESIGN_TOKEN_KEYS = Object.keys(DESIGN_TOKEN_RULES)
+const DESIGN_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i
+const DESIGN_LENGTH = /^\d+(?:\.\d+)?px$/
+
+function normalizeDesignTokens(raw, appName) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const tokens = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (!DESIGN_TOKEN_RULES[key]) {
+      throw new ProposalError(`设计规范令牌包含未知键：${key}`, {
+        code: 'PROTOTYPE_DESIGN_TOKEN_INVALID',
+        details: { application: appName, token: key, allowed: DESIGN_TOKEN_KEYS },
+      })
+    }
+    const text = String(value == null ? '' : value).trim()
+    if (!text) continue
+    if (DESIGN_TOKEN_RULES[key] === 'color' && !DESIGN_COLOR.test(text)) {
+      throw new ProposalError(`「${appName}」的颜色令牌「${key}」必须是 #rgb 或 #rrggbb`, {
+        code: 'PROTOTYPE_DESIGN_TOKEN_INVALID', details: { application: appName, token: key, value: text },
+      })
+    }
+    if (DESIGN_TOKEN_RULES[key] === 'length' && !DESIGN_LENGTH.test(text)) {
+      throw new ProposalError(`「${appName}」的长度令牌「${key}」必须是像素值（如 10px）`, {
+        code: 'PROTOTYPE_DESIGN_TOKEN_INVALID', details: { application: appName, token: key, value: text },
+      })
+    }
+    if (text.length > 120) {
+      throw new ProposalError(`「${appName}」的令牌「${key}」过长`, {
+        code: 'PROTOTYPE_DESIGN_TOKEN_INVALID', details: { application: appName, token: key },
+      })
+    }
+    tokens[key] = text
+  }
+  return tokens
+}
+
+function designSpecEntry(entry, name, project, applicationId) {
+  const sources = (Array.isArray(entry.sources) ? entry.sources : [])
+    .map((source) => String(source || '').trim())
+    .filter(Boolean)
+  if (sources.length === 0) {
+    throw new ProposalError(`「${name}」的 designSpec 需要至少一条设计规范来源路径`, {
+      code: 'PROTOTYPE_DESIGN_SPEC_PATH', details: { application: name },
+    })
+  }
+  const normalized = sources.map((relPath) => {
+    try {
+      return resolveDesignSpecSource(project.id, applicationId || null, relPath)
+    } catch (error) {
+      throw new ProposalError(error.message || '设计规范来源不合法', {
+        code: 'PROTOTYPE_DESIGN_SPEC_PATH', details: { application: name, path: relPath },
+      })
+    }
+  })
+  return { name, applicationId: applicationId || null, sources: normalized, tokens: normalizeDesignTokens(entry.tokens, name) }
+}
+
+/**
+ * Apps with a design spec must declare which files and tokens the prototype
+ * follows; an app without one may still submit its spec, nothing is invented.
+ */
+function normalizeDesignSpec(payload, req, project) {
+  const source = payload && payload.designSpec && typeof payload.designSpec === 'object' ? payload.designSpec : null
+  const provided = source && Array.isArray(source.applications) ? source.applications : []
+  const byName = new Map()
+  for (const entry of provided) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new ProposalError('designSpec.applications 的每一项必须是对象', { code: 'PROTOTYPE_DESIGN_SPEC_INVALID' })
+    }
+    const name = String(entry.name || '').trim()
+    if (!name) throw new ProposalError('designSpec 应用条目缺少 name', { code: 'PROTOTYPE_DESIGN_SPEC_INVALID' })
+    if (byName.has(name)) throw new ProposalError(`designSpec 重复登记应用：${name}`, { code: 'PROTOTYPE_DESIGN_SPEC_INVALID' })
+    byName.set(name, entry)
+  }
+  const apps = listApplications(project.id, { includeDisabled: true })
+  const appIdOf = (name) => (apps.find((app) => app.name === name) || {}).id || null
+  const designDocs = docsForAnalysis(req, project).docs.filter((doc) => doc.kind === 'design')
+  const applications = []
+  const covered = new Set()
+  for (const doc of designDocs) {
+    const name = doc.applicationName || ''
+    if (!name) continue
+    const entry = byName.get(name)
+    if (!entry) {
+      if (doc.scope === 'missing') continue
+      throw new ProposalError(`「${name}」已配置设计规范，生成原型前需在 designSpec 中提交来源与令牌`, {
+        code: 'PROTOTYPE_DESIGN_SPEC_REQUIRED',
+        details: { application: name, source: doc.relPath },
+      })
+    }
+    applications.push(designSpecEntry(entry, name, project, doc.applicationId || appIdOf(name)))
+    covered.add(name)
+  }
+  for (const [name, entry] of byName) {
+    if (covered.has(name)) continue
+    applications.push(designSpecEntry(entry, name, project, appIdOf(name)))
+  }
+  return applications.length ? { applications } : null
+}
+
+/** Every function the current analysis can back, with its owning application. */
+function analysisFunctionIndex(analysisData) {
+  const index = new Map()
+  const designs = Array.isArray(analysisData.applicationDesigns) ? analysisData.applicationDesigns : []
+  for (const design of designs) {
+    for (const item of Array.isArray(design.functions) ? design.functions : []) {
+      const fn = normalizeFunctionEntry(item)
+      if (fn.name && !index.has(fn.name)) index.set(fn.name, { ...fn, app: design.name || '' })
+    }
+  }
+  for (const item of Array.isArray(analysisData.functions) ? analysisData.functions : []) {
+    const fn = normalizeFunctionEntry(item)
+    if (fn.name && !index.has(fn.name)) index.set(fn.name, { ...fn, app: '' })
+  }
+  return index
+}
+
+/** Page functions inherit description/fields/states/interactions from analysis. */
+function enrichPrototypePages(pages, analysisData) {
+  const index = analysisFunctionIndex(analysisData)
+  return pages.map((page) => {
+    const functions = page.functions.map((raw) => {
+      const provided = typeof raw === 'string' ? { name: raw } : (raw || {})
+      const name = String(provided.name || provided.title || '').trim()
+      const base = index.get(name)
+      if (!base) {
+        throw new ProposalError(`原型页面「${page.name}」引用了分析中不存在的功能：${name || '（空）'}`, {
+          code: 'PROTOTYPE_FUNCTION_UNKNOWN',
+          details: { page: page.name, function: name },
+        })
+      }
+      return {
+        ...base,
+        ...provided,
+        name,
+        app: String(provided.app || page.app || base.app || '').trim(),
+        module: String(provided.module || page.module || base.module || '').trim(),
+        description: String(provided.description || base.description || '').trim(),
+        acceptance: String(provided.acceptance || base.acceptance || '').trim(),
+        fields: provided.fields && provided.fields.length ? normalizeFields(provided.fields) : base.fields,
+        states: provided.states && provided.states.length ? normalizeStates(provided.states) : base.states,
+        interactions: asFunctionList(provided.interactions || provided.interaction).length
+          ? asFunctionList(provided.interactions || provided.interaction)
+          : base.interactions,
+      }
+    })
+    const app = String(page.app || functions.find((fn) => fn.app)?.app || '').trim()
+    const module = String(page.module || functions.find((fn) => fn.module)?.module || '').trim()
+    return {
+      ...page,
+      app,
+      module,
+      functions,
+      states: normalizeStates(page.states),
+      interactions: asFunctionList(page.interactions || page.interaction),
+    }
+  })
+}
+
+function normalizePrototypePages(raw, { requireModule = true, analysis: analysisData = null } = {}) {
+  let pages = (Array.isArray(raw) ? raw : []).map((page) => ({
+    ...page,
+    name: nonEmpty(page?.name, '原型页面缺少名称', 'PROTOTYPE_PAGE_NAME'),
+    app: String((page && (page.app || page.application)) || '').trim(),
+    module: String((page && page.module) || '').trim(),
+    functions: Array.isArray(page?.functions) ? page.functions : [],
+  }))
+  if (pages.length === 0) throw new ProposalError('原型至少需要一页', { code: 'PROTOTYPE_EMPTY' })
+  if (analysisData) pages = enrichPrototypePages(pages, analysisData)
+  for (const page of pages) {
+    if (page.functions.length === 0) {
+      throw new ProposalError(`原型页面「${page.name}」缺少功能说明`, { code: 'PROTOTYPE_FUNCTION_MISSING' })
+    }
+    if (requireModule && !page.module) {
+      throw new ProposalError(`原型页面「${page.name}」缺少所属模块（module）`, { code: 'PROTOTYPE_MODULE_REQUIRED' })
+    }
+  }
+  return pages
+}
 
 registerAction('generate_prototype', ({ payload, req, user, project }) => {
   requireAction(user.role, 'prototype.generate')
   requireStatus(req, ['需求分析中', '需求评审中'], '只有分析中或评审中的需求可以生成原型')
   const analysis = latest('requirement_versions', req.id)
   if (!analysis) throw new ProposalError('生成原型前需要先有分析版本', { code: 'ANALYSIS_MISSING' })
-  const pages = Array.isArray(payload.pages) ? payload.pages : []
-  if (pages.length === 0) throw new ProposalError('原型至少需要一页', { code: 'PROTOTYPE_EMPTY' })
-  for (const page of pages) {
-    const name = nonEmpty(page?.name, '原型页面缺少名称', 'PROTOTYPE_PAGE_NAME')
-    const functions = Array.isArray(page?.functions) ? page.functions : []
-    if (functions.length === 0) {
-      throw new ProposalError(`原型页面「${name}」缺少功能说明`, { code: 'PROTOTYPE_FUNCTION_MISSING' })
-    }
-  }
+  assertAnalysisVersion(payload, analysis)
+  const pages = normalizePrototypePages(payload.pages, { analysis: parseJson(analysis.analysis_json, {}) || {} })
+  const designSpec = normalizeDesignSpec(payload, req, project)
   const version = nextVersion('prototypes', req.id)
   run(
-    'INSERT INTO prototypes (id, requirement_id, version, pages_json, status, analysis_version, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)',
+    'INSERT INTO prototypes (id, requirement_id, version, pages_json, status, analysis_version, skill_trace_json, design_spec_json, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
     uid('PT-'),
     req.id,
     version,
     JSON.stringify(pages),
     'draft',
     analysis.version,
+    Array.isArray(payload.skillTrace) ? JSON.stringify(payload.skillTrace) : null,
+    designSpec ? JSON.stringify(designSpec) : null,
     user.id,
     now(),
   )
@@ -189,7 +849,11 @@ registerAction('generate_prototype', ({ payload, req, user, project }) => {
     requirementId: req.id,
     type: 'prototype-version',
     message: `生成原型 V${version}`,
-    payload: { version, pages: pages.length },
+    payload: {
+      version,
+      pages: pages.length,
+      designSpec: designSpec ? designSpec.applications.length : 0,
+    },
     actorId: user.id,
   })
   recordAudit({ user, projectId: project.id }, 'prototype.generate', 'requirement', req.id, null, { version })
@@ -201,17 +865,17 @@ registerAction('revise_prototype', ({ payload, req, user, project }) => {
   const base = latest('prototypes', req.id)
   if (!base) throw new ProposalError('还没有原型版本，请先生成原型', { code: 'PROTOTYPE_MISSING' })
   const instruction = nonEmpty(payload.instruction, '改稿需要说明修改意图', 'PROTOTYPE_INSTRUCTION_REQUIRED')
-  const pages = Array.isArray(payload.pages) ? payload.pages : parseJson(base.pages_json, []) || []
-  if (pages.length === 0) throw new ProposalError('原型至少需要一页', { code: 'PROTOTYPE_EMPTY' })
+  const pages = normalizePrototypePages(payload.pages || parseJson(base.pages_json, []), { requireModule: false })
   const version = nextVersion('prototypes', req.id)
   run(
-    'INSERT INTO prototypes (id, requirement_id, version, pages_json, status, analysis_version, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)',
+    'INSERT INTO prototypes (id, requirement_id, version, pages_json, status, analysis_version, design_spec_json, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
     uid('PT-'),
     req.id,
     version,
     JSON.stringify(pages),
     'draft',
     base.analysis_version,
+    base.design_spec_json || null,
     user.id,
     now(),
   )
@@ -250,23 +914,233 @@ function analysisSections(analysis) {
     description: typeof analysis.description === 'string' ? analysis.description : '',
     flows: list(analysis.flows),
     functions: list(analysis.functions),
+    rules: list(analysis.rules),
+    supportFunctions: list(analysis.supportFunctions),
     integration: list(analysis.integration || analysis.integrations),
     acceptance: list(analysis.acceptance),
   }
 }
 
-function buildSpecContent({ req, analysis, prototype }) {
+function asTextList(value) {
+  if (Array.isArray(value)) return value.map((item) => textOf(item)).filter(Boolean)
+  if (value == null) return []
+  const raw = typeof value === 'object' ? (value.value || value.text || value.label || '') : String(value)
+  return String(raw).split(/[\n、;；,，]/).map((item) => item.trim()).filter(Boolean)
+}
+
+function clarificationAnswer(answers, key) {
+  const raw = answers[key]
+  if (raw == null) return ''
+  if (typeof raw === 'string') return raw.trim()
+  if (typeof raw === 'object' && !Array.isArray(raw)) return String(raw.value || raw.text || raw.label || '').trim()
+  return asTextList(raw).join('、')
+}
+
+const THUMBNAIL_MAX_BYTES = 300 * 1024
+
+/** Latest cached page thumbnail, inlined only when it is already on disk. */
+function inlinePrototypeThumbnail(projectId, prototypeId, page) {
+  try {
+    const dir = path.join(projectWorkspaceRoot(projectId), 'previews', 'thumbs')
+    if (!fs.existsSync(dir)) return null
+    const prefix = `prototype-${prototypeId}-${page}-`
+    const files = fs.readdirSync(dir).filter((name) => name.startsWith(prefix) && name.endsWith('.png'))
+    if (!files.length) return null
+    files.sort((a, b) => fs.statSync(path.join(dir, b)).mtimeMs - fs.statSync(path.join(dir, a)).mtimeMs)
+    const file = path.join(dir, files[0])
+    if (fs.statSync(file).size > THUMBNAIL_MAX_BYTES) return null
+    return `data:image/png;base64,${fs.readFileSync(file).toString('base64')}`
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The spec chapter renderer can only assemble what exists upstream. Gaps are
+ * reported together so one round of analysis updates closes them all.
+ */
+function flowchartSources(reqId) {
+  return all('SELECT source_json FROM flowcharts WHERE requirement_id = ?', reqId)
+    .map((row) => parseJson(row.source_json, {}) || {})
+}
+
+function analysisReadiness(reqId, analysis) {
+  const designs = Array.isArray(analysis.applicationDesigns) ? analysis.applicationDesigns : []
+  const functions = []
+  for (const design of designs) {
+    for (const fn of Array.isArray(design.functions) ? design.functions : []) functions.push(fn)
+  }
+  if (!functions.length) {
+    for (const fn of Array.isArray(analysis.functions) ? analysis.functions : []) functions.push(fn)
+  }
+  const undocumented = functions
+    .map((fn) => (typeof fn === 'string' ? { name: fn } : fn || {}))
+    .filter((fn) => fn.name && !String(fn.description || '').trim() && !String(fn.acceptance || '').trim())
+    .map((fn) => 'functions:' + fn.name)
+  const gaps = [...undocumented]
+  if (!designs.length) gaps.push('applicationDesigns')
+  const hasCharts = Number(get('SELECT COUNT(*) AS n FROM flowcharts WHERE requirement_id = ?', reqId)?.n || 0) > 0
+  const plans = Array.isArray(analysis.diagramPlan) ? analysis.diagramPlan : []
+  if (!plans.length && !hasCharts) gaps.push('diagramPlan')
+  return gaps
+}
+
+function buildSpecContent({ req, analysis, prototype, version, analysisVersion, skill, createdAt }) {
   const parts = analysisSections(analysis)
-  const chapter = (id, title, body) => `<section class="req-chapter" id="${id}"><h2>${title}</h2>${body}</section>`
+  const designs = Array.isArray(analysis.applicationDesigns) ? analysis.applicationDesigns : []
+  const systems = Array.isArray(analysis.integrationSystems) ? analysis.integrationSystems : []
+  const pages = parseJson(prototype?.pages_json, []) || []
+  const clarification = parseJson(req.clarification_json, {}) || {}
+  const answers = clarification.answers || clarification
+  const chapter = (id, body) => `<section class="req-chapter" id="${id}"><h2>${chapterTitle(id)}</h2>${body}</section>`
   const ul = (items) => (items.length ? `<ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '<p>待补充</p>')
-  const pages = (parseJson(prototype?.pages_json, []) || [])
+  const answer = (key) => clarificationAnswer(answers, key)
+
+  const involvedApps = parseJson(req.involved_apps_json, []) || []
+  const overview = `<p>${escapeHtml(parts.description || req.title)}</p><div class="meta-grid">`
+    + `<div><span>目标</span><p>${escapeHtml(answer('goal') || '待补充')}</p></div>`
+    + `<div><span>范围</span><p>${escapeHtml(answer('scope') || '待补充')}</p></div>`
+    + `<div><span>边界</span><p>${escapeHtml(answer('boundary') || '待补充')}</p></div>`
+    + `<div><span>涉及应用</span><p>${escapeHtml(involvedApps.join('、') || '待补充')}</p></div>`
+    + '</div>'
+
+  const flowcharts = all(
+    'SELECT analysis_version, skill_slug, skill_version, source_json FROM flowcharts WHERE requirement_id = ? ORDER BY created_at ASC',
+    req.id,
+  ).map((row) => {
+    const source = parseJson(row.source_json, {}) || {}
+    return { ...row, diagramType: source.diagramType || '', title: source.title || '' }
+  })
+  const plans = Array.isArray(analysis.diagramPlan) ? analysis.diagramPlan : []
+  const planTable = plans.length
+    ? `<h3>图表计划</h3><table class="grid"><thead><tr><th>图类型</th><th>图题</th><th>场景</th><th>状态</th></tr></thead><tbody>${
+      plans.map((plan) => {
+        const done = flowcharts.some((row) => row.diagramType === plan.type)
+        return `<tr><td>${escapeHtml(DIAGRAM_TYPES[plan.type] || plan.type)}</td><td>${escapeHtml(plan.title || '待补充')}</td><td>${escapeHtml(plan.scenario || '待补充')}</td><td>${done ? '已生成' : '待生成'}</td></tr>`
+      }).join('')
+    }</tbody></table>`
+    : ''
+  const flowBody = planTable
+    + (parts.flows.length
+      ? `<h3>业务步骤</h3><ol>${parts.flows.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}</ol>`
+      : '<p>业务流程待补充</p>')
+    + (flowcharts.length
+      ? `<h3>流程图产物</h3><ul>${flowcharts.map((row) => `<li>${escapeHtml(DIAGRAM_TYPES[row.diagramType] || '流程图')}${row.title ? `：${escapeHtml(row.title)}` : ''}（分析版本 v${row.analysis_version}${row.skill_slug ? `；技能 ${escapeHtml(row.skill_slug)}@${escapeHtml(row.skill_version || '')}` : ''}）</li>`).join('')}</ul>`
+      : '')
+
+  const functionRows = []
+  for (const design of designs) {
+    for (const fn of design.functions || []) {
+      functionRows.push({
+        app: design.name,
+        module: fn.module || '通用',
+        name: fn.name || fn.title || '',
+        acceptance: fn.acceptance || '',
+      })
+    }
+  }
+  if (!functionRows.length) {
+    for (const name of parts.functions) functionRows.push({ app: '通用', module: '通用', name, acceptance: '' })
+  }
+  const functionTable = functionRows.length
+    ? `<table class="grid"><thead><tr><th>应用</th><th>模块</th><th>功能</th><th>验收口径</th></tr></thead><tbody>`
+      + functionRows.map((row) => `<tr><td>${escapeHtml(row.app || '待补充')}</td><td>${escapeHtml(row.module)}</td><td>${escapeHtml(row.name || '待补充')}</td><td>${escapeHtml(row.acceptance || '待补充')}</td></tr>`).join('')
+      + '</tbody></table>'
+    : '<p>功能清单待补充</p>'
+  const requirementsBody = `<h3>角色</h3>${ul(asTextList(answer('roles')))}
+    <h3>场景</h3>${parts.flows.length ? `<ol>${parts.flows.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}</ol>` : '<p>场景待补充</p>'}
+    <h3>功能清单</h3>${functionTable}`
+
+  const functionFields = (fn) => {
+    if (!fn || typeof fn !== 'object') return ''
+    const fields = Array.isArray(fn.fields) ? fn.fields : []
+    const states = Array.isArray(fn.states) ? fn.states : []
+    const interactions = Array.isArray(fn.interactions) ? fn.interactions : []
+    const rows = fields.map((field) => `<tr><td>${escapeHtml(textOf(field.name))}</td><td>${escapeHtml(textOf(field.type || '文本'))}</td><td>${field.required ? '必填' : '可选'}</td><td>${escapeHtml(textOf(field.note))}</td></tr>`).join('')
+    const fieldTable = rows
+      ? `<table class="grid"><thead><tr><th>字段</th><th>类型</th><th>必填</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>`
+      : '<p class="muted">分析未提供字段</p>'
+    const stateLine = states.length
+      ? `<p class="muted">状态：${escapeHtml(states.map((state) => textOf(state.name) + (state.description ? '（' + textOf(state.description) + '）' : '')).join('、'))}</p>`
+      : ''
+    const interactionLine = interactions.length
+      ? `<p class="muted">交互：${escapeHtml(interactions.map(textOf).filter(Boolean).join('；'))}</p>`
+      : ''
+    return fieldTable + stateLine + interactionLine
+  }
+
+  const moduleBlocks = (design) => groupByModule(design).map((group) => `<div class="module"><h4>${escapeHtml(group.label)}</h4>`
+    + (group.functions.length
+      ? `<h5>功能说明</h5><ul>${group.functions.map((fn) => {
+        const detail = typeof fn === 'string' ? '' : textOf(fn.description || fn.detail)
+        const acceptance = typeof fn === 'string' ? '' : textOf(fn.acceptance)
+        return `<li>${escapeHtml(nameOf(fn))}${detail ? `：${escapeHtml(detail)}` : ''}${acceptance ? `（验收：${escapeHtml(acceptance)}）` : ''}${functionFields(fn)}</li>`
+      }).join('')}</ul>`
+      : '')
+    + (group.rules.length ? `<h5>业务规则说明</h5><ul>${group.rules.map((rule) => `<li>${escapeHtml(nameOf(rule))}</li>`).join('')}</ul>` : '')
+    + (group.support.length ? `<h5>支撑功能说明</h5><p>${escapeHtml(group.support.map(nameOf).join('、'))}</p>` : '')
+    + '</div>').join('')
+
+  const designBlocks = designs.length
+    ? designs
+    : [{ name: '通用', summary: '', functions: analysis.functions, rules: analysis.rules, supportFunctions: analysis.supportFunctions }]
+  const functionChapter = designBlocks.some((design) => (design.functions || []).length || (design.rules || []).length || (design.supportFunctions || []).length)
+    ? designBlocks.map((design) => `<article><h3>${escapeHtml(design.name || '未标注应用')}</h3>`
+      + (design.summary ? `<p>${escapeHtml(design.summary)}</p>` : '')
+      + moduleBlocks(design)
+      + '</article>').join('')
+    : '<p>功能说明待补充</p>'
+
+  const integrationChapter = (systems.length
+    ? systems.map((system) => `<h3>${escapeHtml(system.system || '未命名系统')}</h3>`
+      + (system.direction ? `<p>方向：${escapeHtml(system.direction)}</p>` : '')
+      + (system.description ? `<p>${escapeHtml(system.description)}</p>` : '')
+      + (system.items.length
+        ? `<ul>${system.items.map((point) => `<li>${escapeHtml(point.name)}${point.detail ? `：${escapeHtml(point.detail)}` : ''}</li>`).join('')}</ul>`
+        : '<p>集成功能点待补充</p>')).join('')
+    : ul(parts.integration))
+    + `<h3>验收口径</h3>${ul(parts.acceptance)}`
+
+  const grouped = new Map()
+  pages.forEach((page, index) => {
+    const app = String(page.app || page.application || '').trim() || '未标注应用'
+    if (!grouped.has(app)) grouped.set(app, [])
+    grouped.get(app).push({ page, index })
+  })
+  const appendixA = grouped.size
+    ? [...grouped.entries()].map(([app, items]) => `<h3>${escapeHtml(app)}</h3><div class="page-grid">${
+      items.map(({ page, index }) => {
+        const title = page.name || page.title || `页面 ${index + 1}`
+        const module = page.module ? String(page.module) : ''
+        const image = inlinePrototypeThumbnail(req.project_id, prototype.id, index)
+        return `<figure class="page-card">${
+          image ? `<img src="${image}" alt="${escapeHtml(title)}">` : '<div class="thumb-missing">暂无缩略图</div>'
+        }<figcaption><strong>${escapeHtml(title)}</strong><div class="page-meta">${module ? `<span>模块：${escapeHtml(module)}</span>` : ''}</div></figcaption></figure>`
+      }).join('')
+    }</div>`).join('')
+    : '<p>原型页面待补充</p>'
+
+  const round = Number(get('SELECT MAX(round) AS r FROM reviews WHERE requirement_id = ?', req.id)?.r || 0)
+  const appendixB = `<table class="grid"><tbody>`
+    + `<tr><th>需求</th><td>${escapeHtml(req.code || '未编号')} ${escapeHtml(req.title)}</td></tr>`
+    + `<tr><th>分析版本</th><td>V${analysisVersion}</td></tr>`
+    + `<tr><th>原型版本</th><td>V${prototype.version}（已确认）</td></tr>`
+    + `<tr><th>生成技能</th><td>${escapeHtml(skill ? `${skill.slug}@${skill.version}` : '内核模板')}</td></tr>`
+    + `<tr><th>生成时间</th><td>${escapeHtml(createdAt)}</td></tr>`
+    + `<tr><th>评审轮次</th><td>${round ? `已发起 ${round} 轮` : '未发起'}</td></tr>`
+    + `<tr><th>图计划完成度</th><td>${plans.length
+      ? `${plans.filter((plan) => flowcharts.some((row) => row.diagramType === plan.type)).length} / ${plans.length}`
+      : flowcharts.length ? `${flowcharts.length} 张（未登记图计划）` : '无图计划'}</td></tr>`
+    + `</tbody></table><h3>变更记录</h3><ul><li>V${version}：首次生成（分析 V${analysisVersion}，原型 V${prototype.version}）。</li></ul>`
+
   return [
-    chapter('overview', '一、需求概述', `<p>${escapeHtml(parts.description || req.title)}</p>`),
-    chapter('clarify', '二、澄清信息', `<p>${escapeHtml(req.title)}</p>`),
-    chapter('flow', '三、业务流程', ul(parts.flows)),
-    chapter('functions', '四、功能清单', ul(parts.functions.map((name) => `${name}（原型页 ${pages.length} 页）`))),
-    chapter('integration', '五、集成与验收', ul([...parts.integration, ...parts.acceptance])),
-    chapter('appendix-a', '附录 A：原型页面', ul(pages.map((page) => String(page.name || '')))),
+    chapter('overview', overview),
+    chapter('flow', flowBody),
+    chapter('requirements', requirementsBody),
+    chapter('functions', functionChapter),
+    chapter('integration', integrationChapter),
+    chapter('appendix-a', appendixA),
+    chapter('appendix-b', appendixB),
   ].join('')
 }
 
@@ -283,35 +1157,143 @@ registerAction('generate_spec', ({ req, user, project }) => {
   if (!prototype || prototype.status !== 'confirmed') {
     throw new ProposalError('原型尚未确认，不能生成说明书', { code: 'PROTOTYPE_UNCONFIRMED' })
   }
-  const content = buildSpecContent({ req, analysis: parseJson(analysis.analysis_json, {}), prototype })
-  const html = renderSpecTemplate(DEFAULT_SPEC_TEMPLATE, { docTitle: req.title, docSubtitle: req.code || '', content })
-  assertSpecSafety(html)
-  if (!/id="overview"/.test(html) || !/id="appendix-a"/.test(html)) {
-    throw new ProposalError('说明书缺少必需章节（总览或附录）', { code: 'SPEC_STRUCTURE_MISSING' })
+  const analysisData = parseJson(analysis.analysis_json, {}) || {}
+  const gaps = analysisReadiness(req.id, analysisData)
+  if (gaps.length) {
+    throw new ProposalError(`分析版本 V${analysis.version} 缺少说明书所需内容：${gaps.slice(0, 8).join('、')}${gaps.length > 8 ? ' 等' : ''}`, {
+      code: 'SPEC_ANALYSIS_INCOMPLETE',
+      details: { gaps, analysisVersion: analysis.version },
+    })
   }
   const version = nextVersion('specs', req.id)
+  const evidence = latestSkillEvidence(req.id, ['prd-assemble'])
+  const createdAt = now()
+  const content = buildSpecContent({
+    req,
+    analysis: analysisData,
+    prototype,
+    version,
+    analysisVersion: analysis.version,
+    skill: evidence,
+    createdAt,
+  })
+  const html = renderSpecTemplate(DEFAULT_SPEC_TEMPLATE, {
+    docTitle: req.title,
+    docSubtitle: req.code || '',
+    docNav: '需求说明书',
+    content,
+  })
+  assertSpecSafety(html)
+  assertSpecStructure(html, { docType: 'requirement', codes: [req.code].filter(Boolean) })
+  const markdown = content.replace(/<img\b[^>]*>/gi, '').replace(/<[^>]+>/g, '')
+  const specId = uid('SPEC-')
   run(
-    'INSERT INTO specs (id, requirement_id, version, markdown, html, analysis_version, prototype_version, status, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
-    uid('SPEC-'),
+    'INSERT INTO specs (id, requirement_id, version, markdown, html, analysis_version, prototype_version, status, created_by, created_at, skill_slug, skill_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+    specId,
     req.id,
     version,
-    content.replace(/<[^>]+>/g, ''),
+    markdown,
     html,
     analysis.version,
     prototype.version,
     'draft',
     user.id,
-    now(),
+    createdAt,
+    evidence ? evidence.slug : null,
+    evidence ? evidence.version : null,
   )
+  const quality = evaluateSpecQuality({ req, analysis: analysisData, prototype, specHtml: html, flowcharts: flowchartSources(req.id) })
+  saveSpecQuality({
+    requirementId: req.id,
+    specId,
+    specVersion: version,
+    conclusion: quality.conclusion,
+    findings: quality.findings,
+    checks: quality.checks,
+    sources: ['kernel'],
+    createdBy: user.id,
+  })
   logEvent({
     projectId: project.id,
     requirementId: req.id,
     type: 'spec-version',
-    message: `生成说明书 V${version}`,
-    payload: { version, analysisVersion: analysis.version, prototypeVersion: prototype.version },
+    message: `生成说明书 V${version}（质检${quality.conclusion === 'pass' ? '通过' : '需修改'}）`,
+    payload: {
+      version, analysisVersion: analysis.version, prototypeVersion: prototype.version,
+      skill: evidence ? `${evidence.slug}@${evidence.version}` : null,
+      quality: quality.conclusion,
+    },
     actorId: user.id,
   })
-  return { version }
+  return {
+    version,
+    specId,
+    quality: {
+      conclusion: quality.conclusion,
+      blockers: quality.findings.filter((item) => item.level === 'blocker').length,
+      findings: quality.findings,
+    },
+  }
+})
+
+registerAction('run_spec_quality', ({ payload, req, user, project }) => {
+  requireAction(user.role, 'spec.publish')
+  const spec = payload.specId
+    ? get('SELECT * FROM specs WHERE id = ? AND requirement_id = ?', payload.specId, req.id)
+    : latest('specs', req.id)
+  if (!spec) throw new ProposalError('还没有说明书版本，请先生成说明书', { code: 'SPEC_MISSING' })
+  const analysis = get(
+    'SELECT * FROM requirement_versions WHERE requirement_id = ? AND version = ?',
+    req.id, spec.analysis_version,
+  ) || latest('requirement_versions', req.id)
+  if (!analysis) throw new ProposalError('说明书缺少分析版本，无法质检', { code: 'ANALYSIS_MISSING' })
+  const versionedPrototype = get('SELECT * FROM prototypes WHERE requirement_id = ? AND version = ?', req.id, spec.prototype_version)
+  const prototype = versionedPrototype || latest('prototypes', req.id) || {}
+  const result = evaluateSpecQuality({
+    req,
+    analysis: parseJson(analysis.analysis_json, {}),
+    prototype,
+    specHtml: spec.html || '',
+    flowcharts: flowchartSources(req.id),
+  })
+  const modelFindings = Array.isArray(payload.findings) ? payload.findings : []
+  const findings = mergeFindings(result.findings, modelFindings)
+  const blockers = findings.filter((item) => item.level === 'blocker')
+  const conclusion = blockers.length ? 'blocked' : 'pass'
+  const evidence = latestSkillEvidence(req.id, ['prd-quality'])
+  const sources = ['kernel']
+  if (evidence) sources.push(`${evidence.slug}@${evidence.version}`)
+  const report = saveSpecQuality({
+    requirementId: req.id,
+    specId: spec.id,
+    specVersion: spec.version,
+    conclusion,
+    findings,
+    checks: result.checks,
+    sources,
+    skillSlug: evidence ? evidence.slug : null,
+    skillVersion: evidence ? evidence.version : null,
+    createdBy: user.id,
+  })
+  logEvent({
+    projectId: project.id,
+    requirementId: req.id,
+    type: 'spec-quality',
+    message: `说明书 V${spec.version} 质检${conclusion === 'pass' ? '通过' : '需修改'}`,
+    payload: { specId: spec.id, version: spec.version, conclusion, blockers: blockers.length, modelFindings: modelFindings.length },
+    actorId: user.id,
+  })
+  return {
+    specId: spec.id,
+    version: spec.version,
+    reportId: report.id,
+    quality: {
+      conclusion,
+      blockers: blockers.length,
+      suggestions: findings.length - blockers.length,
+      findings,
+    },
+  }
 })
 
 registerAction('publish_spec', ({ payload, req, user, project }) => {
@@ -319,16 +1301,32 @@ registerAction('publish_spec', ({ payload, req, user, project }) => {
   const spec = payload.specId ? get('SELECT * FROM specs WHERE id = ? AND requirement_id = ?', payload.specId, req.id) : latest('specs', req.id)
   if (!spec) throw new ProposalError('还没有说明书版本，请先生成说明书', { code: 'SPEC_MISSING' })
   if (spec.status === 'published') return { version: spec.version, alreadyPublished: true }
+  const report = latestSpecQuality(spec.id)
+  if (!report) {
+    throw new ProposalError('说明书尚未质检，请先重新质检或重新生成', {
+      statusCode: 409,
+      code: 'SPEC_QUALITY_REQUIRED',
+      details: { specId: spec.id, version: spec.version },
+    })
+  }
+  if (report.conclusion !== 'pass') {
+    const blockers = report.findings.filter((item) => item.level === 'blocker')
+    throw new ProposalError('说明书质检未通过，修复阻断项后才能发布', {
+      statusCode: 409,
+      code: 'SPEC_QUALITY_BLOCKED',
+      details: { specId: spec.id, version: spec.version, reportId: report.id, findings: blockers },
+    })
+  }
   run("UPDATE specs SET status = 'published' WHERE id = ?", spec.id)
   logEvent({
     projectId: project.id,
     requirementId: req.id,
     type: 'spec-publish',
     message: `发布说明书 V${spec.version}`,
-    payload: { version: spec.version },
+    payload: { version: spec.version, qualityReportId: report.id, checkedAt: report.createdAt },
     actorId: user.id,
   })
-  recordAudit({ user, projectId: project.id }, 'spec.publish', 'spec', spec.id, { status: 'draft' }, { status: 'published' })
+  recordAudit({ user, projectId: project.id }, 'spec.publish', 'spec', spec.id, { status: 'draft' }, { status: 'published', qualityReportId: report.id })
   return { version: spec.version }
 })
 
@@ -547,4 +1545,42 @@ registerAction('export_deliverable', ({ payload, project, user, role }) => {
   const id = nonEmpty(payload.id, '导出需要指定交付物', 'DELIVERABLE_ID_REQUIRED')
   const exported = exportDeliverable(project.id, kind, id, { format: payload.format || 'markdown' }, user)
   return { exportId: exported.export.id, fileName: exported.export.fileName, sha256: exported.export.sha256 }
+})
+
+registerAction('publish_baseline', ({ payload, project, user, role }) => {
+  if (!project) throw new ProposalError('生成产品基线需要项目上下文', { code: 'PROJECT_REQUIRED' })
+  const written = writeBaseline(project.id, {
+    name: payload.name,
+    content: payload.content,
+    basis: payload.basis,
+    applicationId: payload.applicationId || null,
+  }, user)
+  return {
+    relPath: written.doc.relPath,
+    name: written.doc.name,
+    applicationId: written.doc.applicationId || null,
+    bytes: written.doc.bytes,
+    backup: written.doc.backup,
+  }
+})
+
+registerAction('generate_memory_doc', ({ payload, project, user }) => {
+  if (!project) throw new ProposalError('整理项目记忆需要项目上下文', { code: 'PROJECT_REQUIRED' })
+  const kind = String(payload.kind || '').trim()
+  if (!MEMORY_KINDS[kind]) {
+    throw new ProposalError(`未知记忆类型：${kind || '（空）'}`, {
+      code: 'MEMORY_KIND_INVALID', details: { kinds: Object.keys(MEMORY_KINDS) },
+    })
+  }
+  const written = writeMemoryDoc(project.id, { ...payload, kind }, user)
+  return {
+    kind: written.kind,
+    applicationId: written.applicationId || null,
+    version: written.version,
+    unchanged: written.unchanged,
+    relPath: written.relPath,
+    title: written.title,
+    summary: written.summary || '',
+    backup: written.backup || null,
+  }
 })

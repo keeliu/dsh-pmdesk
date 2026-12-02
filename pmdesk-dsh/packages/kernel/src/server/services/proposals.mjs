@@ -9,19 +9,22 @@ import { now, parseJson, logEvent, run, get, all, uid } from '../db.mjs'
 import { recordAudit, requireAction } from '../core.mjs'
 import {
   CLARIFY_LABELS,
+  PROPOSAL_BASE_TABLES,
   getProject,
   getProposal,
   getRequirement,
   gapsOf,
+  latestVersionOf,
   listPendingProposals,
   markProposal,
   proposalView,
   scopeOf,
 } from '../repo.mjs'
-import { normalizeRequester, requesterIssues } from './requester.mjs'
+import { normalizeRequester, requesterIssues, submitProjection } from './requester.mjs'
 import { confirmRequirement } from './confirm-core.mjs'
 import { transitionRequirement } from './status.mjs'
 import { syncRequirementOutputs } from './outputs.mjs'
+import { warmThumbnail } from './thumbnails.mjs'
 
 export { ACTION_NAMES } from './actions-list.mjs'
 import { ACTION_NAMES } from './actions-list.mjs'
@@ -177,10 +180,17 @@ registerAction('update_clarification', ({ payload, req, project, user }) => {
   }
   clar.completed = gapsOf(merged, project).length === 0
 
+  const submit = submitProjection(requester)
   run(
     `UPDATE requirements SET clarification_json = ?, involved_apps_json = ?, requester_json = ?,
+       submit_enterprise = COALESCE(NULLIF(?, ''), submit_enterprise),
+       submit_department = COALESCE(NULLIF(?, ''), submit_department),
+       submitter_name = COALESCE(NULLIF(?, ''), submitter_name),
+       submitter_position = COALESCE(NULLIF(?, ''), submitter_position),
        updated_at = ?, stall_since = ? WHERE id = ?`,
-    JSON.stringify(clar), JSON.stringify(apps), JSON.stringify(requester), now(), now(), req.id,
+    JSON.stringify(clar), JSON.stringify(apps), JSON.stringify(requester),
+    submit.enterprise, submit.department, submit.name, submit.position,
+    now(), now(), req.id,
   )
   return { gaps: gapsOf(merged, project), requesterIssues: requesterIssues(requester, project) }
 })
@@ -361,6 +371,17 @@ export function applyProposal({ proposalId, user, role }) {
     throw new ProposalError(`动作「${row.action}」尚未迁移到内核`, { statusCode: 501, code: 'ACTION_NOT_MIGRATED' })
   }
 
+  const baseTable = req ? PROPOSAL_BASE_TABLES[row.action] : null
+  if (baseTable && typeof payload.baseVersion === 'number') {
+    const current = latestVersionOf(req.id, baseTable)
+    if (current !== payload.baseVersion) {
+      throw new ProposalError(
+        `草稿基于旧版本（起草时 V${payload.baseVersion}，当前 V${current}），请载入最新内容后重新产出`,
+        { statusCode: 409, code: 'DRAFT_BASELINE_CONFLICT', details: { baseVersion: payload.baseVersion, currentVersion: current } },
+      )
+    }
+  }
+
   let result
   try {
     result = handler({ payload, req, project, user, role, proposal: proposalView(row) })
@@ -385,6 +406,12 @@ export function applyProposal({ proposalId, user, role }) {
         type: 'output-sync-failed',
         message: `产物落盘失败：${error && error.message ? error.message : error}`,
       })
+    }
+    if (row.action === 'generate_flowchart' || row.action === 'generate_prototype') {
+      const kind = row.action === 'generate_flowchart' ? 'flowchart' : 'prototype'
+      const table = kind === 'flowchart' ? 'flowcharts' : 'prototypes'
+      const latestRow = get(`SELECT id FROM ${table} WHERE requirement_id = ? ORDER BY created_at DESC LIMIT 1`, req.id)
+      if (latestRow) warmThumbnail(req, { kind, artifactId: latestRow.id, page: 0 })
     }
   }
   logEvent({

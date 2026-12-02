@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pmdesk 内核",
+    "description": "Pmdesk 的确定性后端：SQLite 仓储、状态门禁、提案生命周期，以及工作台页面与智能体工具共用的 /pmdesk/api 接口。"
+  }
+}

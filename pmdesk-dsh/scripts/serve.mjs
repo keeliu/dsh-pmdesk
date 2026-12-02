@@ -37,7 +37,7 @@ const server = http.createServer(async (req, res) => {
   let raw = ''
   for await (const chunk of req) {
     raw += chunk
-    if (raw.length > 64 * 1024 * 1024) {
+    if (raw.length > 96 * 1024 * 1024) {
       res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ error: '请求体过大' }))
       return

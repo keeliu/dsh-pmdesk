@@ -42,11 +42,28 @@ test('the safety gate refuses scripts, event attributes, javascript: links and r
     assert.match(err.message, pattern)
   }
   specTemplate.assertSpecSafety('<div class="card">纯文本</div>')
+  specTemplate.assertSpecSafety('<img src="data:image/png;base64,iVBORw0KGgo=">')
 })
 
-test('the structure gate counts requirement chapters and anchors', () => {
-  const html = '<html><body><section id="overview">总览</section><section class="req-chapter" data-req-id="R1"><h2 id="req-1">A</h2></section><section id="appendix-a">附录</section></body></html>'
-  specTemplate.assertSpecStructure(html, { requirementCount: 1 })
-  assert.throws(() => specTemplate.assertSpecStructure(html, { requirementCount: 2 }), /说明书渲染不一致/)
-  assert.throws(() => specTemplate.assertSpecStructure('<html><body></body></html>', { requirementCount: 0 }), /缺少迭代总览章节/)
+test('the structure gate enforces the chapter contract', () => {
+  const chapter = (id) => `<section class="req-chapter" id="${id}"><h2>${id}</h2></section>`
+  const html = '<html><body>'
+    + ['overview', 'flow', 'requirements', 'functions', 'integration', 'appendix-a', 'appendix-b'].map(chapter).join('')
+    + '</body></html>'
+  specTemplate.assertSpecStructure(html, { docType: 'requirement' })
+  assert.throws(
+    () => specTemplate.assertSpecStructure(html.replace('id="flow"', 'id="clarify"'), { docType: 'requirement' }),
+    { code: 'SPEC_STRUCTURE_MISSING' },
+  )
+  assert.throws(
+    () => specTemplate.assertSpecStructure(html.replace('<h2>overview</h2>', '<h2>overview</h2><p>REQ-X-1</p>'), {
+      docType: 'requirement',
+      codes: ['REQ-X-1'],
+    }),
+    { code: 'SPEC_CODE_LEAK' },
+  )
+  specTemplate.assertSpecStructure(
+    html.replace('<h2>appendix-b</h2>', '<h2>appendix-b</h2><p>REQ-X-1</p>'),
+    { docType: 'requirement', codes: ['REQ-X-1'] },
+  )
 })

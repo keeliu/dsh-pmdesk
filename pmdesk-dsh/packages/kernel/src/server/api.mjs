@@ -5,6 +5,9 @@
  * every route stays testable with `node --test` and no sockets.
  */
 import { get, all, dataRoot, logEvent } from './db.mjs'
+import fs from 'node:fs'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { STAGES, EXCEPTION_STATES, STATES, TRANSITIONS, can, statusLabel, statusStage, ROLE_ACTIONS, recordAudit } from './core.mjs'
 import { handleV2 } from './services/v2.mjs'
 import {
@@ -19,6 +22,7 @@ import {
   listPendingProposals,
   sessionIdOf,
   bindSession,
+  rebindSession,
   projectCost,
   createRequirement,
   createProposal,
@@ -26,6 +30,8 @@ import {
   listIterations,
   listSessions,
   requirementOfSession,
+  specQualitySummary,
+  latestSpecQuality,
 } from './repo.mjs'
 import {
   createProject,
@@ -44,6 +50,7 @@ import {
   candidates,
   assignRequirement,
   unassignRequirement,
+  batchMilestones,
   closeIteration,
 } from './services/iterations.mjs'
 import {
@@ -57,6 +64,7 @@ import {
   deliverablesSummary,
   deliverableDetail,
   exportDeliverable,
+  deliverableWord,
   downloadExport,
   flowchartContent,
 } from './services/deliverables.mjs'
@@ -66,19 +74,33 @@ import {
   saveProjectSkills,
   projectBindings,
   materializeProject,
+  materializeBoundProjects,
+  ensureSeedSkills,
+  skillPackSummary,
   sessionSkillFiles,
+  projectRoot,
+  legacyProjectRoot,
   skillImportHistory,
   toggleSkill,
   STAGE_KEYS,
   STAGE_LABELS,
 } from './services/skills.mjs'
 import { ACTION_NAMES, applyProposal, discardProposal, registeredActions, normalizeClarifyValues, clarifyFieldsWithChanges } from './services/proposals.mjs'
+import { projectRequester } from './services/requester.mjs'
+import { sessionIdForRequirement } from './services/workspace.mjs'
+import { artifactThumbnail } from './services/thumbnails.mjs'
 import { renderPrototypePage } from './services/prototype-html.mjs'
+import { renderAnalysisHtml } from './services/analysis-html.mjs'
+import { renderFilePreview } from './services/preview-render.mjs'
 import { listOutputs, listProjectOutputs, syncRequirementOutputs, readOutput, saveOutput, getOutput } from './services/outputs.mjs'
 // Importing the module registers the remaining closed-list handlers.
 import './services/actions.mjs'
 import { nextStatuses, gateIssues } from './services/status.mjs'
 import { milestoneView } from './services/milestones.mjs'
+import { listProjectDocs, readProjectDoc, readProjectDocFile, resolveRequirementDocs, saveProjectDoc } from './services/project-docs.mjs'
+import { knowledgeSnapshot } from './services/knowledge.mjs'
+import { listMemory, readMemory, memoryRefreshPrompt, memorySnapshot } from './services/memory.mjs'
+import { versionInfo } from './services/version.mjs'
 import { resolveActor, ensureBootstrap, ROLES, ROLE_LABELS, normalizeRole } from './identity.mjs'
 import {
   overview,
@@ -120,6 +142,86 @@ function parseJsonSafe(raw, fallback) {
   }
 }
 
+/**
+ * Artifact HTML stays script-free either way; only the embed route lets the
+ * same-origin workbench frame it instead of opening a top-level tab.
+ */
+function htmlCsp(query) {
+  const embed = String((query && query.embed) || '') === '1'
+  return `default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors ${embed ? "'self'" : "'none'"}`
+}
+
+/** One response shape for every unified preview page. */
+function previewResponse(rendered, query) {
+  const headers = { 'cache-control': 'no-store' }
+  if (/^text\/html/i.test(rendered.mime)) headers['content-security-policy'] = htmlCsp(query || {})
+  return { status: 200, raw: rendered.mime, headers, body: rendered.body }
+}
+
+function previewNotFound(message) {
+  return fail(404, message, { code: 'PREVIEW_NOT_FOUND' })
+}
+
+/** Render one artifact kind for `/previews/artifact/:kind/:id`. */
+function artifactPreviewPage(kind, id, query) {
+  if (kind === 'spec') {
+    const row = get('SELECT * FROM specs WHERE id = ?', id)
+    if (!row || !row.html) throw Object.assign(new Error('说明书不存在或正文为空'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
+    return { mime: 'text/html; charset=utf-8', body: row.html }
+  }
+  if (kind === 'iteration-spec') {
+    const row = get('SELECT * FROM iteration_specs WHERE id = ?', id)
+    if (!row || !row.html) throw Object.assign(new Error('迭代说明书不存在或正文为空'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
+    return { mime: 'text/html; charset=utf-8', body: row.html }
+  }
+  if (kind === 'flowchart') {
+    const row = get('SELECT * FROM flowcharts WHERE id = ?', id)
+    if (!row || !row.html) throw Object.assign(new Error('流程图不存在或未渲染'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
+    return { mime: 'text/html; charset=utf-8', body: row.html }
+  }
+  if (kind === 'prototype') {
+    const row = get('SELECT * FROM prototypes WHERE id = ?', id)
+    if (!row) throw Object.assign(new Error('原型不存在'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
+    const pages = parseJsonSafe(row.pages_json, []) || []
+    const rendered = renderPrototypePage({
+      pages,
+      designSpec: parseJsonSafe(row.design_spec_json, null),
+    }, Number((query && query.page) || 0))
+    if (!rendered || rendered.status !== 200 || !rendered.body) {
+      throw Object.assign(new Error('原型页面不存在或渲染失败'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
+    }
+    return { mime: 'text/html; charset=utf-8', body: rendered.body }
+  }
+  if (kind === 'analysis') {
+    const row = get(
+      'SELECT rv.*, r.code, r.title FROM requirement_versions rv JOIN requirements r ON r.id = rv.requirement_id WHERE rv.id = ?',
+      id,
+    )
+    if (!row) throw Object.assign(new Error('分析版本不存在'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
+    return {
+      mime: 'text/html; charset=utf-8',
+      body: renderAnalysisHtml({
+        title: row.title + ' · 分析 v' + row.version,
+        code: row.code,
+        version: row.version,
+        createdAt: row.created_at,
+        analysis: parseJsonSafe(row.analysis_json, {}),
+      }),
+    }
+  }
+  throw Object.assign(new Error('该产物类型不支持网页预览：' + kind), {
+    statusCode: 400, code: 'PREVIEW_UNSUPPORTED',
+  })
+}
+
+/** Thumbnail URLs carry a content hash so an artifact edit invalidates caches. */
+function thumbUrl(requirementId, kind, artifactId, content, page) {
+  const hash = createHash('sha1').update(String(content || '')).digest('hex').slice(0, 12)
+  const params = new URLSearchParams({ kind, artifactId, v: hash })
+  if (page !== undefined && page !== null) params.set('page', String(page))
+  return `${API_PREFIX}/requirements/${encodeURIComponent(requirementId)}/thumbnail?${params.toString()}`
+}
+
 function viewEvents(requirementId, limit = 60) {
   return all('SELECT * FROM events WHERE requirement_id = ? ORDER BY created_at DESC LIMIT ?', requirementId, limit)
     .map((row) => ({
@@ -157,9 +259,37 @@ function requirementDossier(id, role) {
   const detail = requirementDetail(id, role)
   if (!detail) return null
   const requirement = detail.requirement
+  const iteration = (() => {
+    if (!requirement.iteration_id) return null
+    const row = get('SELECT * FROM iterations WHERE id = ?', requirement.iteration_id)
+    if (!row) return null
+    const spec = get(
+      'SELECT * FROM iteration_specs WHERE iteration_id = ? ORDER BY version DESC LIMIT 1',
+      row.id,
+    )
+    return {
+      id: row.id,
+      name: row.name,
+      status: row.status,
+      spec: spec
+        ? {
+            id: spec.id,
+            version: spec.version,
+            status: spec.status,
+            stale: Boolean(spec.stale),
+            createdAt: spec.created_at,
+          }
+        : null,
+    }
+  })()
   return {
     requirement,
     project: detail.project,
+    transitions: detail.transitions,
+    gaps: detail.gaps,
+    gapLabels: detail.gapLabels,
+    pendingClarify: detail.pendingClarify,
+    iteration,
     basic: {
       code: requirement.code || null,
       title: requirement.title,
@@ -173,21 +303,18 @@ function requirementDossier(id, role) {
     },
     levels: { level: requirement.level || 'story', parentId: requirement.parent_requirement_id || null },
     status: { id: requirement.status_id || null, stage: statusStage(requirement.status), stageLabel: STAGE_LABELS[statusStage(requirement.status)] || statusStage(requirement.status) },
-    submitter: {
-      enterprise: requirement.submit_enterprise || '',
-      department: requirement.submit_department || '',
-      name: requirement.submitter_name || '',
-      position: requirement.submitter_position || '',
-      submittedAt: requirement.submitted_at || null,
-      stakeholderId: requirement.submitter_stakeholder_id || null,
-    },
+    submitter: projectRequester(requirement),
     roles: requirement.roles || {},
     functions: requirement.functions || [],
     functionDocs: all('SELECT * FROM function_docs WHERE requirement_id = ? ORDER BY created_at ASC', id),
     clarification: requirement.clarification || {},
     requester: requirement.requester || null,
     involvedApps: requirement.involvedApps || [],
+    docSources: resolveRequirementDocs(detail.project.id, requirement.involvedApps || []),
     analysis: detail.versions.length ? { version: detail.versions[0].version, analysis: detail.versions[0].analysis } : null,
+    analysisVersions: (detail.versions || []).map((item) => ({
+      version: item.version, note: item.note, createdAt: item.createdAt,
+    })),
     flowcharts: detail.flowcharts,
     prototypes: detail.prototypes,
     specs: detail.specs,
@@ -223,20 +350,36 @@ function requirementDetail(id, role) {
     createdAt: row.created_at,
     analysis: row.analysis_json ? JSON.parse(row.analysis_json) : null,
   }))
-  const prototypes = all('SELECT * FROM prototypes WHERE requirement_id = ? ORDER BY version DESC', id).map((row) => ({
-    id: row.id,
-    version: row.version,
-    status: row.status,
-    analysisVersion: row.analysis_version,
-    pages: row.pages_json ? JSON.parse(row.pages_json) : [],
-    createdAt: row.created_at,
-  }))
+  const prototypes = all('SELECT * FROM prototypes WHERE requirement_id = ? ORDER BY version DESC', id).map((row) => {
+    const pages = row.pages_json ? JSON.parse(row.pages_json) : []
+    const spec = row.design_spec_json ? JSON.parse(row.design_spec_json) : null
+    return {
+      id: row.id,
+      version: row.version,
+      status: row.status,
+      analysisVersion: row.analysis_version,
+      pages: pages.map((page, index) => ({
+        ...page,
+        index,
+        thumbnailUrl: thumbUrl(id, 'prototype', row.id, JSON.stringify(page), index),
+      })),
+      pageCount: pages.length,
+      designSpec: spec && Array.isArray(spec.applications)
+        ? { applications: spec.applications.map((app) => ({ name: app.name, sources: (app.sources || []).length })) }
+        : null,
+      skillTrace: row.skill_trace_json ? JSON.parse(row.skill_trace_json) : [],
+      createdAt: row.created_at,
+    }
+  })
   const specs = all('SELECT * FROM specs WHERE requirement_id = ? ORDER BY version DESC', id).map((row) => ({
     id: row.id,
     version: row.version,
     status: row.status,
     analysisVersion: row.analysis_version,
     prototypeVersion: row.prototype_version,
+    skill: row.skill_slug || '',
+    skillVersion: row.skill_version || '',
+    quality: specQualitySummary(row.id),
     createdAt: row.created_at,
   }))
   const reviews = all('SELECT * FROM reviews WHERE requirement_id = ? ORDER BY round DESC', id).map((row) => ({
@@ -258,12 +401,20 @@ function requirementDetail(id, role) {
     createdAt: row.created_at,
     impact: impactOf([row.title, row.detail, row.expected].filter(Boolean).join(' '), latestAnalysis),
   }))
-  const flowcharts = all('SELECT id, analysis_version, renderer, created_at FROM flowcharts WHERE requirement_id = ? ORDER BY created_at DESC', id).map((row) => ({
-    id: row.id,
-    analysisVersion: row.analysis_version,
-    renderer: row.renderer,
-    createdAt: row.created_at,
-  }))
+  const flowcharts = all('SELECT * FROM flowcharts WHERE requirement_id = ? ORDER BY created_at DESC', id).map((row) => {
+    const source = parseJsonSafe(row.source_json, {}) || {}
+    return {
+      id: row.id,
+      title: source.title || `分析版本 V${row.analysis_version} 流程图`,
+      analysisVersion: row.analysis_version,
+      diagramType: source.diagramType || 'function',
+      renderer: row.renderer,
+      skill: row.skill_slug || '',
+      skillVersion: row.skill_version || '',
+      thumbnailUrl: thumbUrl(id, 'flowchart', row.id, row.html),
+      createdAt: row.created_at,
+    }
+  })
   const changes = all('SELECT * FROM changes WHERE requirement_id = ? ORDER BY created_at DESC LIMIT 20', id).map((row) => ({
     id: row.id,
     reason: row.reason,
@@ -331,6 +482,10 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       })
     }
 
+    if (method === 'GET' && parts[0] === 'version') {
+      return ok(versionInfo())
+    }
+
     if (method === 'GET' && parts[0] === 'meta') {
       return ok({
         stages: STAGES,
@@ -342,6 +497,62 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         roles: ROLES,
         roleLabels: ROLE_LABELS,
       })
+    }
+
+    if (method === 'GET' && parts[0] === 'previews') {
+      try {
+        if (parts[1] === 'artifact' && parts.length === 4) {
+          return previewResponse(artifactPreviewPage(parts[2], parts[3], query), query)
+        }
+        if (parts[1] === 'output' && parts.length === 3) {
+          const row = getOutput(parts[2])
+          if (!row) return previewNotFound('产物文件不存在')
+          let buffer
+          try {
+            buffer = fs.readFileSync(row.abs_path)
+          } catch {
+            return previewNotFound('产物文件在磁盘上已缺失')
+          }
+          const ext = path.extname(row.rel_path || row.abs_path || '').toLowerCase()
+          return previewResponse(renderFilePreview({
+            name: path.basename(row.rel_path || row.abs_path || ''),
+            ext,
+            buffer,
+            title: row.label || '',
+          }), query)
+        }
+        if (parts[1] === 'doc' && parts.length === 2) {
+          const projectId = String(query.projectId || '')
+          if (!projectId) return fail(400, '缺少 projectId', { code: 'PREVIEW_PROJECT_REQUIRED' })
+          const project = get('SELECT id FROM projects WHERE id = ?', projectId)
+          if (!project) return fail(404, '项目不存在', { code: 'PROJECT_NOT_FOUND' })
+          const file = readProjectDocFile(projectId, String(query.path || ''), { applicationId: query.applicationId || undefined })
+          return previewResponse(renderFilePreview({
+            name: file.name,
+            ext: path.extname(file.relPath).toLowerCase(),
+            buffer: file.body,
+            title: file.name,
+          }), query)
+        }
+        if (parts[1] === 'memory' && parts.length === 2) {
+          const projectId = String(query.projectId || '')
+          const kind = String(query.kind || '')
+          if (!projectId) return fail(400, '缺少 projectId', { code: 'PREVIEW_PROJECT_REQUIRED' })
+          const hit = readMemory(projectId, kind, { applicationId: query.applicationId || undefined })
+          if (!hit.doc || hit.content === null) return previewNotFound('记忆文档尚未生成')
+          return previewResponse(renderFilePreview({
+            name: hit.doc.title + '.md',
+            ext: '.md',
+            buffer: Buffer.from(hit.content, 'utf8'),
+            title: hit.doc.label,
+          }), query)
+        }
+        return fail(404, '预览地址不存在', { code: 'PREVIEW_ROUTE_UNKNOWN' })
+      } catch (error) {
+        const pathCodes = ['DOC_PATH_UNSAFE', 'DOC_PATH_NOT_ALLOWED', 'DOC_PATH_REQUIRED']
+        const code = pathCodes.includes(error.code) ? 'PREVIEW_PATH_INVALID' : (error.code || 'PREVIEW_FAILED')
+        return fail(error.statusCode || 400, error.message, { code })
+      }
     }
 
     if (method === 'GET' && parts[0] === 'sessions' && parts.length === 3 && parts[2] === 'requirement') {
@@ -373,10 +584,19 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       const requirementId = body.requirementId
       const requirement = requirementId ? getRequirement(requirementId) : null
       if (!requirement) return fail(404, '需求不存在')
+      const root = projectRoot(requirement.project_id)
+      const legacy = legacyProjectRoot(requirement.project_id)
+      const moved = root !== legacy
       const existing = sessionIdOf(requirement.id)
-      const sessionId = existing || 'pmdesk-' + requirement.id
-      if (!existing) bindSession(requirement.id, sessionId, actor.id)
-      return ok({ sessionId, reused: Boolean(existing), requirementId: requirement.id })
+      const boundRow = existing ? get('SELECT cwd FROM requirement_sessions WHERE requirement_id = ?', requirement.id) : null
+      let sessionId = existing || sessionIdForRequirement(requirement.project_id, requirement.id)
+      if (existing && moved && (!boundRow || !boundRow.cwd || boundRow.cwd !== root)) {
+        sessionId = sessionIdForRequirement(requirement.project_id, requirement.id)
+        rebindSession(requirement.id, sessionId, actor.id, root)
+      } else if (!existing) {
+        bindSession(requirement.id, sessionId, actor.id, root)
+      }
+      return ok({ sessionId, cwd: root, reused: Boolean(existing) && sessionId === existing, requirementId: requirement.id })
     }
 
     if (method === 'GET' && parts[0] === 'batches') {
@@ -424,6 +644,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         stages: STAGE_KEYS,
         stageLabels: STAGE_LABELS,
         imports: skillImportHistory(10),
+        pack: skillPackSummary(),
       })
     }
 
@@ -435,7 +656,14 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       if (!buffer.length) return fail(400, '技能包内容为空')
       if (buffer.length > 50 * 1024 * 1024) return fail(413, '技能包超过 50MB 限制')
       const result = importSkillPack(buffer, { fileName, actor })
-      return { status: 201, body: result }
+      const materialize = result.skills.length ? materializeBoundProjects() : { projects: [], failed: [] }
+      return { status: 201, body: { ...result, materializedProjects: materialize.projects, materializeFailed: materialize.failed, pack: skillPackSummary() } }
+    }
+
+    if (method === 'POST' && parts[0] === 'skills' && parts[1] === 'sync') {
+      const sync = ensureSeedSkills()
+      const materialize = sync.materialize || materializeBoundProjects()
+      return ok({ sync, materializedProjects: materialize.projects, materializeFailed: materialize.failed, pack: skillPackSummary() })
     }
 
     if (parts[0] === 'skills' && parts.length === 2 && method === 'PATCH') {
@@ -447,7 +675,12 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       if (!requirementId) return fail(400, '缺少 requirementId')
       const requirement = getRequirement(requirementId)
       if (!requirement) return fail(404, '需求不存在')
-      return ok({ requirementId: requirement.id, projectId: requirement.project_id, skills: sessionSkillFiles(requirement.project_id) })
+      return ok({
+        requirementId: requirement.id,
+        projectId: requirement.project_id,
+        cwd: projectRoot(requirement.project_id),
+        skills: sessionSkillFiles(requirement.project_id),
+      })
     }
 
     if (parts[0] === 'projects' && parts.length >= 2) {
@@ -465,8 +698,33 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       }
 
       if (parts[2] === 'docs' && method === 'GET') {
-        if (parts.length === 3) return ok(listProjectDocs(project.id))
-        if (parts[3] === 'content') return ok(readProjectDoc(project.id, query.path))
+        const applicationId = query.applicationId || query.appId || null
+        if (parts.length === 3) {
+          const session = get(
+            `SELECT rs.session_id FROM requirement_sessions rs
+               JOIN requirements r ON r.id = rs.requirement_id
+              WHERE r.project_id = ? ORDER BY rs.created_at DESC LIMIT 1`,
+            project.id,
+          )
+          return ok({ ...listProjectDocs(project.id, { applicationId }), sessionId: session?.session_id || null })
+        }
+        if (parts[3] === 'content') return ok(readProjectDoc(project.id, query.path, { applicationId }))
+        if (parts[3] === 'file') {
+          try {
+            const file = readProjectDocFile(project.id, query.path, { applicationId })
+            return {
+              status: 200,
+              raw: file.mime,
+              headers: {
+                'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+                'cache-control': 'no-store',
+              },
+              body: file.body,
+            }
+          } catch (error) {
+            return { status: error.statusCode || 400, body: { error: error.message, code: error.code } }
+          }
+        }
       }
 
       if (parts[2] === 'archive' && method === 'POST') {
@@ -504,7 +762,30 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       }
 
       if (parts[2] === 'knowledge' && method === 'GET') {
-        return ok(knowledge(project.id))
+        // Legacy aggregates (items/counts) keep the old knowledge panel working;
+        // the snapshot adds uploads, shipped requirements and baseline drafts.
+        return ok({ ...knowledge(project.id), ...knowledgeSnapshot(project.id, { text: query.text === '1', totalLimit: Number(query.budget) || undefined }) })
+      }
+
+      if (parts[2] === 'memory') {
+        const memoryApplicationId = query.applicationId ? String(query.applicationId) : null
+        if (method === 'GET' && parts.length === 3) {
+          return ok({
+            memory: listMemory(project.id, { applicationId: memoryApplicationId }),
+            applicationId: memoryApplicationId,
+            stale: memorySnapshot(project.id, { withContent: false, applicationId: memoryApplicationId }).stale,
+          })
+        }
+        if (method === 'GET' && parts.length === 4) {
+          return ok(readMemory(project.id, parts[3], { applicationId: memoryApplicationId }))
+        }
+        if (method === 'POST' && parts.length === 4 && parts[3] === 'refresh') {
+          const typedApplicationId = body.applicationId || memoryApplicationId
+          return ok({
+            memory: listMemory(project.id, { applicationId: typedApplicationId }),
+            ...memoryRefreshPrompt(project.id, { applicationId: typedApplicationId }),
+          })
+        }
       }
 
       if (parts[2] === 'profile') {
@@ -541,11 +822,38 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         }
       }
 
+      if (parts[2] === 'docs' && method === 'POST' && parts[3] === 'upload') {
+        if (!can(actor.role, 'project.edit')) return fail(403, '无权上传文档', { code: 'FORBIDDEN' })
+        try {
+          const doc = saveProjectDoc(project.id, {
+            section: body.section,
+            applicationId: body.applicationId || null,
+            name: body.name,
+            contentBase64: body.contentBase64,
+          })
+          recordAudit(
+            { projectId: project.id, user: actor },
+            'project.doc.upload',
+            'project',
+            project.id,
+            null,
+            { section: doc.section, relPath: doc.relPath, bytes: doc.bytes },
+          )
+          return { status: 201, body: { doc } }
+        } catch (error) {
+          return fail(error.statusCode || 400, error.message, { code: error.code })
+        }
+      }
+
       if (parts[2] === 'deliverables') {
         if (method === 'GET' && parts.length === 3) {
           return ok(listDeliverables(project.id, {
             kind: query.kind || undefined,
+            category: query.category || 'all',
             keyword: query.keyword || undefined,
+            pm: query.pm || undefined,
+            from: query.from || undefined,
+            to: query.to || undefined,
             requirementId: query.requirementId || undefined,
             iterationId: query.iterationId || undefined,
             limit: query.limit,
@@ -557,6 +865,84 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         }
         if (method === 'GET' && parts.length === 5) {
           return ok(deliverableDetail(project.id, parts[3], parts[4]))
+        }
+        if (method === 'GET' && parts.length === 6 && parts[5] === 'html') {
+          const kind = parts[3]
+          const id = parts[4]
+          let html = ''
+          if (kind === 'spec') {
+            const row = get(
+              'SELECT s.* FROM specs s JOIN requirements r ON r.id = s.requirement_id WHERE s.id = ? AND r.project_id = ?',
+              id, project.id,
+            )
+            if (row) html = row.html || '<!doctype html><html><body><p>说明书正文为空</p></body></html>'
+          } else if (kind === 'iteration-spec') {
+            const row = get(
+              'SELECT s.* FROM iteration_specs s JOIN iterations i ON i.id = s.iteration_id WHERE s.id = ? AND i.project_id = ?',
+              id, project.id,
+            )
+            if (row) {
+              try {
+                html = iterationSpecContent(id).html
+              } catch {
+                html = ''
+              }
+            }
+          } else if (kind === 'flowchart') {
+            const row = get(
+              'SELECT f.* FROM flowcharts f JOIN requirements r ON r.id = f.requirement_id WHERE f.id = ? AND r.project_id = ?',
+              id, project.id,
+            )
+            if (row) html = row.html || '<!doctype html><html><body><p>流程图内容为空</p></body></html>'
+          } else if (kind === 'prototype') {
+            const row = get(
+              'SELECT p.* FROM prototypes p JOIN requirements r ON r.id = p.requirement_id WHERE p.id = ? AND r.project_id = ?',
+              id, project.id,
+            )
+            if (row) {
+              const rendered = renderPrototypePage({
+                pages: parseJsonSafe(row.pages_json, []),
+                designSpec: parseJsonSafe(row.design_spec_json, null),
+              }, Number((query && query.page) || 0))
+              html = rendered.status === 200 ? rendered.body : ''
+            }
+          } else if (kind === 'analysis') {
+            const row = get(
+              'SELECT rv.*, r.code, r.title FROM requirement_versions rv JOIN requirements r ON r.id = rv.requirement_id WHERE rv.id = ? AND r.project_id = ?',
+              id, project.id,
+            )
+            if (row) {
+              html = renderAnalysisHtml({
+                title: row.title + ' · 分析 v' + row.version,
+                code: row.code,
+                version: row.version,
+                createdAt: row.created_at,
+                analysis: parseJsonSafe(row.analysis_json, {}),
+              })
+            }
+          } else {
+            return fail(400, '该交付物类型不支持网页预览', { code: 'DELIVERABLE_HTML_UNSUPPORTED', kind })
+          }
+          if (!html) return fail(404, '交付物不存在或内容为空', { code: 'DELIVERABLE_NOT_FOUND' })
+          return {
+            status: 200,
+            raw: 'text/html; charset=utf-8',
+            headers: { 'content-security-policy': htmlCsp(query) },
+            body: html,
+          }
+        }
+        if (method === 'GET' && parts.length === 6 && parts[5] === 'word') {
+          try {
+            const file = await deliverableWord(project.id, parts[3], parts[4])
+            return {
+              status: 200,
+              raw: file.contentType,
+              headers: { 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.fileName)}` },
+              body: file.body,
+            }
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code })
+          }
         }
         if (method === 'POST' && parts.length === 6 && parts[5] === 'export') {
           const exported = exportDeliverable(project.id, parts[3], parts[4], body, actor)
@@ -602,6 +988,9 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
           const ids = all('SELECT id FROM requirements WHERE iteration_id = ?', parts[3]).map((row) => row.id)
           return ok(batchAdvance(project.id, { ids, to: body && body.to, note: body && body.note, effectiveAt: body && body.effectiveAt }, actor))
         }
+        if (parts.length === 5 && method === 'POST' && parts[4] === 'milestones') {
+          return ok(batchMilestones(parts[3], body || {}, actor))
+        }
         if (parts.length === 5) {
           if (method === 'GET' && parts[4] === 'candidates') {
             return ok({ candidates: candidates(project.id, parts[3]) })
@@ -610,7 +999,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             return ok({ spec: iterationDetailFull(parts[3]).specs?.[0] || null })
           }
           if (method === 'POST' && parts[4] === 'spec') {
-            return { status: 201, body: { spec: generateIterationSpec(parts[3], actor) } }
+            return { status: 201, body: { spec: await generateIterationSpec(parts[3], actor) } }
           }
           if (method === 'POST' && parts[4] === 'release') {
             return ok(releaseIteration(parts[3], actor))
@@ -632,6 +1021,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             iterationId: query.iterationId || undefined,
             level: query.level || undefined,
             ownerId: query.ownerId || undefined,
+            app: query.app || undefined,
             limit: Number(query.limit) || 200,
             offset: Number(query.offset) || 0,
           }))
@@ -666,6 +1056,31 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       if (method === 'GET' && parts[2] === 'events') {
         return ok({ events: viewEvents(requirement.id) })
       }
+      if (method === 'GET' && parts[2] === 'thumbnail') {
+        const kind = String(query.kind || '')
+        const artifactId = String(query.artifactId || '')
+        if (!['flowchart', 'prototype'].includes(kind) || !artifactId) {
+          return fail(400, '缩略图参数无效：需要 kind=flowchart|prototype 与 artifactId', { code: 'THUMBNAIL_PARAMS' })
+        }
+        try {
+          const { buffer } = await artifactThumbnail(requirement, {
+            kind,
+            artifactId,
+            page: query.page === undefined ? 0 : Number(query.page),
+          })
+          return {
+            status: 200,
+            raw: 'image/png',
+            headers: {
+              'cache-control': 'private, max-age=3600',
+              'content-length': String(buffer.length),
+            },
+            body: buffer,
+          }
+        } catch (error) {
+          return fail(error.statusCode || 500, error.message, { code: error.code || null })
+        }
+      }
       if ((method === 'PATCH' || method === 'PUT') && parts[2] === 'people') {
         return ok({ people: setRequirementPeople(requirement, body || {}, actor) })
       }
@@ -689,16 +1104,21 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         if (!ACTION_NAMES.includes(action)) {
           return fail(400, `动作不在封闭清单中：${action}`, { actions: ACTION_NAMES })
         }
-        const row = createProposal({
-          requirementId: requirement.id,
-          action,
-          payload: body.payload || {},
-          summary: body.summary || '',
-          actorId: actor.id,
-          sessionId: body.sessionId || sessionIdOf(requirement.id),
-          callId: body.callId || null,
-          source: 'page',
-        })
+        let row
+        try {
+          row = createProposal({
+            requirementId: requirement.id,
+            action,
+            payload: body.payload || {},
+            summary: body.summary || '',
+            actorId: actor.id,
+            sessionId: body.sessionId || sessionIdOf(requirement.id),
+            callId: body.callId || null,
+            source: 'page',
+          })
+        } catch (error) {
+          return fail(error.statusCode || 500, error.message, { code: error.code || null, details: error.details || null })
+        }
         return { status: 201, body: { proposal: proposalView(row) } }
       }
       if (method === 'POST' && parts[2] === 'actions') {
@@ -706,15 +1126,20 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         if (!ACTION_NAMES.includes(action)) {
           return fail(400, `动作不在封闭清单中：${action}`, { actions: ACTION_NAMES })
         }
-        const row = createProposal({
-          requirementId: requirement.id,
-          action,
-          payload: body.payload || {},
-          summary: body.summary || '页面直接确认',
-          actorId: actor.id,
-          sessionId: sessionIdOf(requirement.id),
-          source: 'page',
-        })
+        let row
+        try {
+          row = createProposal({
+            requirementId: requirement.id,
+            action,
+            payload: body.payload || {},
+            summary: body.summary || '页面直接确认',
+            actorId: actor.id,
+            sessionId: sessionIdOf(requirement.id),
+            source: 'page',
+          })
+        } catch (error) {
+          return fail(error.statusCode || 500, error.message, { code: error.code || null, details: error.details || null })
+        }
         const applied = applyProposal({ proposalId: row.id, user: actor, role: actor.role })
         return ok(applied)
       }
@@ -752,7 +1177,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       return {
         status: 200,
         raw: 'text/html; charset=utf-8',
-        headers: { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'" },
+        headers: { 'content-security-policy': htmlCsp(query) },
         body: spec.html || '<!doctype html><html><body><p>说明书正文为空</p></body></html>',
       }
     }
@@ -763,7 +1188,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         return {
           status: 200,
           raw: 'text/html; charset=utf-8',
-          headers: { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'" },
+          headers: { 'content-security-policy': htmlCsp(query) },
           body: content.html,
         }
       }
@@ -784,7 +1209,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       return {
         status: 200,
         raw: 'text/html; charset=utf-8',
-        headers: { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'" },
+        headers: { 'content-security-policy': htmlCsp(query) },
         body: content.html || '<!doctype html><html><body><p>流程图内容为空</p></body></html>',
       }
     }
@@ -792,12 +1217,15 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
     if (parts[0] === 'prototypes' && parts.length === 3 && parts[2] === 'html' && method === 'GET') {
       const row = get('SELECT * FROM prototypes WHERE id = ?', parts[1])
       if (!row) return { status: 404, body: { error: '原型不存在' } }
-      const rendered = renderPrototypePage({ pages: parseJsonSafe(row.pages_json, []) }, Number((query && query.page) || 0))
+      const rendered = renderPrototypePage({
+        pages: parseJsonSafe(row.pages_json, []),
+        designSpec: parseJsonSafe(row.design_spec_json, null),
+      }, Number((query && query.page) || 0))
       if (rendered.status !== 200) return { status: rendered.status, body: { error: rendered.body, code: rendered.code } }
       return {
         status: 200,
         raw: rendered.raw,
-        headers: { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'" },
+        headers: { 'content-security-policy': htmlCsp(query) },
         body: rendered.body,
       }
     }

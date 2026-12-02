@@ -241,3 +241,63 @@ test('iteration analysis is deterministic and says the model path lives in the a
   assert.equal(analyzed.body.modelNarrative, null)
   assert.match(analyzed.body.note, /agent/)
 })
+
+test('the canonical session id binds idempotently for a new session', async () => {
+  const p = project()
+  const requirement = seedRequirement(p, { title: '新建会话幂等' })
+  const first = await call('POST', `requirements/${requirement.id}/session`, { mode: 'new' })
+  assert.equal(first.status, 200)
+  assert.equal(first.body.sessionId, `pmdesk-${requirement.id}`)
+  assert.equal(first.body.rebound, false)
+
+  const second = await call('POST', `requirements/${requirement.id}/session`, { mode: 'new' })
+  assert.equal(second.status, 200)
+  assert.equal(second.body.sessionId, first.body.sessionId)
+
+  const rows = store.all('SELECT * FROM requirement_sessions WHERE requirement_id = ?', requirement.id)
+  assert.equal(rows.length, 1)
+})
+
+test('a requirement can rebind to an unbound session but not to an occupied one', async () => {
+  const p = project()
+  const first = seedRequirement(p, { title: '换绑需求' })
+  const second = seedRequirement(p, { title: '占用需求' })
+  const initial = await call('POST', `requirements/${first.id}/session`, { mode: 'new' })
+  assert.equal(initial.status, 200)
+
+  const target = await call('POST', `requirements/${second.id}/session`, { mode: 'existing', sessionId: 'pmdesk-user-picked-1' })
+  assert.equal(target.status, 200)
+
+  const blocked = await call('POST', `requirements/${first.id}/session`, { mode: 'existing', sessionId: 'pmdesk-user-picked-1' })
+  assert.equal(blocked.status, 409)
+  assert.equal(blocked.body.code, 'SESSION_ALREADY_BOUND')
+  assert.equal(blocked.body.details.requirementId, second.id)
+
+  const unbound = await call('POST', `requirements/${first.id}/session`, { mode: 'existing', sessionId: 'pmdesk-free-1' })
+  assert.equal(unbound.status, 200)
+  assert.equal(unbound.body.sessionId, 'pmdesk-free-1')
+  assert.equal(unbound.body.rebound, true)
+
+  const row = store.get('SELECT session_id FROM requirement_sessions WHERE requirement_id = ?', first.id)
+  assert.equal(row.session_id, 'pmdesk-free-1')
+  const released = store.get('SELECT * FROM requirement_sessions WHERE session_id = ?', initial.body.sessionId)
+  assert.equal(released, undefined)
+  const rebound = store.all("SELECT * FROM events WHERE requirement_id = ? AND type = 'session-rebind'", first.id)
+  assert.equal(rebound.length, 1)
+})
+
+test('the schema refuses two requirements on one session', async () => {
+  const index = store.get("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'requirement_sessions_session'")
+  assert.ok(index, 'unique index exists')
+  const p = project()
+  const a = seedRequirement(p, { title: '唯一甲' })
+  const b = seedRequirement(p, { title: '唯一乙' })
+  await call('POST', `requirements/${a.id}/session`, { mode: 'existing', sessionId: 'pmdesk-unique-1' })
+  assert.throws(
+    () => store.run(
+      'INSERT INTO requirement_sessions (requirement_id, session_id, created_at) VALUES (?,?,?)',
+      b.id, 'pmdesk-unique-1', store.now(),
+    ),
+    /UNIQUE constraint failed/,
+  )
+})

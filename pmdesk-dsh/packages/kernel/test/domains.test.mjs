@@ -19,6 +19,7 @@ const deliverables = await import('../src/server/services/deliverables.mjs')
 const skills = await import('../src/server/services/skills.mjs')
 const zip = await import('../src/server/services/zip.mjs')
 const frontmatter = await import('../src/server/services/frontmatter.mjs')
+const repo = await import('../src/server/repo.mjs')
 
 const { run, get, all, uid, now } = store
 const user = seedUser()
@@ -50,6 +51,21 @@ function eligibleRequirement(project, overrides = {}) {
     requirement.id,
   )
   return get('SELECT * FROM requirements WHERE id = ?', requirement.id)
+}
+
+function publishPassingSpec(requirement) {
+  const specId = uid('SPEC-')
+  run(
+    `INSERT INTO specs (id, requirement_id, version, markdown, html, analysis_version, prototype_version, status, created_by, created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    specId, requirement.id, 1, '# 说明书', '<!doctype html><html lang="zh-CN"><body></body></html>',
+    1, 1, 'published', user.id, now(),
+  )
+  repo.saveSpecQuality({
+    requirementId: requirement.id, specId, specVersion: 1, conclusion: 'pass',
+    findings: [], checks: [], sources: ['kernel'], createdBy: user.id,
+  })
+  return specId
 }
 
 test('createProject allocates a PRJ code and records the member', () => {
@@ -147,21 +163,25 @@ test('updateIteration edits planning iterations and locks released ones', () => 
   assert.throws(() => iterations.updateIteration(iteration.id, { goal: '锁定' }, actor), { code: 'ITERATION_LOCKED' })
 })
 
-test('candidates only include unplanned requirements at 待开发 or later', () => {
+test('candidates include unplanned requirements from 待需求分析 onwards', () => {
   const project = projectFixture('候选')
   const iteration = iterationFixture(project.id)
   seedRequirement(project, { status: '需求调研中', title: '待澄清需求' })
+  const early = seedRequirement(project, { status: '待需求分析', title: '待分析需求' })
   const eligible = eligibleRequirement(project, { title: '可排期需求' })
   seedRequirement(project, { status: '已关闭', title: '已关闭需求' })
   const list = iterations.candidates(project.id, iteration.id)
-  assert.deepEqual(list.map((item) => item.id), [eligible.id])
+  assert.deepEqual(list.map((item) => item.id).sort(), [early.id, eligible.id].sort())
 })
 
-test('assignRequirement refuses requirements before 待开发', () => {
+test('assignRequirement refuses requirements still in clarification', () => {
   const project = projectFixture('分配拒绝')
   const iteration = iterationFixture(project.id)
-  const early = seedRequirement(project, { status: '需求分析中' })
+  const early = seedRequirement(project, { status: '需求调研中' })
   assert.throws(() => iterations.assignRequirement(iteration.id, early.id, actor), { code: 'REQUIREMENT_NOT_READY' })
+  const analyzing = seedRequirement(project, { status: '需求分析中' })
+  const detail = iterations.assignRequirement(iteration.id, analyzing.id, actor)
+  assert.equal(detail.requirements.length, 1)
 })
 
 test('assignRequirement and unassignRequirement move the requirement', () => {
@@ -207,30 +227,31 @@ test('iterationStats groups requirements by status', () => {
   assert.deepEqual(stats.statusDistribution, [{ status: '待开发', count: 2 }])
 })
 
-test('generateIterationSpec records missing fields and increments versions', () => {
+test('generateIterationSpec records missing fields and increments versions', async () => {
   const project = projectFixture('说明书')
   const iteration = iterationFixture(project.id, { goal: '', startDate: '', endDate: '', capacityDays: 0 })
-  const first = iterationSpec.generateIterationSpec(iteration.id, actor)
+  const first = await iterationSpec.generateIterationSpec(iteration.id, actor, { freezeFormats: false })
   assert.equal(first.version, 1)
   assert.equal(first.status, 'draft')
   assert.ok(first.missing.length >= 4)
-  const second = iterationSpec.generateIterationSpec(iteration.id, actor)
+  const second = await iterationSpec.generateIterationSpec(iteration.id, actor, { freezeFormats: false })
   assert.equal(second.version, 2)
 })
 
-test('publishIterationSpec refuses incomplete drafts', () => {
+test('publishIterationSpec refuses incomplete drafts', async () => {
   const project = projectFixture('说明书发布')
   const iteration = iterationFixture(project.id, { goal: '', capacityDays: 0 })
-  const spec = iterationSpec.generateIterationSpec(iteration.id, actor)
+  const spec = await iterationSpec.generateIterationSpec(iteration.id, actor, { freezeFormats: false })
   assert.throws(() => iterationSpec.publishIterationSpec(spec.id, actor), { code: 'ITERATION_SPEC_INCOMPLETE' })
 })
 
-test('publishIterationSpec publishes a complete draft and renders HTML', () => {
+test('publishIterationSpec publishes a complete draft and renders HTML', async () => {
   const project = projectFixture('完整说明书')
   const iteration = iterationFixture(project.id, { capacityDays: 10 })
   const requirement = eligibleRequirement(project)
+  publishPassingSpec(requirement)
   iterations.assignRequirement(iteration.id, requirement.id, actor)
-  const spec = iterationSpec.generateIterationSpec(iteration.id, actor)
+  const spec = await iterationSpec.generateIterationSpec(iteration.id, actor, { freezeFormats: false })
   assert.equal(spec.missing.length, 0)
   const published = iterationSpec.publishIterationSpec(spec.id, actor)
   assert.equal(published.status, 'published')
@@ -241,12 +262,25 @@ test('publishIterationSpec publishes a complete draft and renders HTML', () => {
   assert.ok(!content.html.includes('<script'))
 })
 
-test('scope changes mark published iteration specs stale', () => {
-  const project = projectFixture('说明书失效')
+test('publishIterationSpec refuses requirements whose spec quality has not passed', async () => {
+  const project = projectFixture('质检闸门')
   const iteration = iterationFixture(project.id, { capacityDays: 10 })
   const requirement = eligibleRequirement(project)
   iterations.assignRequirement(iteration.id, requirement.id, actor)
-  const spec = iterationSpec.generateIterationSpec(iteration.id, actor)
+  const spec = await iterationSpec.generateIterationSpec(iteration.id, actor, { freezeFormats: false })
+  const error = (() => { try { iterationSpec.publishIterationSpec(spec.id, actor) } catch (err) { return err } })()
+  assert.ok(error)
+  assert.equal(error.code, 'ITERATION_SPEC_INCOMPLETE')
+  assert.ok((error.details.missing || []).some((item) => item.scope === 'quality'))
+})
+
+test('scope changes mark published iteration specs stale', async () => {
+  const project = projectFixture('说明书失效')
+  const iteration = iterationFixture(project.id, { capacityDays: 10 })
+  const requirement = eligibleRequirement(project)
+  publishPassingSpec(requirement)
+  iterations.assignRequirement(iteration.id, requirement.id, actor)
+  const spec = await iterationSpec.generateIterationSpec(iteration.id, actor, { freezeFormats: false })
   iterationSpec.publishIterationSpec(spec.id, actor)
   const extra = eligibleRequirement(project, { code: 'REQ-STALE-2' })
   iterations.assignRequirement(iteration.id, extra.id, actor)
@@ -312,6 +346,110 @@ test('sessionSkillFiles lists materialized skill metadata', () => {
   assert.equal(files.length, 1)
   assert.equal(files[0].slug, 'prd-analysis')
   assert.ok(files[0].name)
+})
+
+function withSeed(fn) {
+  const previous = process.env.PMDESK_SKIP_SEED
+  delete process.env.PMDESK_SKIP_SEED
+  try {
+    return fn()
+  } finally {
+    if (previous === undefined) delete process.env.PMDESK_SKIP_SEED
+    else process.env.PMDESK_SKIP_SEED = previous
+  }
+}
+
+test('seed pack version comparison and selection pick the highest zip', () => {
+  assert.equal(skills.compareVersions('1.4.0', '1.3.1') > 0, true)
+  assert.equal(skills.compareVersions('1.3.10', '1.3.9') > 0, true)
+  assert.equal(skills.compareVersions('1.4.0', '1.4.0'), 0)
+  assert.equal(skills.compareVersions('1.3.1', '1.4.0') < 0, true)
+  const file = skills.seedZipPath()
+  const match = /v(\d+(?:\.\d+)*)\.zip$/i.exec(path.basename(file))
+  assert.ok(match, `unexpected seed file name: ${file}`)
+  const info = skills.readSeedManifest(file)
+  assert.equal(info.version, match[1])
+  assert.equal(info.skillSlugs.length > 0, true)
+})
+
+test('readZip normalizes Windows directory entries from the seed pack', () => {
+  const entries = zip.readZip(fs.readFileSync(skills.seedZipPath()))
+  assert.ok(entries.some((entry) => entry.directory))
+  for (const entry of entries) {
+    assert.equal(entry.name.includes('\\'), false)
+    assert.equal(entry.name.endsWith('/'), entry.directory)
+  }
+})
+
+test('ensureSeedSkills upgrades stale rows and refreshes bound projects', () => {
+  const project = projectFixture('种子升级')
+  skills.saveProjectSkills(project.id, [{ slug: 'prd-analysis', stages: ['analysis'] }], actor)
+  const info = skills.seedPackInfo()
+  run("UPDATE skills SET version = '1.3.1' WHERE slug = 'prd-analysis' AND is_builtin = 0")
+  const result = withSeed(() => skills.ensureSeedSkills())
+  assert.equal(result.imported, true)
+  assert.deepEqual(result.upgradedSlugs, ['prd-analysis'])
+  const row = get("SELECT version, pack FROM skills WHERE slug = 'prd-analysis' AND is_builtin = 0")
+  assert.equal(row.version, info.version)
+  assert.equal(row.pack, info.name)
+  assert.ok(result.materialize.projects.includes(project.id))
+  const file = path.join(skills.projectSkillDir(project.id, 'prd-analysis'), 'SKILL.md')
+  assert.ok(fs.readFileSync(file, 'utf8').length > 100)
+})
+
+test('ensureSeedSkills is idempotent once the library matches the seed', () => {
+  const historyBefore = skills.skillImportHistory().length
+  const result = withSeed(() => skills.ensureSeedSkills())
+  assert.equal(result.imported, false)
+  assert.equal(result.stale, false)
+  assert.equal(result.count, 13)
+  assert.equal(skills.skillImportHistory().length, historyBefore)
+})
+
+test('ensureSeedSkills keeps a manually installed higher version', () => {
+  const info = skills.seedPackInfo()
+  try {
+    run("UPDATE skills SET pack = 'manual-pack', version = '9.9.9' WHERE slug = 'prd-visuals' AND is_builtin = 0")
+    run("UPDATE skills SET version = '1.3.1' WHERE slug = 'prd-quality' AND is_builtin = 0")
+    const result = withSeed(() => skills.ensureSeedSkills())
+    assert.deepEqual(result.upgradedSlugs, ['prd-quality'])
+    assert.ok(result.skipped.includes('prd-visuals'))
+    const kept = get("SELECT pack, version FROM skills WHERE slug = 'prd-visuals' AND is_builtin = 0")
+    assert.equal(kept.pack, 'manual-pack')
+    assert.equal(kept.version, '9.9.9')
+    assert.equal(get("SELECT version FROM skills WHERE slug = 'prd-quality' AND is_builtin = 0").version, info.version)
+  } finally {
+    run('UPDATE skills SET pack = ?, version = ? WHERE slug = ? AND is_builtin = 0', info.name, info.version, 'prd-visuals')
+  }
+})
+
+test('manual import plus materializeBoundProjects refreshes project files', () => {
+  const project = projectFixture('手工导入')
+  skills.saveProjectSkills(project.id, [{ slug: 'prd-analysis', stages: ['analysis'] }], actor)
+  const file = path.join(skills.projectSkillDir(project.id, 'prd-analysis'), 'SKILL.md')
+  fs.writeFileSync(file, 'stale copy')
+  const result = skills.importSkillPack(fs.readFileSync(skills.seedZipPath()), { fileName: 'seed.zip', actor })
+  assert.equal(result.mode, 'install')
+  assert.equal(result.skills.length, 13)
+  const materialize = skills.materializeBoundProjects()
+  assert.ok(materialize.projects.includes(project.id))
+  assert.equal(materialize.failed.length, 0)
+  assert.match(fs.readFileSync(file, 'utf8'), /name:/)
+})
+
+test('skillPackSummary compares the library with the seed manifest', () => {
+  const info = skills.seedPackInfo()
+  const summary = skills.skillPackSummary()
+  assert.equal(summary.name, info.name)
+  assert.equal(summary.version, info.version)
+  assert.equal(summary.seedVersion, info.version)
+  assert.equal(summary.stale, false)
+  run("UPDATE skills SET version = '1.3.1' WHERE pack = ? AND is_builtin = 0", info.name)
+  const stale = skills.skillPackSummary()
+  assert.equal(stale.version, '1.3.1')
+  assert.equal(stale.stale, true)
+  run('UPDATE skills SET version = ? WHERE pack = ? AND is_builtin = 0', info.version, info.name)
+  assert.equal(skills.skillPackSummary().stale, false)
 })
 
 test('readZip rejects truncated and corrupt archives', () => {

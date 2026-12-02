@@ -34,13 +34,16 @@ window.__ModuleLoader__.load({
      */
     let sidebarRight = null
     function resolveSidebarRight(ctx) {
-      if (sidebarRight) return sidebarRight
+      // The right sidebar can register after this plugin, so a cached failure
+      // must not disable preview for the rest of the session.
+      if (sidebarRight && typeof sidebarRight.openResource === 'function') return sidebarRight
       try {
-        sidebarRight = ctx.sidebarRight || ctx.get('sidebarRight') || null
+        const fresh = ctx && (ctx.sidebarRight || ctx.get('sidebarRight'))
+        if (fresh && typeof fresh.openResource === 'function') sidebarRight = fresh
       } catch (error) {
-        sidebarRight = null
+        /* service not ready yet */
       }
-      return sidebarRight
+      return sidebarRight && typeof sidebarRight.openResource === 'function' ? sidebarRight : null
     }
 
     /**
@@ -56,18 +59,360 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Open one artifact file in the DSH right Sidebar. Returns false when the
-     * service is unavailable or no tab type claims the address, so callers can
-     * fall back to the inline preview instead of failing the click.
+     * The Sidebar renders for exactly one session; the workbench is a global
+     * panel, so a resource for another session cannot be claimed until that
+     * session is mounted in the host. `mounted` may be a store, a getter or a
+     * plain value depending on the host build.
      */
-    function openInSidebar(sessionId, relPath) {
-      if (!sidebarRight || !sessionId || !relPath) return false
+    function sidebarMountedSession() {
+      const service = resolveSidebarRight(host)
+      const mounted = service && service.mounted
+      if (mounted == null) return null
       try {
-        sidebarRight.openResource(sessionFileAddress(sessionId, relPath))
-        return true
+        if (typeof mounted === 'function') return mounted() || null
+        if (typeof mounted.getSnapshot === 'function') return mounted.getSnapshot() || null
+        if (typeof mounted === 'string') return mounted
       } catch (error) {
-        return false
+        return null
       }
+      return null
+    }
+
+    function openResourceNow(sessionId, relPath) {
+      const service = resolveSidebarRight(host)
+      if (!service) return { ok: false, reason: '宿主未提供右侧栏' }
+      if (!sessionId || !relPath) return { ok: false, reason: '尚未绑定会话' }
+      try {
+        service.openResource(sessionFileAddress(sessionId, relPath))
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, reason: '侧栏未接受该地址：' + ((error && error.message) || error) }
+      }
+    }
+
+    async function waitForSidebar(sessionId, timeoutMs) {
+      const deadline = Date.now() + (timeoutMs || 4000)
+      while (Date.now() < deadline) {
+        if (sidebarMountedSession() === sessionId) return true
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      return sidebarMountedSession() === sessionId
+    }
+
+    /**
+     * Open one artifact in the DSH right Sidebar. When another session owns the
+     * sidebar, switch the host to the bound session first and wait for it to
+     * mount; switching leaves the workbench panel, which is a host constraint.
+     */
+    async function openArtifactInSidebar(sessionId, relPath) {
+      if (!sessionId || !relPath) return { ok: false, reason: '尚未绑定会话，无法在侧栏打开' }
+      const service = resolveSidebarRight(host)
+      if (!service) return { ok: false, reason: '宿主未提供右侧栏' }
+      const mounted = sidebarMountedSession()
+      if (mounted === sessionId) return openResourceNow(sessionId, relPath)
+      if (mounted === null) {
+        const direct = openResourceNow(sessionId, relPath)
+        if (direct.ok) return direct
+      }
+      const opened = await openHostSession(sessionId)
+      if (!opened.ok) return opened
+      const ready = await waitForSidebar(sessionId, 4000)
+      if (!ready) {
+        return { ok: false, reason: '会话已在主栏打开，但右侧栏未在 4 秒内就绪；可稍后重试或直接预览产物' }
+      }
+      return openResourceNow(sessionId, relPath)
+    }
+
+    /**
+     * Select a bound session in the host. Sessions created by the kernel may not
+     * be in the client list yet; `sessions.select` fails loud for those, so
+     * refresh the list once and retry before reporting the reason.
+     */
+    async function openHostSession(sessionId) {
+      const sessions = host && host.sessions
+      if (!sessionId) return { ok: false, reason: '尚未绑定会话' }
+      if (!sessions || typeof sessions.open !== 'function') {
+        return { ok: false, reason: '当前宿主不支持会话切换' }
+      }
+      const unknown = (error) => /unknown session/i.test(String((error && error.message) || error))
+      try {
+        await sessions.open(sessionId)
+        return { ok: true }
+      } catch (error) {
+        if (!unknown(error)) {
+          return { ok: false, reason: '打开会话失败：' + ((error && error.message) || error) }
+        }
+      }
+      if (typeof sessions.refresh !== 'function') {
+        return { ok: false, reason: '宿主的会话列表尚未包含 ' + sessionId + '，请在左侧会话列表刷新后手动选择。' }
+      }
+      try {
+        await sessions.refresh()
+      } catch (error) {
+        return { ok: false, reason: '会话列表刷新失败：' + ((error && error.message) || error) }
+      }
+      try {
+        await sessions.open(sessionId)
+        return { ok: true }
+      } catch (error) {
+        return {
+          ok: false,
+          reason: '宿主会话列表仍不包含 ' + sessionId + '；请在左侧会话列表刷新后手动选择，或点「换绑」重新绑定。',
+        }
+      }
+    }
+
+    /**
+     * Third-party preview providers (`@deepseek-ai/dsh-better-sidebar` and the
+     * like). Registered through `registerPreviewProvider`; each gets
+     * `{ sessionId, relPath, mime, title, url }` and returns true when it took
+     * the file. They only run after the built-in sidebar declined.
+     */
+    const previewProviders = []
+    function registerPreviewProvider(provider) {
+      if (!provider || typeof provider.open !== 'function') return () => {}
+      previewProviders.push(provider)
+      return () => {
+        const index = previewProviders.indexOf(provider)
+        if (index >= 0) previewProviders.splice(index, 1)
+      }
+    }
+
+    /**
+     * Resolution order: DSH right Sidebar → third-party provider → new tab.
+     * `strict` callers (artifact cards) skip the tab fallback so the UI can show
+     * the real reason instead of silently opening a browser tab.
+     */
+    async function pmdeskPreview(request, options) {
+      const target = await openArtifactInSidebar(request.sessionId, request.relPath)
+      if (target.ok) return 'sidebar'
+      for (const provider of previewProviders.slice().reverse()) {
+        try {
+          if (await provider.open(request)) return provider.id || 'provider'
+        } catch (error) {
+          /* a broken provider must not block the fallback */
+        }
+      }
+      if (!request.url || (options && options.strict)) return ''
+      try {
+        window.open(request.url, '_blank', 'noopener')
+        return 'download'
+      } catch (error) {
+        return ''
+      }
+    }
+
+    /**
+     * The Host's loopback HTTP origin. The preview routes only exist there in
+     * the desktop shell: the page origin is `dsh-app://app/`, which the sidebar
+     * browser refuses, while the Host forwards the same routes to a
+     * `http://127.0.0.1:<port>` server the browser tab accepts. Web builds are
+     * served over HTTP already, so the page origin is the Host origin.
+     */
+    function hostHttpOrigin() {
+      if (typeof location !== 'undefined' && /^https?:$/.test(location.protocol)) return location.origin
+      try {
+        const base = globalThis.__DSH_TRANSPORT__ && globalThis.__DSH_TRANSPORT__.streamBaseUrl
+        if (base) {
+          const url = new URL(base)
+          if (url.protocol === 'http:' || url.protocol === 'https:') return url.origin
+        }
+      } catch (error) {
+        /* transport global absent or malformed */
+      }
+      return ''
+    }
+
+    function sidebarRightTabs() {
+      try {
+        return host && (host.sidebarRightTabs || (host.get && host.get('sidebarRightTabs'))) || null
+      } catch (error) {
+        return null
+      }
+    }
+
+    /**
+     * Preview in a separate page. The desktop shell denies `window.open` but
+     * hands every absolute http(s) URL to the system browser, and a relative
+     * `dsh-app://app/...` URL is dropped silently, so the URL must carry the
+     * Host's loopback origin. The Host's own browser tab is tried first for
+     * hosts that have a session on screen; the system browser is the fallback.
+     */
+    function openPreview(path) {
+      const origin = hostHttpOrigin()
+      if (!origin) {
+        try { window.alert('无法打开预览：宿主未提供 HTTP 预览地址') } catch (error) { /* alert unavailable */ }
+        return ''
+      }
+      const url = origin + API + path + (path.includes('?') ? '&' : '?') + 'embed=1'
+      const service = resolveSidebarRight(host)
+      const tabs = sidebarRightTabs()
+      const browserTab = tabs && typeof tabs.get === 'function' ? tabs.get('browser') : undefined
+      if (service && typeof service.openTab === 'function' && browserTab !== undefined) {
+        try {
+          service.openTab('browser', { params: { url } })
+          return 'sidebar'
+        } catch (error) {
+          /* no session on screen or the tab type refused; fall through */
+        }
+      }
+      const win = window.open(url, '_blank', 'noopener')
+      if (win) return 'window'
+      // The desktop window-open handler opens http(s) externally and reports
+      // denial, so a null handle is success there; only a web build can block.
+      if (typeof location !== 'undefined' && location.protocol === 'dsh-app:') return 'external'
+      try { window.alert('无法打开预览：浏览器拦截了新窗口，请允许弹窗后重试') } catch (error) { /* alert unavailable */ }
+      return ''
+    }
+
+    /** Relative API path → absolute URL the desktop page can actually load. */
+    function absoluteHostUrl(path) {
+      const value = String(path || '')
+      if (!value) return ''
+      if (/^https?:/i.test(value)) return value
+      const origin = hostHttpOrigin()
+      return origin ? origin + (value.startsWith('/') ? value : '/' + value) : value
+    }
+
+    function previewPathOf(kind, payload) {
+      if (kind === 'output') return '/previews/output/' + encodeURIComponent(payload.id)
+      const page = kind === 'prototype' && payload.page !== undefined && payload.page !== null
+        ? '?page=' + Number(payload.page)
+        : ''
+      return '/previews/artifact/' + kind + '/' + encodeURIComponent(payload.id) + page
+    }
+
+    const analysisSubLabel = () => ({ fontSize: 11, color: C.sub, fontWeight: 600, margin: '8px 0 2px' })
+
+    function analysisItemName(item) {
+      if (typeof item === 'string') return item
+      if (!item || typeof item !== 'object') return ''
+      return String(item.name || item.rule || item.text || '').trim()
+    }
+
+    function analysisItemModule(item) {
+      return item && typeof item === 'object' ? String(item.module || '').trim() : ''
+    }
+
+    /** Functions, rules and support grouped by module; items without one fall to 「通用」. */
+    function analysisModuleGroups(design) {
+      const functions = Array.isArray(design && design.functions) ? design.functions : []
+      const rules = Array.isArray(design && design.rules) ? design.rules : []
+      const support = Array.isArray(design && design.supportFunctions) ? design.supportFunctions : []
+      const keys = []
+      const push = (name) => { if (name && !keys.includes(name)) keys.push(name) }
+      functions.forEach((fn) => push(analysisItemModule(fn) || '通用'))
+      rules.forEach((rule) => push(analysisItemModule(rule)))
+      support.forEach((item) => push(analysisItemModule(item)))
+      if (rules.some((rule) => !analysisItemModule(rule)) || support.some((item) => !analysisItemModule(item))) push('通用')
+      if (!keys.length) push('通用')
+      return keys.map((key) => ({
+        key,
+        functions: functions.filter((fn) => (analysisItemModule(fn) || '通用') === key),
+        rules: rules.filter((rule) => (analysisItemModule(rule) || '通用') === key),
+        support: support.filter((item) => (analysisItemModule(item) || '通用') === key),
+      }))
+    }
+
+    function analysisList(items, render, emptyText) {
+      if (!items.length) return h('div', { style: { fontSize: 12, color: C.sub } }, emptyText)
+      return h('ul', { style: { margin: 0, paddingLeft: 16, fontSize: 12, lineHeight: 1.6 } }, items.map(render))
+    }
+
+    /** Fields, states and interactions carried by one analysed function. */
+    function analysisFunctionDetail(fn) {
+      if (!fn || typeof fn !== 'object') return null
+      const fields = Array.isArray(fn.fields) ? fn.fields : []
+      const states = Array.isArray(fn.states) ? fn.states : []
+      const interactions = Array.isArray(fn.interactions) ? fn.interactions : []
+      if (!fields.length && !states.length && !interactions.length) return null
+      const rows = []
+      if (fields.length) {
+        rows.push(h('div', { key: 'f' }, '字段：' + fields.map((field) =>
+          (field.name || '') + (field.type ? '（' + field.type + '）' : '') + (field.required ? ' 必填' : '')).filter(Boolean).join('、')))
+      }
+      if (states.length) {
+        rows.push(h('div', { key: 's' }, '状态：' + states.map((state) => state.name).filter(Boolean).join(' → ')))
+      }
+      if (interactions.length) {
+        rows.push(h('div', { key: 'i' }, '交互：' + interactions
+          .map((item) => (typeof item === 'string' ? item : item.name || item.text || '')).filter(Boolean).join('；')))
+      }
+      return h('div', { style: { fontSize: 11, color: C.sub, lineHeight: 1.6, marginTop: 2 } }, rows)
+    }
+
+    /** One app's design as 应用 → 模块 → 功能说明 / 业务规则说明 / 支撑功能说明. */
+    function renderAnalysisDesign(design, keyPrefix = '', opts = {}) {
+      const withRules = opts.rules !== false
+      const withSupport = opts.support !== false
+      return h('div', { key: keyPrefix + 'app', style: { marginBottom: 12 } }, [
+        h('div', { key: 'h', style: { display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap' } }, [
+          h('strong', { key: 't', style: { fontSize: 13 } }, (design && design.name) || '通用'),
+          design && design.summary ? h('span', { key: 's', style: { fontSize: 11, color: C.sub } }, design.summary) : null,
+        ]),
+        analysisModuleGroups(design).map((group) => h('div', {
+          key: keyPrefix + 'm-' + group.key,
+          style: { margin: '8px 0 0 8px', paddingLeft: 8, borderLeft: '2px solid ' + C.border },
+        }, [
+          h('div', { key: 'n', style: { fontSize: 12, fontWeight: 600, color: C.text } }, group.key),
+          h('div', { key: 'fl', style: analysisSubLabel() }, '功能说明'),
+          analysisList(group.functions, (fn, index) => h('li', { key: index }, [
+            h('span', { key: 'n', style: { fontWeight: 500 } }, analysisItemName(fn)),
+            fn && typeof fn === 'object' && fn.description ? h('span', { key: 'd', style: { color: C.sub } }, '：' + fn.description) : null,
+            fn && typeof fn === 'object' && fn.acceptance ? h('span', { key: 'a', style: { color: C.ok } }, '（验收：' + fn.acceptance + '）') : null,
+            analysisFunctionDetail(fn),
+          ]), '暂无功能说明'),
+          withRules ? h('div', { key: 'rl', style: analysisSubLabel() }, '业务规则说明') : null,
+          withRules ? analysisList(group.rules, (rule, index) => h('li', { key: index }, analysisItemName(rule)), '暂无业务规则') : null,
+          withSupport ? h('div', { key: 'sl', style: analysisSubLabel() }, '支撑功能说明') : null,
+          withSupport ? analysisList(group.support, (item, index) => h('li', { key: index }, analysisItemName(item)), '暂无支撑功能') : null,
+        ].filter(Boolean))),
+      ])
+    }
+
+    /** Integration chapter: systems first, free text as fallback. */
+    function renderAnalysisIntegration(analysis) {
+      const systems = Array.isArray(analysis && analysis.integrationSystems) ? analysis.integrationSystems : []
+      if (!systems.length) {
+        return h('div', { key: 'legacy', style: { fontSize: 12, color: C.sub, lineHeight: 1.6 } },
+          (analysis && analysis.integration) || '未识别到项目范围外的集成系统')
+      }
+      return h('div', { key: 'systems' }, systems.map((system, index) => h('div', {
+        key: index,
+        style: { marginBottom: index === systems.length - 1 ? 0 : 10 },
+      }, [
+        h('div', { key: 'h', style: { display: 'flex', alignItems: 'baseline', gap: 6 } }, [
+          h('strong', { key: 't', style: { fontSize: 13 } }, system.system || system.name || ''),
+          system.direction ? h('span', { key: 'd', style: { fontSize: 11, color: C.sub } }, '方向 ' + system.direction) : null,
+        ]),
+        system.description ? h('div', { key: 's', style: { fontSize: 12, color: C.sub, lineHeight: 1.6 } }, system.description) : null,
+        (system.items || []).length
+          ? h('ul', { key: 'l', style: { margin: '4px 0 0', paddingLeft: 16, fontSize: 12, lineHeight: 1.6 } },
+              system.items.map((item, i) => h('li', { key: i }, (item.name || '') + (item.detail ? '：' + item.detail : ''))))
+          : h('div', { key: 'e', style: { fontSize: 12, color: C.sub } }, '暂无集成功能点'),
+      ])))
+    }
+
+    /** Artifact thumbnail: absolute URL, explicit placeholder when loading fails. */
+    function Thumb({ url, title }) {
+      const [failed, setFailed] = useState(false)
+      const box = (text) => h('div', {
+        style: { display: 'flex', height: '100%', alignItems: 'center', justifyContent: 'center', color: C.sub, fontSize: 11 },
+      }, text)
+      if (!url) return box('生成预览图…')
+      if (failed) return box('预览图不可用')
+      return h('img', {
+        src: absoluteHostUrl(url),
+        alt: title || '',
+        loading: 'lazy',
+        style: { width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'top center', display: 'block' },
+        onError: () => setFailed(true),
+      })
+    }
+
+    /** Open one artifact's unified preview page. */
+    function openArtifactInBrowser(requirementId, kind, payload) {
+      return openPreview(previewPathOf(kind, payload || {}))
     }
 
     /* ---- split pane ------------------------------------------------------ */
@@ -378,6 +723,7 @@ window.__ModuleLoader__.load({
       { key: 'review', label: '需求评审' },
     ]
 
+    /** Tabs are a browsing/default-landing aid; they never gate generation. */
     function stageFromStatus(status) {
       if (status === '需求调研中' || status === '待需求分析') return 'clarify'
       if (status === '需求分析中') return 'analysis'
@@ -385,12 +731,6 @@ window.__ModuleLoader__.load({
       if (!status) return 'clarify'
       const index = STATUS_NAMES.indexOf(status)
       return index >= 3 ? 'review' : 'analysis'
-    }
-
-    function stageHint(status, stage) {
-      const own = stageFromStatus(status)
-      if (own === stage) return ''
-      return '当前状态是「' + status + '」，不在本环节'
     }
 
     async function api(path, init) {      const options = Object.assign({ credentials: 'include', cache: 'no-store' }, init || {})
@@ -409,7 +749,9 @@ window.__ModuleLoader__.load({
       if (!response.ok) {
         const error = new Error(body && body.error ? body.error : 'HTTP ' + response.status)
         error.status = response.status
+        error.code = body && body.code
         error.details = body && body.details
+        error.detail = body && body.detail
         throw error
       }
       return body
@@ -507,6 +849,43 @@ window.__ModuleLoader__.load({
           { key: 'title', style: { fontSize: T.font.sub, fontWeight: 600, margin: '0 0 ' + T.space.md + 'px', color: C.text } },
           props.title,
         ),
+        props.children,
+      ])
+    }
+
+    /**
+     * Surface card for the requirement's right pane: white in the light theme
+     * so each block stands out from the dotted canvas, per the design spec.
+     */
+    function CardBlock(props) {
+      return h('section', {
+        style: {
+          background: C.layer1,
+          border: '1px solid ' + C.border,
+          borderRadius: T.radius.card,
+          boxShadow: C.shadow,
+          padding: '14px 16px',
+          marginBottom: T.space.md,
+          minWidth: 0,
+          overflowWrap: 'anywhere',
+          wordBreak: 'break-word',
+        },
+      }, [
+        h('header', {
+          key: 'h',
+          style: {
+            display: 'flex',
+            alignItems: 'baseline',
+            gap: T.space.sm,
+            rowGap: T.space.xs,
+            flexWrap: 'wrap',
+            marginBottom: T.space.sm,
+            minWidth: 0,
+          },
+        }, [
+          h('h3', { key: 't', style: { margin: 0, fontSize: T.font.sub, fontWeight: 600, color: C.text, minWidth: 0 } }, props.title),
+          props.meta ? h('span', { key: 'm', style: { fontSize: T.font.meta, color: C.sub } }, props.meta) : null,
+        ]),
         props.children,
       ])
     }
@@ -696,7 +1075,12 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('div', { style: { display: 'grid', gap: 8 } }, [
+      const groupHead = (key, text) => h('div', {
+        key: 'g-' + key,
+        style: { fontSize: T.font.meta, fontWeight: 600, color: C.sub, marginTop: T.space.xs },
+      }, text)
+
+      return h('div', { style: { display: 'grid', gap: 8, minWidth: 0 } }, [
         Object.keys(proposed).length
           ? h(Notice, {
               key: 'pending',
@@ -706,8 +1090,9 @@ window.__ModuleLoader__.load({
                 : '会话里待确认的那份澄清与已写入内容一致，不会再拦截入池；如需修改，直接在左侧会话里继续说明。',
             })
           : null,
+        groupHead('scope', '澄清结论'),
         ...fields.map(([key, title, hint]) =>
-          h('label', { key, style: { display: 'block' } }, [
+          h('label', { key, style: { display: 'block', minWidth: 0 } }, [
             h('span', { key: 'l', style: label }, title + ' · ' + hint),
             h('textarea', {
               key: 'v',
@@ -728,7 +1113,16 @@ window.__ModuleLoader__.load({
             }),
           ]),
         ),
-        h('div', { key: 'org', style: { display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 } }, [
+        groupHead('org', '提出方'),
+        h('div', {
+          key: 'org',
+          style: {
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
+            gap: 6,
+            minWidth: 0,
+          },
+        }, [
           ['enterprise', '企业'],
           ['department', '部门'],
           ['name', '姓名'],
@@ -753,8 +1147,9 @@ window.__ModuleLoader__.load({
             }),
           ]),
         )),
-        h('label', { key: 'apps', style: { display: 'block' } }, [
-          h('span', { key: 'l', style: label }, '涉及应用 · 逗号分隔'),
+        groupHead('apps', '涉及应用'),
+        h('label', { key: 'apps', style: { display: 'block', minWidth: 0 } }, [
+          h('span', { key: 'l', style: label }, '应用名称 · 逗号分隔'),
           h('input', {
             key: 'v',
             value: form.involvedApps,
@@ -820,134 +1215,6 @@ window.__ModuleLoader__.load({
       )
     }
 
-    const ACTION_TEMPLATES = {
-      generate_analysis: { analysis: { description: '', flows: [], functions: [{ name: '' }], integration: [], acceptance: [] } },
-      update_analysis: { analysis: { description: '' } },
-      generate_prototype: { pages: [{ name: '', functions: [''] }] },
-      revise_prototype: { instruction: '' },
-      confirm_prototype: {},
-      generate_spec: {},
-      publish_spec: {},
-      start_review: { reviewers: ['', ''] },
-      add_annotation: { section: '', content: '', suggestion: { title: '', detail: '', expected: '' } },
-      close_suggestion: { suggestionId: '', note: '' },
-      request_change: { reason: '', content: '' },
-      schedule: { iterationId: '' },
-      link_related: { ids: [] },
-    }
-
-    const ACTION_LABELS = {
-      generate_analysis: '生成分析版本',
-      update_analysis: '更新分析（合并）',
-      generate_prototype: '生成原型',
-      revise_prototype: '原型改稿',
-      confirm_prototype: '确认原型',
-      generate_spec: '组装说明书',
-      publish_spec: '发布说明书',
-      start_review: '发起评审',
-      add_annotation: '提交批注/建议（需 reviewer）',
-      close_suggestion: '关闭建议',
-      request_change: '发起变更',
-      schedule: '排入迭代',
-      link_related: '关联需求',
-    }
-
-    function StageActions({ iterations, busy, onRun, onError }) {
-      const [action, setAction] = useState('generate_analysis')
-      const [raw, setRaw] = useState(JSON.stringify(ACTION_TEMPLATES.generate_analysis, null, 2))
-      const [iterationId, setIterationId] = useState('')
-
-      useEffect(() => {
-        if (iterations.length && !iterationId) setIterationId(iterations[0].id)
-      }, [iterations, iterationId])
-
-      function pick(next) {
-        setAction(next)
-        setRaw(JSON.stringify(ACTION_TEMPLATES[next] || {}, null, 2))
-      }
-
-      function submit() {
-        let payload = {}
-        if (raw.trim()) {
-          try {
-            payload = JSON.parse(raw)
-          } catch {
-            onError('payload 不是合法 JSON')
-            return
-          }
-        }
-        if (action === 'schedule') payload = Object.assign({}, payload, { iterationId: iterationId || payload.iterationId })
-        onRun(action, payload)
-      }
-
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
-        h('div', { key: 'row', style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } }, [
-          h(
-            'select',
-            {
-              key: 'a',
-              value: action,
-              onChange: (event) => pick(event.target.value),
-              style: {
-                fontSize: 12,
-                padding: 6,
-                borderRadius: 6,
-                border: '1px solid ' + C.border2,
-                background: C.bg,
-                color: C.text,
-              },
-            },
-            Object.keys(ACTION_TEMPLATES).map((name) => h('option', { key: name, value: name }, ACTION_LABELS[name])),
-          ),
-          action === 'schedule'
-            ? h(
-                'select',
-                {
-                  key: 'it',
-                  value: iterationId,
-                  onChange: (event) => setIterationId(event.target.value),
-                  style: {
-                    fontSize: 12,
-                    padding: 6,
-                    borderRadius: 6,
-                    border: '1px solid ' + C.border2,
-                    background: C.bg,
-                    color: C.text,
-                  },
-                },
-                iterations.length
-                  ? iterations.map((item) => h('option', { key: item.id, value: item.id }, item.name + ' · ' + item.status))
-                  : h('option', { key: 'none', value: '' }, '暂无迭代'),
-              )
-            : null,
-          h(Btn, { key: 'go', tone: 'primary', busy: busy === action, onClick: submit }, '提交提案并确认'),
-        ]),
-        h('textarea', {
-          key: 'payload',
-          rows: 8,
-          value: raw,
-          spellCheck: false,
-          onChange: (event) => setRaw(event.target.value),
-          style: {
-            width: '100%',
-            boxSizing: 'border-box',
-            fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
-            fontSize: 12,
-            padding: 8,
-            borderRadius: 6,
-            border: '1px solid ' + C.border2,
-            background: C.bg,
-            color: C.text,
-          },
-        }),
-        h(
-          'div',
-          { key: 'hint', style: { fontSize: 11, color: C.sub } },
-          '参数按动作契约填写；提交即走提案闸门（校验通过才写库），被拒时提案标记为 failed 且不产生业务数据。',
-        ),
-      ])
-    }
-
     function StageProgress({ detail }) {
       const versions = detail.versions || []
       const prototypes = detail.prototypes || []
@@ -961,9 +1228,9 @@ window.__ModuleLoader__.load({
       const latestSpec = specs[0]
       const latestReview = reviews[0]
       const line = (key, labelText, value, tone) =>
-        h('div', { key, style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12 } }, [
+        h('div', { key, style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 12, minWidth: 0 } }, [
           h('span', { key: 'l', style: { color: C.sub, minWidth: 96 } }, labelText),
-          tone ? h(Chip, { key: 'v', tone }, value) : h('span', { key: 'v' }, value),
+          tone ? h(Chip, { key: 'v', tone }, value) : h('span', { key: 'v', style: { minWidth: 0 } }, value),
         ])
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, [
         line('analysis', '分析版本', latest ? 'V' + latest.version + '（功能 ' + ((latest.analysis && latest.analysis.functions) || []).length + ' 项）' : '尚未生成', latest ? C.ok : C.idle),
@@ -973,7 +1240,18 @@ window.__ModuleLoader__.load({
           latestProto ? 'V' + latestProto.version + ' · ' + latestProto.status + '（' + (latestProto.pages || []).length + ' 页）' : '尚未生成',
           latestProto ? (latestProto.status === 'confirmed' ? C.ok : C.warn) : C.idle,
         ),
-        line('spec', '说明书', latestSpec ? 'V' + latestSpec.version + ' · ' + latestSpec.status : '尚未生成', latestSpec ? (latestSpec.status === 'published' ? C.ok : C.warn) : C.idle),
+        line(
+          'spec',
+          '说明书',
+          latestSpec
+            ? 'V' + latestSpec.version + ' · ' + latestSpec.status + (latestSpec.quality
+                ? (latestSpec.quality.conclusion === 'pass' ? ' · 质检通过' : ' · 需修改（' + (latestSpec.quality.blockers || 0) + ' 项阻断）')
+                : ' · 未质检')
+            : '尚未生成',
+          latestSpec
+            ? (latestSpec.quality && latestSpec.quality.conclusion !== 'pass' ? C.err : latestSpec.status === 'published' ? C.ok : C.warn)
+            : C.idle,
+        ),
         line(
           'review',
           '评审',
@@ -1022,48 +1300,75 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function OverviewPanel({ projectId }) {
+    function OverviewPanel({ projectId, onRegister, onOpenPool }) {
       const data = useApi(projectId ? '/projects/' + projectId + '/overview' : '')
       if (data.error) return h(Notice, { text: data.error, tone: 'error' })
       if (!data.data) return h('div', { style: { color: C.sub } }, '加载中…')
       const view = data.data
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } }, [
-        h('div', { key: 'kpi', style: { display: 'flex', gap: 12, flexWrap: 'wrap' } }, [
-          h('div', { key: 'a', style: card }, [h('div', { style: label }, '需求总数'), h('strong', null, String(view.total))]),
-          h('div', { key: 'b', style: card }, [h('div', { style: label }, '参与统计'), h('strong', null, String(view.participating))]),
-          h('div', { key: 'c', style: card }, [h('div', { style: label }, '完成率'), h('strong', null, view.completion + '%')]),
-          h('div', { key: 'd', style: card }, [h('div', { style: label }, '停滞 >7 天'), h('strong', { style: { color: view.stalled ? C.warn : C.text } }, String(view.stalled))]),
+      const totals = view.totals || {}
+      const iteration = view.activeIteration
+      const risks = view.risks || []
+      const events = view.recentEvents || []
+      const summary = view.summary || { lines: [] }
+      const metric = (key, title, value, tone) =>
+        h('div', { key, style: Object.assign({}, card, { padding: '12px 14px', flex: '1 1 150px', minWidth: 150 }) }, [
+          h('div', { key: 'l', style: { fontSize: T.font.meta, color: C.sub } }, title),
+          h('strong', { key: 'v', style: { fontSize: 22, color: tone || C.text } }, String(value ?? 0)),
+        ])
+      const percent = iteration && iteration.totalDays ? Math.min(100, Math.round((iteration.usedDays / iteration.totalDays) * 100)) : 0
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
+        h('div', { key: 'head', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
+          h('span', { key: 'h', style: { fontSize: T.font.sub, fontWeight: 600 } }, 'PM 工作台'),
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          onRegister ? h(Btn, { key: 'r', tone: 'primary', onClick: onRegister }, '登记需求') : null,
+          onOpenPool ? h(Btn, { key: 'p', onClick: onOpenPool }, '进入需求池') : null,
+          h(Btn, { key: 'f', small: true, onClick: () => data.reload() }, '刷新'),
         ]),
-        h('div', { key: 'cards', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(120px, 1fr))', gap: 8 } },
-          view.cards.map((item) =>
-            h('div', { key: item.label, style: Object.assign({}, card, { padding: 8 }) }, [
-              h('div', { style: { fontSize: 11, color: C.sub } }, item.label),
-              h('strong', { style: { fontSize: 16 } }, String(item.count)),
-            ]),
-          ),
-        ),
-        (() => {
-          const dim = view.dimensions || {}
-          const extra = view.requirementsExtra || dim.requirementsExtra || {}
-          const stageLabels = { clarify: '澄清', analysis: '分析', review: '评审', delivered: '已交付' }
-          const stageData = {}
-          for (const key of Object.keys(dim.requirements && dim.requirements.byStage ? dim.requirements.byStage : {})) {
-            stageData[stageLabels[key] || key] = dim.requirements.byStage[key]
-          }
-          return h('div', { key: 'charts', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: T.space.md } }, [
-            h(BarChart, { key: 's', title: '需求阶段分布', data: stageData }),
-            h(BarChart, { key: 'p', title: '优先级分布', data: (dim.requirements && dim.requirements.byPriority) || {}, tone: C.warn }),
-            h(BarChart, { key: 'e', title: '按提出企业', data: extra.byEnterprise || {} }),
-            h(BarChart, { key: 'pos', title: '按提出岗位', data: extra.byPosition || {}, tone: C.violet }),
-          ])
-        })(),
-        view.stalledItems.length
-          ? h(Section, { key: 'stalled', title: '停滞需求' }, view.stalledItems.map((item) =>
-              h('div', { key: item.id, style: { fontSize: 12 } }, (item.code || '未编号') + ' · ' + item.title + ' · ' + item.status)))
-          : null,
-        h(Section, { key: 'weekly', title: '近 7 天' }, [
-          h('div', { key: 'w', style: { fontSize: 12, color: C.sub } },
-            '登记 ' + view.weekly.intake + ' · 提案写入 ' + view.weekly.applied + ' · 状态变更 ' + view.weekly.status),
+        h('div', { key: 'kpi', style: { display: 'flex', gap: 12, flexWrap: 'wrap' } }, [
+          metric('a', '需求总数', totals.total),
+          metric('b', '待澄清', totals.pendingClarify, (totals.pendingClarify || 0) > 0 ? C.warn : C.text),
+          metric('c', '需求池', totals.pool),
+          metric('d', '知识库产物', totals.knowledge),
+          metric('e', '未闭环建议', totals.openSuggestions, (totals.openSuggestions || 0) > 0 ? C.warn : C.text),
+          metric('f', '完成率', (view.completion || 0) + '%'),
+        ]),
+        h('div', { key: 'main', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: T.space.md, alignItems: 'start' } }, [
+          h(Section, { key: 'it', title: '当前迭代' }, iteration
+            ? [
+                h('div', { key: 'n', style: { display: 'flex', alignItems: 'baseline', gap: 8 } }, [
+                  h('strong', { key: 't', style: { fontSize: T.font.body } }, iteration.name),
+                  h('span', { key: 'd', style: { fontSize: T.font.meta, color: C.sub } }, iteration.startDate + ' ~ ' + iteration.endDate),
+                ]),
+                h('div', { key: 'bar', style: { height: 10, borderRadius: 999, background: C.layer2, overflow: 'hidden', margin: '8px 0' } }, [
+                  h('span', { key: 'i', style: { display: 'block', height: '100%', width: percent + '%', background: iteration.over ? C.warn : C.brand } }),
+                ]),
+                h('div', { key: 'meta', style: { fontSize: T.font.small, color: C.sub } },
+                  `进行 ${iteration.usedDays}/${iteration.totalDays} 天 · ${iteration.requirementCount} 条需求 · 计划 ${iteration.plannedDays}/${iteration.capacityDays} 人天`),
+                iteration.over ? h('div', { key: 'w', style: { fontSize: T.font.meta, color: C.warn, marginTop: 4 } }, '计划人天已超出容量') : null,
+              ]
+            : h('div', { key: 'e', style: { fontSize: T.font.small, color: C.sub } }, '暂无进行中的迭代，可在「迭代」页创建。')),
+          h(Section, { key: 'risk', title: '风险与待办（' + risks.length + '）' }, risks.length
+            ? risks.map((item) => h('div', { key: item.type + ':' + (item.requirementId || item.title), style: { display: 'flex', gap: 8, alignItems: 'baseline', padding: '4px 0', fontSize: T.font.small } }, [
+                h(Chip, { key: 'l', tone: item.level === 'high' ? C.err : C.warn }, item.level === 'high' ? '高' : '中'),
+                item.code ? h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, item.code) : null,
+                h('span', { key: 't', style: { flex: 1 } }, item.title + ' · ' + item.detail),
+              ]))
+            : h('div', { key: 'e', style: { fontSize: T.font.small, color: C.sub } }, '暂无风险提示。')),
+        ]),
+        h('div', { key: 'lower', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: T.space.md, alignItems: 'start' } }, [
+          h(Section, { key: 'ev', title: '近期动态' }, events.length
+            ? events.map((item) => h('div', { key: item.id, style: { display: 'flex', gap: 8, alignItems: 'baseline', padding: '3px 0', fontSize: T.font.small } }, [
+                h('span', { key: 't', style: { fontSize: T.font.meta, color: C.sub, width: 118, flexShrink: 0 } }, fmt(item.at)),
+                item.requirementCode ? h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.brand } }, item.requirementCode) : null,
+                h('span', { key: 'm', style: { flex: 1 } }, item.message),
+                item.actorName ? h('span', { key: 'a', style: { fontSize: T.font.meta, color: C.sub } }, item.actorName) : null,
+              ]))
+            : h('div', { key: 'e', style: { fontSize: T.font.small, color: C.sub } }, '暂无动态。')),
+          h(Section, { key: 'sum', title: '项目摘要' }, [
+            ...(summary.lines || []).map((line, index) => h('div', { key: index, style: { fontSize: T.font.small, lineHeight: 1.7 } }, line)),
+            h('div', { key: 'w', style: { fontSize: T.font.meta, color: C.sub, marginTop: 6 } },
+              '近 7 天：登记 ' + view.weekly.intake + ' · 提案写入 ' + view.weekly.applied + ' · 状态变更 ' + view.weekly.status),
+          ]),
         ]),
       ])
     }
@@ -1137,32 +1442,24 @@ window.__ModuleLoader__.load({
     function KnowledgePanel({ projectId }) {
       const data = useApi(projectId ? '/projects/' + projectId + '/knowledge' : '')
       const files = useApi(projectId ? '/projects/' + projectId + '/outputs' : '')
-      const [preview, setPreview] = useState(null)
       const [error, setError] = useState('')
+      const [iterFilter, setIterFilter] = useState('')
       if (data.error) return h(Notice, { text: data.error, tone: 'error' })
       if (!data.data) return h('div', { style: { color: C.sub } }, '加载中…')
       const view = data.data
       const outputs = (files.data && files.data.outputs) || []
-      async function openSpec(item) {
-        setError('')
-        try {
-          const response = await fetch(API + '/specs/' + item.id + '/html', { credentials: 'include', cache: 'no-store', headers: { 'x-pmdesk-role': actRole } })
-          if (!response.ok) throw new Error('打开说明书失败：HTTP ' + response.status)
-          setPreview({ title: (item.code || '未编号') + ' V' + item.version, html: await response.text() })
-        } catch (err) {
-          setError(err.message)
-        }
+      const iterationOptions = []
+      const seenIterations = new Set()
+      for (const item of outputs) {
+        if (!item.iterationId || seenIterations.has(item.iterationId)) continue
+        seenIterations.add(item.iterationId)
+        iterationOptions.push({ id: item.iterationId, name: item.iterationName || item.iterationId })
       }
-      async function openFile(item) {
+      const shownOutputs = iterFilter ? outputs.filter((item) => item.iterationId === iterFilter) : outputs
+      function open(kind, payload) {
         setError('')
-        if (item.sessionId && openInSidebar(item.sessionId, item.relPath)) return
         try {
-          const body = await api('/outputs/' + item.id)
-          const content = body.output ? body.output.content : ''
-          setPreview({
-            title: item.label || item.relPath,
-            html: /\.md$/i.test(item.relPath || '') ? markdownToHtml(content) : content,
-          })
+          openArtifactInBrowser('', kind, payload)
         } catch (err) {
           setError(err.message)
         }
@@ -1176,30 +1473,35 @@ window.__ModuleLoader__.load({
             h(Chip, { key: 'k', tone: C.idle }, item.kind),
             h('code', { key: 'c', style: { color: C.sub } }, item.code || '未编号'),
             h('span', { key: 't', style: { flex: 1 } }, item.title + ' · V' + item.version + ' · ' + item.status),
-            item.kind === 'spec' ? h(Btn, { key: 'v', onClick: () => openSpec(item) }, '预览') : null,
+            h(Btn, { key: 'v', small: true, onClick: () => open(item.kind, { id: item.id }) }, '预览'),
           ]),
         )),
-        h(Section, { key: 'files', title: '产物文件（DSH 侧栏预览）' }, [
-          outputs.length
-            ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 4 } }, outputs.map((item) =>
+        h(Section, { key: 'files', title: '产物文件' }, [
+          iterationOptions.length
+            ? h('div', { key: 'filter', style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 } }, [
+                h('span', { key: 'l', style: { fontSize: 11, color: C.sub } }, '按迭代筛选'),
+                h('select', {
+                  key: 's', value: iterFilter, onChange: (e) => setIterFilter(e.target.value),
+                  style: { fontSize: 12, padding: 4, borderRadius: 6, border: '1px solid ' + C.border2, background: C.bg, color: C.text },
+                }, [h('option', { key: '', value: '' }, '全部')].concat(iterationOptions.map((item) => h('option', { key: item.id, value: item.id }, item.name)))),
+              ])
+            : null,
+          shownOutputs.length
+            ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 4 } }, shownOutputs.map((item) =>
                 h('div', { key: item.id, style: { fontSize: 12, display: 'flex', gap: 8, alignItems: 'center' } }, [
                   h(Chip, { key: 'k', tone: C.idle }, item.kind),
                   h('code', { key: 'c', style: { color: C.sub } }, item.code || '未编号'),
                   h('span', { key: 't', style: { flex: 1 } }, item.label || item.relPath),
-                  h(Btn, { key: 'v', small: true, onClick: () => openFile(item) }, '预览'),
+                  item.iterationName ? h(Chip, { key: 'i', tone: C.violet }, item.iterationName) : null,
+                  item.missing ? h(Chip, { key: 'm', tone: C.err }, '文件缺失') : null,
+                  h(Btn, {
+                    key: 'v', small: true, disabled: item.missing,
+                    onClick: () => open('output', { id: item.id }),
+                  }, '预览'),
                 ]),
               ))
-            : h(Empty, { key: 'e', text: '还没有产物文件。生成分析、原型或说明书后会自动落盘。' }),
+            : h(Empty, { key: 'e', text: iterFilter ? '这个迭代还没有产物文件。' : '还没有产物文件。生成分析、原型或说明书后会自动落盘。' }),
         ]),
-        preview
-          ? h('div', { key: 'preview', style: Object.assign({}, card, { maxHeight: 520, overflow: 'auto' }) }, [
-              h('div', { key: 'h', style: { display: 'flex', justifyContent: 'space-between' } }, [
-                h('strong', { key: 't', style: { fontSize: 12 } }, preview.title),
-                h(Btn, { key: 'x', onClick: () => setPreview(null) }, '关闭'),
-              ]),
-              h('div', { key: 'html', style: { marginTop: 8 }, dangerouslySetInnerHTML: { __html: preview.html } }),
-            ])
-          : null,
       ])
     }
 
@@ -1279,8 +1581,6 @@ window.__ModuleLoader__.load({
     function OutputsCard({ detail, onError, compact, onOpen }) {
       const [busy, setBusy] = useState('')
       const [local, setLocal] = useState(null)
-      const [preview, setPreview] = useState(null)
-      const [previewBusy, setPreviewBusy] = useState(false)
       const requirementId = detail && detail.requirement ? detail.requirement.id : ''
       const outputs = (local && local.outputs) || (detail && detail.outputs) || []
       const sessionId = (local && local.sessionId) || (detail && detail.sessionId) || ''
@@ -1298,27 +1598,19 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function openInline(item) {
-        setPreviewBusy(true)
+      async function previewFile(item) {
         try {
-          const body = await api('/outputs/' + item.id)
-          setPreview({ item, content: body.output ? body.output.content : '' })
+          openArtifactInBrowser(requirementId, 'output', { id: item.id })
         } catch (error) {
           onError(error.message)
-        } finally {
-          setPreviewBusy(false)
         }
-      }
-
-      function previewFile(item) {
-        if (sessionId && openInSidebar(sessionId, item.relPath)) return
-        openInline(item)
       }
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
         h('div', { key: 'head', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
           h('span', { key: 'n', style: { fontSize: 12, color: C.sub } }, '产物文件 ' + outputs.length + ' 个 · 存放在会话工作区'),
-          h('span', { key: 's', style: { fontSize: 11, color: sessionId ? C.ok : C.warn } }, sessionId ? '会话已绑定' : '未绑定会话，无法预览'),
+          h('span', { key: 's', style: { fontSize: 11, color: sessionId ? C.ok : C.warn } },
+            sessionId ? '预览在新标签页打开' : '预览不需要绑定会话'),
           h(Btn, { key: 'sync', small: true, busy: busy === 'sync', onClick: sync }, '同步产物文件'),
         ]),
         outputs.length
@@ -1329,24 +1621,11 @@ window.__ModuleLoader__.load({
                 item.edited ? h(Chip, { key: 'e', tone: C.warn }, '已编辑') : null,
                 compact ? null : h('span', { key: 'p', style: { fontSize: 11, color: C.sub } }, item.relPath),
                 onOpen && String(item.relPath || '').toLowerCase().endsWith('.md')
-                  ? h(Btn, { key: 'o', small: true, onClick: () => onOpen(item) }, '查看/编辑')
+                  ? h(Btn, { key: 'o', small: true, onClick: () => onOpen(item) }, '编辑')
                   : null,
-                h(Btn, { key: 'v', small: true, busy: previewBusy && preview && preview.item.id === item.id, onClick: () => previewFile(item) }, '预览'),
+                h(Btn, { key: 'v', small: true, onClick: () => previewFile(item) }, '预览'),
               ])))
           : h(Empty, { key: 'e', text: '还没有产物文件。生成分析、原型或说明书后会自动落盘。' }),
-        preview
-          ? h(Modal, {
-              key: 'pv',
-              wide: true,
-              title: preview.item.label || preview.item.relPath,
-              onClose: () => setPreview(null),
-              footer: sessionId ? h(Btn, { small: true, onClick: () => { if (openInSidebar(sessionId, preview.item.relPath)) setPreview(null) } }, '在侧栏打开') : null,
-            }, [
-              /\.md$/i.test(preview.item.relPath || '')
-                ? h('div', { key: 'md', style: { fontSize: 13, lineHeight: 1.75 }, dangerouslySetInnerHTML: { __html: markdownToHtml(preview.content || '') } })
-                : h('div', { key: 'html', style: { maxHeight: '62vh', overflow: 'auto' }, dangerouslySetInnerHTML: { __html: preview.content || '' } }),
-            ])
-          : null,
       ])
     }
 
@@ -1354,7 +1633,7 @@ window.__ModuleLoader__.load({
       const [reason, setReason] = useState('')
       const [manualGrade, setManualGrade] = useState('')
       const [error, setError] = useState('')
-      const [preview, setPreview] = useState(null)
+      const [previewBusy, setPreviewBusy] = useState(false)
       const specs = detail.specs || []
       const reviews = detail.reviews || []
       const changes = detail.changes || []
@@ -1373,12 +1652,13 @@ window.__ModuleLoader__.load({
       }
       async function openSpec() {
         setError('')
+        setPreviewBusy(true)
         try {
-          const response = await fetch(API + '/specs/' + latestSpec.id + '/html', { credentials: 'include', cache: 'no-store', headers: { 'x-pmdesk-role': actRole } })
-          if (!response.ok) throw new Error('打开说明书失败：HTTP ' + response.status)
-          setPreview({ title: '说明书 V' + latestSpec.version, html: await response.text() })
+          openPreview(previewPathOf('spec', { id: latestSpec.id }))
         } catch (err) {
           setError(err.message)
+        } finally {
+          setPreviewBusy(false)
         }
       }
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
@@ -1405,10 +1685,63 @@ window.__ModuleLoader__.load({
             : null,
         ]),
         latestSpec
-          ? h('div', { key: 'spec', style: { display: 'flex', gap: 6, alignItems: 'center' } }, [
-              h('span', { key: 'l', style: { fontSize: 11, color: C.sub } }, '说明书 V' + latestSpec.version + ' · ' + latestSpec.status),
-              h(Btn, { key: 'v', onClick: openSpec }, '预览'),
-            ])
+          ? (() => {
+              const q = latestSpec.quality || null
+              const qTone = !q ? C.idle : q.conclusion === 'pass' ? C.ok : C.warn
+              const qText = !q ? '未质检' : q.conclusion === 'pass' ? '质检通过' : '需修改 · ' + (q.blockers || 0) + ' 项阻断'
+              const passed = Boolean(q && q.conclusion === 'pass')
+              const findings = q && Array.isArray(q.findings) ? q.findings : []
+              const blockers = findings.filter((item) => item.level === 'blocker')
+              const warnings = findings.filter((item) => item.level !== 'blocker')
+              const gapPrompt = '说明书质检有阻断项，请先使用 prd-analysis 对照最新分析版本补齐，再以 update_analysis 提案提交：'
+                + blockers.map((item) => item.location + '：' + item.issue).join('；')
+                + '。补齐后重新生成说明书并用 prd-quality 质检。'
+              return h('div', { key: 'spec', style: { display: 'flex', flexDirection: 'column', gap: 6 } }, [
+                h('div', { key: 'row', style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } }, [
+                  h('span', { key: 'l', style: { fontSize: 11, color: C.sub } }, '说明书 V' + latestSpec.version + ' · ' + latestSpec.status),
+                  h(Chip, { key: 'q', tone: qTone }, qText),
+                  q && q.suggestions ? h('span', { key: 'sug', style: { fontSize: 11, color: C.sub } }, '建议 ' + q.suggestions + ' 项') : null,
+                  h(Btn, { key: 'v', busy: previewBusy, onClick: openSpec }, '预览'),
+                  h(Btn, {
+                    key: 'qc', busy: busy === 'spec-quality',
+                    onClick: () => act('spec-quality', () => api('/requirements/' + detail.requirement.id + '/actions', {
+                      method: 'POST',
+                      body: { action: 'run_spec_quality', payload: { specId: latestSpec.id }, summary: '重新质检说明书' },
+                    })),
+                  }, '重新质检'),
+                  blockers.length
+                    ? h(Btn, {
+                        key: 'gap',
+                        busy: busy === 'gap-fix',
+                        onClick: () => act('gap-fix', () => api('/session/say', {
+                          method: 'POST',
+                          body: { requirementId: detail.requirement.id, stage: 'analysis', text: gapPrompt },
+                        })),
+                      }, '去补齐分析')
+                    : null,
+                  latestSpec.status !== 'published'
+                    ? h(Btn, {
+                        key: 'pub', tone: 'primary', busy: busy === 'spec-publish', disabled: !passed,
+                        title: passed ? '' : '质检未通过，不能发布',
+                        onClick: () => act('spec-publish', () => api('/requirements/' + detail.requirement.id + '/actions', {
+                          method: 'POST',
+                          body: { action: 'publish_spec', payload: { specId: latestSpec.id }, summary: '发布说明书' },
+                        })),
+                      }, '发布')
+                    : null,
+                ]),
+                blockers.length
+                  ? h('div', { key: 'blockers', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+                    blockers.map((item, index) => h('div', { key: 'b' + index, style: { fontSize: 11, color: C.err } },
+                      '【阻断】' + item.location + ' · ' + item.issue)))
+                  : null,
+                warnings.length
+                  ? h('div', { key: 'warnings', style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+                    warnings.slice(0, 3).map((item, index) => h('div', { key: 'w' + index, style: { fontSize: 11, color: C.sub } },
+                      '【建议】' + item.location + ' · ' + item.issue)))
+                  : null,
+              ])
+            })()
           : null,
         openReview
           ? h('div', { key: 'review', style: { display: 'flex', gap: 6, alignItems: 'center' } }, [
@@ -1435,15 +1768,6 @@ window.__ModuleLoader__.load({
             ))
           : null,
         error ? h('div', { key: 'e', style: { fontSize: 11, color: C.err } }, error) : null,
-        preview
-          ? h('div', { key: 'preview', style: Object.assign({}, card, { maxHeight: 520, overflow: 'auto' }) }, [
-              h('div', { key: 'h', style: { display: 'flex', justifyContent: 'space-between' } }, [
-                h('strong', { key: 't', style: { fontSize: 12 } }, preview.title),
-                h(Btn, { key: 'x', onClick: () => setPreview(null) }, '关闭'),
-              ]),
-              h('div', { key: 'html', style: { marginTop: 8 }, dangerouslySetInnerHTML: { __html: preview.html } }),
-            ])
-          : null,
       ])
     }
 
@@ -1501,14 +1825,75 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    function IterationDetailPage({ iterationId, projectId, onBack, onPlan }) {
+    /**
+     * One value in view state; clicking 编辑 swaps in an input. Saves exactly
+     * that field and keeps the old value on failure.
+     */
+    function InlineField({ label, value, type = 'text', multiline = false, disabled = false, hint = '', options = null, format = null, compact = false, onSave }) {
+      const [editing, setEditing] = useState(false)
+      const [draft, setDraft] = useState(value == null ? '' : String(value))
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      useEffect(() => { if (!editing) setDraft(value == null ? '' : String(value)) }, [value, editing])
+      async function save() {
+        setBusy(true); setError('')
+        try {
+          await onSave(draft)
+          setEditing(false)
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy(false)
+        }
+      }
+      const shown = value == null || value === '' ? '未填写' : (format ? format(value) : String(value))
+      return h('div', {
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 4,
+          padding: compact ? 0 : '6px 0',
+          borderBottom: compact ? 'none' : '1px solid ' + C.border,
+          minWidth: 0,
+        },
+      }, [
+        compact ? null : h('div', { key: 'l', style: { fontSize: 11, color: C.sub } }, label),
+        editing
+          ? h('div', { key: 'e', style: { display: 'flex', flexDirection: 'column', gap: 6 } }, [
+              options
+                ? h('select', { value: draft, onChange: (e) => setDraft(e.target.value), style: Object.assign({ width: '100%' }, inputCss) },
+                    [h('option', { key: '', value: '' }, '（未指定）')].concat(options.map((item) => h('option', { key: item.value, value: item.value }, item.label))))
+                : multiline
+                  ? h('textarea', { rows: 3, value: draft, onChange: (e) => setDraft(e.target.value), style: Object.assign({ width: '100%' }, inputCss) })
+                  : h('input', { type, value: draft, onChange: (e) => setDraft(e.target.value), style: Object.assign({ width: '100%' }, inputCss) }),
+              h('div', { style: rowCss }, [
+                h(Btn, { key: 's', small: true, tone: 'primary', busy, onClick: save }, '保存'),
+                h(Btn, { key: 'c', small: true, disabled: busy, onClick: () => { setEditing(false); setError('') } }, '取消'),
+                error ? h('span', { key: 'err', style: { fontSize: 11, color: C.err } }, error) : null,
+              ]),
+            ])
+          : h('div', { key: 'v', style: rowCss }, [
+              h('span', { style: { fontSize: 13, color: value ? C.text : C.sub, minWidth: 0, overflowWrap: 'anywhere' }, title: shown }, shown),
+              h('span', { key: 'sp', style: { flex: 1 } }),
+              disabled ? null : h(Btn, { key: 'x', small: true, onClick: () => setEditing(true) }, '编辑'),
+            ]),
+        hint ? h('div', { key: 'h', style: { fontSize: 11, color: C.sub } }, hint) : null,
+      ])
+    }
+
+    function IterationDetailPage({ iterationId, projectId, onBack, onPlan, onDetail, onManage }) {
       const detail = useApi('/projects/' + projectId + '/iterations/' + iterationId)
       const analysis = useApi('/iterations/' + iterationId + '/analysis')
       const specs = useApi('/iterations/' + iterationId + '/specs')
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState('')
-      const [meta, setMeta] = useState(null)
+      const [meta, setMeta] = useState({ purpose: '', scope: {}, roles: {} })
       const [advanceTo, setAdvanceTo] = useState('')
+      const [selected, setSelected] = useState([])
+      const [batch, setBatch] = useState('')
+      const [batchField, setBatchField] = useState('')
+      const [batchDate, setBatchDate] = useState('')
+      const [showBasic, setShowBasic] = useState(false)
 
       useEffect(() => {
         if (!detail.data) return
@@ -1516,13 +1901,17 @@ window.__ModuleLoader__.load({
         setMeta({ purpose: it.purpose || '', scope: it.scope || {}, roles: it.roles || {} })
       }, [detail.data])
 
+      function reloadAll() {
+        if (detail.reload) detail.reload()
+        if (analysis.reload) analysis.reload()
+        if (specs.reload) specs.reload()
+      }
+
       async function run(key, task) {
         setBusy(key); setNotice(null)
         try {
           await task()
-          if (detail.reload) detail.reload()
-          if (analysis.reload) analysis.reload()
-          if (specs.reload) specs.reload()
+          reloadAll()
         } catch (err) {
           setNotice({ text: err.message, tone: 'error' })
         } finally {
@@ -1531,117 +1920,395 @@ window.__ModuleLoader__.load({
       }
 
       const it = detail.data ? detail.data.iteration || {} : null
-      const planned = detail.data ? detail.data.plannedDays : 0
-      const capacity = it ? it.capacityDays : 0
-      const rows = detail.data ? detail.data.requirements || [] : []
+      const ds = detail.data || {}
+      const metrics = ds.metrics || {}
+      const coverage = ds.coverage || {}
+      const distribution = ds.statusDistribution || []
+      const milestones = ds.milestones || []
+      const blockerItems = ds.blockerItems || []
+      const rows = ds.requirements || []
       const specList = specs.data ? specs.data.specs || [] : []
       const stat = analysis.data ? analysis.data.analysis || analysis.data : null
+      const locked = it ? it.status !== 'planning' : false
+      const planned = ds.plannedDays || 0
+      const capacity = it ? it.capacityDays : 0
+      const selectedIds = selected.filter((id) => rows.some((item) => item.id === id))
+      const allSelected = rows.length > 0 && selectedIds.length === rows.length
+      const overdueMilestones = milestones.filter((item) => item.state === 'overdue').length
+      const highBlockers = blockerItems.filter((item) => item.level === 'high').length
+      const iterationQuality = ds.quality || null
+      const iterationQualityGap = iterationQuality
+        ? [
+            iterationQuality.blocked.length ? '需修改 ' + iterationQuality.blocked.length : '',
+            iterationQuality.unchecked.length ? '未质检 ' + iterationQuality.unchecked.length : '',
+            iterationQuality.unpublished.length ? '未发布 ' + iterationQuality.unpublished.length : '',
+          ].filter(Boolean).join(' · ')
+        : ''
+      const iterationQualityReady = Boolean(iterationQuality && iterationQuality.ready)
+      const iterationQualityHint = iterationQualityReady ? '' : '纳入需求的说明书质检未全部通过，修复后再发布'
 
-      const roleRow = (key, label) => h(Field, { key, label }, h('input', {
-        value: (meta && meta.roles && meta.roles[key]) || '',
-        onChange: (event) => setMeta((prev) => ({ ...prev, roles: Object.assign({}, prev.roles, { [key]: event.target.value }) })),
-        style: Object.assign({ width: '100%' }, inputCss),
-      }))
+      function toggle(id) {
+        setSelected((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : prev.concat(id)))
+      }
+      function toggleAll() {
+        setSelected(allSelected ? [] : rows.map((item) => item.id))
+      }
+
+      async function saveBasic(key, value) {
+        await api('/projects/' + projectId + '/iterations/' + iterationId, { method: 'PUT', body: { [key]: value } })
+        if (detail.reload) detail.reload()
+        if (analysis.reload) analysis.reload()
+      }
+
+      async function saveMeta(patch) {
+        const next = Object.assign({ purpose: meta.purpose, roles: meta.roles, scope: meta.scope }, patch)
+        setMeta(next)
+        await api('/iterations/' + iterationId + '/meta', { method: 'POST', body: next })
+        if (detail.reload) detail.reload()
+      }
+
+      async function submitProgress() {
+        if (!selectedIds.length) throw new Error('先勾选要维护的需求')
+        if (!batchField) throw new Error('先选择里程碑节点')
+        if (!batchDate) throw new Error('先选择完成日期')
+        await run('batch', async () => {
+          const body = await api('/projects/' + projectId + '/iterations/' + iterationId + '/milestones', {
+            method: 'POST',
+            body: { requirementIds: selectedIds, field: batchField, date: batchDate },
+          })
+          setBatch('')
+          setNotice({
+            text: '批量维护进展：成功 ' + (body.succeeded || 0) + ' 条，失败 ' + (body.failed || 0) + ' 条' +
+              ((body.results || []).filter((item) => !item.ok).map((item) => ' · ' + (item.code || item.id) + '：' + item.error).join('')),
+            tone: body.failed ? 'warn' : 'ok',
+          })
+        })
+      }
+
+      async function submitStatus() {
+        if (!advanceTo) throw new Error('先选择目标状态')
+        await run('adv', async () => {
+          const body = await api('/iterations/' + iterationId + '/advance', { method: 'POST', body: { to: advanceTo } })
+          setBatch('')
+          setAdvanceTo('')
+          setNotice({ text: '统一更新状态：成功 ' + (body.succeeded || 0) + ' 条，失败 ' + (body.failed || 0) + ' 条', tone: body.failed ? 'warn' : 'ok' })
+        })
+      }
+
+      function generateSpec() {
+        return run('gen', async () => {
+          const body = await api('/iterations/' + iterationId + '/specs', { method: 'POST', body: {} })
+          const spec = body.spec || {}
+          const missing = spec.missing || []
+          const pdf = spec.formats && spec.formats.pdf
+          setNotice(missing.length
+            ? { text: '已生成 v' + spec.version + '，还有 ' + missing.length + ' 项缺失：' + missing.map((item) => item.label).join('；'), tone: 'warn' }
+            : { text: '已生成 v' + spec.version + '，HTML / Markdown / Word' + (pdf && pdf.ok ? ' / PDF' : '') + ' 已登记到知识库。', tone: 'ok' })
+        })
+      }
+
+      function remove(item) {
+        return run('rm-' + item.id, async () => {
+          await api('/requirements/' + item.id + '/iteration', { method: 'POST', body: {} })
+          setNotice({ text: '已把「' + (item.code || item.title) + '」移出本迭代。', tone: 'ok' })
+        })
+      }
+
+      const miniBar = (value, tone) => h('div', {
+        key: 'bar',
+        style: { flex: 1, height: 6, borderRadius: 3, background: C.border, overflow: 'hidden', minWidth: 60 },
+      }, h('div', { style: { width: Math.max(0, Math.min(100, Number(value) || 0)) + '%', height: '100%', background: tone || C.brand } }))
+
+      const metricCard = (label, value, sub) => h('div', { key: label, style: Object.assign({}, card, { padding: T.space.md, display: 'flex', flexDirection: 'column', gap: 4 }) }, [
+        h('div', { key: 'l', style: { fontSize: T.font.meta, color: C.sub } }, label),
+        h('div', { key: 'v', style: { fontSize: 22, fontWeight: 600, lineHeight: 1.2 } }, value),
+        sub ? h('div', { key: 's', style: { fontSize: T.font.meta, color: C.sub } }, sub) : null,
+      ])
+
+      const th = { textAlign: 'left', fontWeight: 500, fontSize: T.font.meta, color: C.sub, padding: '0 10px', height: 34, borderBottom: '1px solid ' + C.border, whiteSpace: 'nowrap' }
+      const td = { fontSize: T.font.small, padding: '8px 10px', borderBottom: '1px solid ' + C.border, verticalAlign: 'middle' }
+      const muted = { fontSize: T.font.meta, color: C.sub }
+
+      const statusRows = distribution.map((item) => {
+        const max = distribution.reduce((value, entry) => Math.max(value, entry.count), 1)
+        return h('div', { key: item.status, style: Object.assign({}, rowCss, { gap: 8 }) }, [
+          h('span', { key: 's', style: { width: 100, fontSize: T.font.small } }, item.status),
+          miniBar(Math.round((item.count / max) * 100), statusTone(item.status)),
+          h('span', { key: 'c', style: { width: 24, textAlign: 'right', fontSize: T.font.small } }, String(item.count)),
+        ])
+      })
+
+      const milestoneRows = milestones.slice(0, 8).map((item) => h('div', {
+        key: item.requirementId + ':' + item.field,
+        style: Object.assign({}, rowCss, { gap: 8, padding: '5px 0', borderBottom: '1px solid ' + C.border, cursor: item.requirementId && onDetail ? 'pointer' : 'default' }),
+        onClick: () => { if (item.requirementId && onDetail) onDetail(item.requirementId) },
+      }, [
+        h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.brand } }, item.code || '—'),
+        h('span', { key: 'l', style: { flex: 1, fontSize: T.font.small } }, item.label),
+        h('span', { key: 'd', style: muted }, item.actualDate || item.planDate || '未定'),
+        h(Chip, { key: 's', tone: item.state === 'overdue' ? C.err : item.state === 'done' ? C.ok : C.warn }, item.state === 'overdue' ? '逾期' : item.state === 'done' ? '已完成' : '待办'),
+      ]))
+
+      const specRows = specList.map((spec) => {
+        const formats = spec.formats || {}
+        const fileLink = (format, text) => {
+          const entry = formats[format]
+          const disabled = entry && !entry.ok
+          return h('a', {
+            key: format,
+            href: disabled ? undefined : absoluteHostUrl(API + '/iterations/' + iterationId + '/specs/' + spec.id + '/export?format=' + format),
+            target: '_blank',
+            rel: 'noopener',
+            title: disabled ? (entry.reason || '该格式未生成') : '',
+            style: { fontSize: T.font.meta, color: disabled ? C.sub : C.brand, pointerEvents: disabled ? 'none' : 'auto' },
+          }, text + (disabled ? '（不可用）' : ''))
+        }
+        return h('tr', { key: spec.id }, [
+          h('td', { key: 'v', style: td }, 'V' + spec.version),
+          h('td', { key: 's', style: td }, h(Chip, { tone: spec.status === 'published' ? C.ok : C.warn }, spec.status + (spec.stale ? ' · 已过期' : ''))),
+          h('td', { key: 'r', style: Object.assign({}, td, muted) }, (spec.requirementCount || 0) + ' 条需求'),
+          h('td', { key: 't', style: Object.assign({}, td, muted) }, spec.publishedAt ? fmt(spec.publishedAt) : spec.createdAt ? fmt(spec.createdAt) : '—'),
+          h('td', { key: 'x', style: td }, h('div', { style: Object.assign({}, rowCss, { gap: 8 }) }, [
+            h(Btn, {
+              key: 'pv', small: true,
+              onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id })),
+            }, '预览'),
+            fileLink('docx', 'Word'),
+            fileLink('pdf', 'PDF'),
+            fileLink('md', 'Markdown'),
+            spec.status === 'published' ? null : h(Btn, {
+              key: 'pub', small: true, tone: 'primary', busy: busy === 'pub-' + spec.id,
+              disabled: !iterationQualityReady,
+              title: iterationQualityHint,
+              onClick: () => run('pub-' + spec.id, async () => {
+                await api('/iterations/' + iterationId + '/specs/' + spec.id + '/publish', { method: 'POST', body: {} })
+                setNotice({ text: 'v' + spec.version + ' 已发布。', tone: 'ok' })
+              }),
+            }, '发布'),
+          ])),
+        ])
+      })
+
+      const requirementRows = rows.map((item) => h('tr', { key: item.id }, [
+        h('td', { key: 'ck', style: Object.assign({}, td, { width: 32 }) }, h('input', {
+          type: 'checkbox',
+          checked: selectedIds.includes(item.id),
+          onChange: () => toggle(item.id),
+        })),
+        h('td', { key: 'c', style: Object.assign({}, td, { whiteSpace: 'nowrap' }) }, h('code', { style: { fontSize: T.font.meta, color: C.brand } }, item.code || '未编号')),
+        h('td', { key: 't', style: Object.assign({}, td, { minWidth: 180 }) }, item.title),
+        h('td', { key: 's', style: td }, h(Chip, { tone: statusTone(item.status) }, item.status)),
+        h('td', { key: 'p', style: Object.assign({}, td, muted) }, item.priorityGrade || '—'),
+        h('td', { key: 'pm', style: Object.assign({}, td, muted) }, item.productManager || '—'),
+        h('td', { key: 'o', style: Object.assign({}, td, muted) }, item.ownerName || '—'),
+        h('td', { key: 'm', style: td }, item.milestone && item.milestone.label
+          ? h(Chip, { tone: item.milestone.state === 'overdue' ? C.err : item.milestone.state === 'done' ? C.ok : C.warn }, item.milestone.label + (item.milestone.at ? ' · ' + item.milestone.at : ''))
+          : h('span', { style: muted }, '未安排')),
+        h('td', { key: 'cov', style: td }, h('div', { style: Object.assign({}, rowCss, { gap: 4 }) }, [
+          h(Chip, { key: 'a', tone: item.coverage && item.coverage.analysis ? C.ok : C.idle }, '分析'),
+          h(Chip, { key: 'p', tone: item.coverage && item.coverage.prototype ? C.ok : C.idle }, '原型'),
+        ])),
+        h('td', { key: 'x', style: td }, h('div', { style: Object.assign({}, rowCss, { gap: 6, flexWrap: 'nowrap' }) }, [
+          onDetail ? h(Btn, { key: 'd', small: true, onClick: () => onDetail(item.id) }, '查看详情') : null,
+          onManage ? h(Btn, { key: 'w', small: true, onClick: () => onManage(item.id) }, '工作台') : null,
+          h(Btn, { key: 'r', small: true, tone: 'danger', busy: busy === 'rm-' + item.id, onClick: () => remove(item) }, '移出'),
+        ])),
+      ]))
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.lg, maxWidth: T.contentMax, width: '100%', margin: '0 auto' } }, [
         h('div', { key: 'head', style: Object.assign({}, card, { display: 'flex', flexDirection: 'column', gap: 8 }) }, [
-          h('div', { key: 'r1', style: rowCss }, [
-            h(Btn, { key: 'b', small: true, onClick: onBack }, '← 返回'),
-            h('strong', { key: 'n', style: { fontSize: T.font.title } }, it ? it.name : '迭代详情'),
-            it ? h(Chip, { key: 's', tone: it.status === 'released' ? C.ok : C.warn }, it.status) : null,
-            h('span', { key: 'd', style: { fontSize: 11, color: C.sub } }, it ? (it.startDate || '未定') + ' → ' + (it.endDate || '未定') : ''),
-            h('span', { key: 'sp', style: { flex: 1 } }),
-            h('span', { key: 'p', style: { fontSize: 11, color: C.sub } }, '已排 ' + planned + ' / 容量 ' + capacity + ' 人日'),
+          h('div', { key: 'r1', style: Object.assign({}, rowCss, { justifyContent: 'space-between' }) }, [
+            h('div', { key: 'l', style: rowCss }, [
+              h(Btn, { key: 'b', small: true, onClick: onBack }, '← 返回'),
+              h('strong', { key: 'n', style: { fontSize: T.font.title } }, it ? it.name : '迭代详情'),
+              it ? h(Chip, { key: 's', tone: it.status === 'released' ? C.ok : C.warn }, it.status) : null,
+              h('span', { key: 'd', style: muted }, it ? (it.startDate || '未定') + ' → ' + (it.endDate || '未定') : ''),
+            ]),
+            h('div', { key: 'a', style: rowCss }, [
+              h(Btn, { key: 'f', small: true, onClick: reloadAll }, '刷新'),
+              h(Btn, { key: 'bp', small: true, disabled: locked || !rows.length, onClick: () => setBatch('progress') }, '批量维护进展'),
+              h(Btn, { key: 'bs', small: true, disabled: locked || !rows.length, onClick: () => setBatch('status') }, '批量更新状态'),
+              h(Btn, { key: 'g', small: true, tone: 'primary', busy: busy === 'gen', onClick: generateSpec }, '生成迭代说明书'),
+              onPlan ? h(Btn, { key: 'p', small: true, onClick: onPlan }, '规划') : null,
+            ]),
           ]),
           notice ? h(Notice, { key: 'msg', text: notice.text, tone: notice.tone }) : null,
         ]),
-        h(Section, { key: 'meta', title: '基本信息与角色' }, meta ? [
-          h(Field, { key: 'p', label: '迭代目的' }, h('textarea', {
-            rows: 2,
-            value: meta.purpose,
-            onChange: (event) => setMeta((prev) => Object.assign({}, prev, { purpose: event.target.value })),
-            style: Object.assign({ width: '100%' }, inputCss),
-          })),
-          h('div', { key: 'roles', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: T.space.sm } }, [
-            roleRow('pm', '产品经理'), roleRow('tech', '研发负责人'), roleRow('test', '测试负责人'), roleRow('implement', '实施负责人'),
+        h('div', { key: 'metrics', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: T.space.md } }, [
+          metricCard('容量占用', planned + ' / ' + capacity + ' 人日',
+            metrics.utilization == null ? '容量未设置' : '利用率 ' + metrics.utilization + '%' + (ds.overCapacity ? ' · 已超容量' : '')),
+          metricCard('交付进度', metrics.progress == null ? '—' : metrics.progress + '%',
+            metrics.totalDays ? '用时 ' + metrics.usedDays + ' / 总 ' + metrics.totalDays + ' 天' : '未设置起止日期'),
+          h('div', { key: 'cov', style: Object.assign({}, card, { padding: T.space.md, display: 'flex', flexDirection: 'column', gap: 6 }) }, [
+            h('div', { key: 'l', style: { fontSize: T.font.meta, color: C.sub } }, '覆盖率'),
+            h('div', { key: 'a', style: Object.assign({}, rowCss, { gap: 6 }) }, [
+              h('span', { key: 'n', style: { fontSize: T.font.small, width: 60 } }, '需求分析'),
+              miniBar(coverage.analysis ? coverage.analysis.pct : 0),
+              h('span', { key: 'v', style: muted }, coverage.analysis ? coverage.analysis.done + '/' + coverage.analysis.total : '0/0'),
+            ]),
+            h('div', { key: 'p', style: Object.assign({}, rowCss, { gap: 6 }) }, [
+              h('span', { key: 'n', style: { fontSize: T.font.small, width: 60 } }, '原型确认'),
+              miniBar(coverage.prototype ? coverage.prototype.pct : 0),
+              h('span', { key: 'v', style: muted }, coverage.prototype ? coverage.prototype.done + '/' + coverage.prototype.total : '0/0'),
+            ]),
+            h('div', { key: 's', style: Object.assign({}, rowCss, { gap: 6 }) }, [
+              h('span', { key: 'n', style: { fontSize: T.font.small, width: 60 } }, '说明书'),
+              coverage.spec && coverage.spec.published
+                ? h(Chip, { key: 'c', tone: C.ok }, '已发布 V' + coverage.spec.version)
+                : h(Chip, { key: 'c', tone: C.warn }, '未发布'),
+            ]),
           ]),
-          h('div', { key: 'save' }, h(Btn, {
-            tone: 'primary',
-            busy: busy === 'meta',
-            onClick: () => run('meta', () => api('/iterations/' + iterationId + '/meta', {
-              method: 'POST',
-              body: { purpose: meta.purpose, roles: meta.roles, scope: meta.scope },
-            })),
-          }, '保存')),
-        ] : [h(Spinner, { key: 's' })]),
-        h(Section, { key: 'reqs', title: '关联需求（' + rows.length + '）' }, [
-          h('div', { key: 'bar', style: rowCss }, [
-            onPlan ? h(Btn, { key: 'plan', onClick: onPlan }, '规划 / 关联新需求') : null,
-            h('span', { key: 'sp', style: { flex: 1 } }),
-            h('select', { key: 'to', value: advanceTo, onChange: (e) => setAdvanceTo(e.target.value), style: inputCss },
-              [h('option', { key: '', value: '' }, '统一更新为…')].concat(STATUS_NAMES.map((name) => h('option', { key: name, value: name }, name)))),
-            h(Btn, { key: 'adv', busy: busy === 'adv', onClick: () => run('adv', async () => {
-              if (!advanceTo) throw new Error('先选择目标状态')
-              const body = await api('/iterations/' + iterationId + '/advance', { method: 'POST', body: { to: advanceTo } })
-              setAdvanceTo('')
-              setNotice({ text: '统一更新：成功 ' + (body.succeeded || 0) + ' 条，失败 ' + (body.failed || 0) + ' 条', tone: body.failed ? 'warn' : 'ok' })
-            }) }, '应用'),
-          ]),
-          ...(rows.length
-            ? rows.map((item) => h('div', { key: item.id, style: Object.assign({}, card, { padding: 10 }) }, [
-                h('div', { style: rowCss }, [
-                  h('code', { key: 'c', style: { fontSize: 11, color: C.sub } }, item.code || '未编号'),
-                  h('span', { key: 't', style: { fontSize: 13 } }, item.title),
-                  h(Chip, { key: 's', tone: statusTone(item.status) }, item.status),
-                ]),
-              ]))
-            : [h(Empty, { key: 'e', text: '还没有需求进入这个迭代。' })]),
+          metricCard('需求完成', metrics.completionRate == null ? '—' : metrics.completionRate + '%',
+            '已完成 ' + (metrics.doneCount || 0) + ' / 共 ' + (metrics.total || 0) + ' 条'),
         ]),
-        h(Section, { key: 'spec', title: '迭代说明书' }, [
-          h('div', { key: 'bar', style: rowCss }, [
-            h(Btn, {
-              key: 'g', tone: 'primary', busy: busy === 'gen',
-              onClick: () => run('gen', async () => {
-                const body = await api('/iterations/' + iterationId + '/specs', { method: 'POST', body: {} })
-                const id = body.spec && body.spec.id
-                if (id) await api('/iterations/' + iterationId + '/specs/' + id + '/publish', { method: 'POST', body: {} })
-              }),
-            }, '生成并发布'),
+        h('div', { key: 'duo', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: T.space.lg } }, [
+          h('div', { key: 'dist', style: Object.assign({}, card, { padding: T.space.lg }) }, [
+            h('div', { key: 't', style: { fontWeight: 600, fontSize: T.font.sub, marginBottom: 8 } }, '状态分布'),
+            statusRows.length ? h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: 6 } }, statusRows) : h(Empty, { key: 'e', text: '还没有需求进入这个迭代。' }),
           ]),
+          h('div', { key: 'ms', style: Object.assign({}, card, { padding: T.space.lg }) }, [
+            h('div', { key: 't', style: Object.assign({}, rowCss, { justifyContent: 'space-between', marginBottom: 8 }) }, [
+              h('span', { key: 'a', style: { fontWeight: 600, fontSize: T.font.sub } }, '里程碑'),
+              h('span', { key: 'b', style: muted }, overdueMilestones ? '逾期 ' + overdueMilestones + ' 项' : '无逾期'),
+            ]),
+            milestoneRows.length ? h('div', { key: 'rows' }, milestoneRows) : h(Empty, { key: 'e', text: '还没有设置里程碑。' }),
+          ]),
+        ]),
+        h('div', { key: 'risk', style: Object.assign({}, card, { padding: T.space.lg, display: 'flex', flexDirection: 'column', gap: 8 }) }, [
+          h('div', { key: 't', style: Object.assign({}, rowCss, { justifyContent: 'space-between' }) }, [
+            h('span', { key: 'a', style: { fontWeight: 600, fontSize: T.font.sub } }, '风险与阻塞'),
+            h('div', { key: 'b', style: rowCss }, [
+              h(Chip, { key: 'm', tone: overdueMilestones ? C.err : C.ok }, '里程碑逾期 ' + overdueMilestones),
+              h(Chip, { key: 'h', tone: highBlockers ? C.warn : C.ok }, '高风险阻塞 ' + highBlockers),
+            ]),
+          ]),
+          blockerItems.length
+            ? blockerItems.map((item, index) => h('div', {
+                key: index,
+                style: Object.assign({}, rowCss, { gap: 8, padding: '6px 0', borderBottom: '1px solid ' + C.border }),
+              }, [
+                h(Chip, { key: 'l', tone: item.level === 'high' ? C.err : C.warn }, item.level === 'high' ? '高' : '中'),
+                h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, item.code || '—'),
+                h('span', { key: 't', style: { flex: 1, fontSize: T.font.small } }, item.title + (item.detail ? ' · ' + item.detail : '')),
+                item.since ? h('span', { key: 's', style: muted }, '自 ' + item.since) : null,
+                item.requirementId && onDetail ? h(Btn, { key: 'x', small: true, onClick: () => onDetail(item.requirementId) }, '处理') : null,
+              ]))
+            : h(Empty, { key: 'e', text: '当前没有逾期的里程碑或停滞需求。' }),
+        ]),
+        h('div', { key: 'reqs', style: Object.assign({}, card, { padding: T.space.lg, display: 'flex', flexDirection: 'column', gap: 8 }) }, [
+          h('div', { key: 't', style: Object.assign({}, rowCss, { justifyContent: 'space-between' }) }, [
+            h('span', { key: 'a', style: { fontWeight: 600, fontSize: T.font.sub } }, '迭代需求（' + rows.length + '）'),
+            h('span', { key: 'b', style: muted }, '已选 ' + selectedIds.length + ' 条'),
+          ]),
+          rows.length
+            ? h('div', { key: 'table', style: { overflowX: 'auto' } }, h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
+                h('thead', { key: 'h' }, h('tr', null, [
+                  h('th', { key: 'ck', style: Object.assign({}, th, { width: 32 }) }, h('input', { type: 'checkbox', checked: allSelected, onChange: toggleAll })),
+                  ...['编号', '需求', '状态', '优先级', '产品经理', '负责人', '里程碑', '覆盖', '操作'].map((text) => h('th', { key: text, style: th }, text)),
+                ])),
+                h('tbody', { key: 'b' }, requirementRows),
+              ]))
+            : h(Empty, { key: 'e', text: '还没有需求进入这个迭代，点右上角「规划」关联需求。' }),
+        ]),
+        h('div', { key: 'spec', style: Object.assign({}, card, { padding: T.space.lg, display: 'flex', flexDirection: 'column', gap: 8 }) }, [
+          h('div', { key: 't', style: Object.assign({}, rowCss, { justifyContent: 'space-between' }) }, [
+            h('span', { key: 'a', style: { fontWeight: 600, fontSize: T.font.sub } }, '迭代需求分析说明书'),
+            h(Btn, { key: 'g', small: true, tone: 'primary', busy: busy === 'gen', onClick: generateSpec }, '生成说明书'),
+          ]),
+          h('div', { key: 'q', style: { fontSize: 12, color: iterationQualityReady ? C.ok : C.warn } },
+            '质量与一致性：通过 ' + (iterationQuality ? iterationQuality.pass : 0) + ' / ' + rows.length
+              + (iterationQualityReady ? '' : ' · 发布前需全部通过' + (iterationQualityGap ? '（' + iterationQualityGap + '）' : ''))),
           specList.length
-            ? specList.map((spec) => h('div', { key: spec.id, style: Object.assign({}, card, { padding: 10 }) }, [
-                h('div', { style: rowCss }, [
-                  h('span', { key: 'v', style: { fontSize: 12 } }, 'v' + spec.version),
-                  h(Chip, { key: 's', tone: spec.status === 'published' ? C.ok : C.warn }, spec.status + (spec.stale ? ' · 已过期' : '')),
-                  h('span', { key: 'sp', style: { flex: 1 } }),
-                  h('a', { key: 'h', href: API + '/iterations/' + iterationId + '/specs/' + spec.id + '/export?format=html', target: '_blank', rel: 'noopener', style: { fontSize: 11 } }, 'HTML'),
-                  h('a', { key: 'm', href: API + '/iterations/' + iterationId + '/specs/' + spec.id + '/export?format=md', target: '_blank', rel: 'noopener', style: { fontSize: 11 } }, 'MD'),
-                  h('a', { key: 'd', href: API + '/iterations/' + iterationId + '/specs/' + spec.id + '/export?format=docx', target: '_blank', rel: 'noopener', style: { fontSize: 11 } }, 'Word'),
-              h(Btn, { key: 'pv', small: true, busy: busy === 'preview', onClick: () => run('preview', async () => {
-                const body = await api('/iterations/' + iterationId + '/specs/' + spec.id + '/materialize', { method: 'POST', body: { format: 'html' } })
-                if (!openInSidebar(body.file.sessionId, body.file.relPath)) {
-                  setNotice({ text: '已生成 ' + body.file.relPath + '，但侧栏没有接受这个文件地址（需要该迭代下至少一条需求已绑定会话）', tone: 'warn' })
-                }
-              }) }, '在侧栏预览'),
-                ]),
+            ? h('div', { key: 'table', style: { overflowX: 'auto' } }, h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
+                h('thead', { key: 'h' }, h('tr', null, ['版本', '状态', '范围', '时间', '预览与导出'].map((text) => h('th', { key: text, style: th }, text)))),
+                h('tbody', { key: 'b' }, specRows),
               ]))
-            : [h(Empty, { key: 'e', text: '还没有生成迭代说明书；发布前必须有一份已发布且未过期的说明书。' })],
+            : h(Empty, { key: 'e', text: '还没有生成迭代说明书；发布前必须有一份已发布且未过期的说明书。' }),
         ]),
-        h(Section, { key: 'analysis', title: '迭代分析（确定性）' }, stat
-          ? [
-              h('div', { key: 'k', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: T.space.sm } }, [
+        h('div', { key: 'basic', style: Object.assign({}, card, { padding: T.space.lg }) }, [
+          h('div', { key: 't', style: Object.assign({}, rowCss, { justifyContent: 'space-between' }) }, [
+            h('span', { key: 'a', style: { fontWeight: 600, fontSize: T.font.sub } }, '基本信息与角色'),
+            h(Btn, { key: 'x', small: true, onClick: () => setShowBasic(!showBasic) }, showBasic ? '收起' : '展开'),
+          ]),
+          showBasic ? h('div', { key: 'body', style: { marginTop: 8 } }, it ? [
+            locked ? h(Notice, { key: 'lock', text: '迭代已发布，基本信息只读。', tone: 'warn' }) : null,
+            h(InlineField, { key: 'name', label: '迭代名称', value: it.name, disabled: locked, onSave: (v) => saveBasic('name', v) }),
+            h(InlineField, { key: 'goal', label: '迭代目标', value: it.goal || '', multiline: true, disabled: locked, onSave: (v) => saveBasic('goal', v) }),
+            h('div', { key: 'dates', style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: T.space.sm } }, [
+              h(InlineField, { key: 'st', label: '开始日期', type: 'date', value: it.startDate || '', disabled: locked, onSave: (v) => saveBasic('startDate', v) }),
+              h(InlineField, { key: 'en', label: '结束日期', type: 'date', value: it.endDate || '', disabled: locked, onSave: (v) => saveBasic('endDate', v) }),
+            ]),
+            h(InlineField, { key: 'cap', label: '容量（人日）', type: 'number', value: it.capacityDays == null ? '0' : it.capacityDays, disabled: locked, onSave: (v) => saveBasic('capacityDays', Number(v)) }),
+            h(InlineField, { key: 'purpose', label: '迭代目的', value: meta.purpose, multiline: true, disabled: locked, onSave: (v) => saveMeta({ purpose: v }) }),
+            h('div', { key: 'roles', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: T.space.sm } }, [
+              ['pm', '产品经理'], ['tech', '研发负责人'], ['test', '测试负责人'], ['implement', '实施负责人'],
+            ].map(([key, text]) => h(InlineField, {
+              key: 'r-' + key,
+              label: text,
+              value: (meta.roles && meta.roles[key]) || '',
+              disabled: locked,
+              onSave: (v) => saveMeta({ roles: Object.assign({}, meta.roles, { [key]: v }) }),
+            }))),
+          ] : [h(Spinner, { key: 's' })]) : null,
+        ]),
+        h('div', { key: 'analysis', style: Object.assign({}, card, { padding: T.space.lg }) }, [
+          h('div', { key: 't', style: { fontWeight: 600, fontSize: T.font.sub, marginBottom: 8 } }, '迭代分析（确定性）'),
+          stat
+            ? h('div', { key: 'k', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: T.space.sm } }, [
                 ['需求总数', stat.totals ? stat.totals.requirements : 0],
                 ['缺口分析', (stat.missingAnalysis || []).length],
                 ['风险项', (stat.risks || []).length],
-              ].map(([label, value]) => h('div', { key: label, style: Object.assign({}, card, { padding: 10 }) }, [
-                h('div', { key: 'l', style: { fontSize: 11, color: C.sub } }, label),
+              ].map(([text, value]) => h('div', { key: text, style: Object.assign({}, card, { padding: 10 }) }, [
+                h('div', { key: 'l', style: muted }, text),
                 h('div', { key: 'v', style: { fontSize: 18, fontWeight: 600 } }, String(value)),
-              ]))),
-              (stat.risks || []).length
-                ? h('div', { key: 'r', style: { fontSize: 12, color: C.warn } }, (stat.risks || []).map((risk) => risk.code).join(' · '))
-                : null,
-            ]
-          : [h(Spinner, { key: 's' })])
+              ])).concat((stat.risks || []).length
+                ? [h('div', { key: 'r', style: { fontSize: 12, color: C.warn, gridColumn: '1 / -1' } }, (stat.risks || []).map((risk) => risk.code).join(' · '))]
+                : []))
+            : h(Spinner, { key: 's' }),
+        ]),
+        batch === 'progress' ? h(Modal, {
+          key: 'batch-progress',
+          title: '批量维护进展',
+          onClose: () => setBatch(''),
+          footer: [
+            h(Btn, { key: 'c', onClick: () => setBatch('') }, '取消'),
+            h(Btn, { key: 'o', tone: 'primary', busy: busy === 'batch', onClick: () => submitProgress().catch((err) => setNotice({ text: err.message, tone: 'error' })) }, '写入进展'),
+          ],
+        }, [
+          h('div', { key: 'n', style: Object.assign({}, muted, { marginBottom: 8 }) }, '已选 ' + selectedIds.length + ' 条需求，写入同一个里程碑完成日期。'),
+          h('label', { key: 'field', style: { display: 'block', marginBottom: 8 } }, [
+            h('span', { key: 'l', style: label }, '里程碑节点'),
+            h('select', { key: 's', value: batchField, onChange: (event) => setBatchField(event.target.value), style: Object.assign({ width: '100%' }, inputCss) },
+              [h('option', { key: '', value: '' }, '选择节点…')].concat([
+                ['reviewedAt', '评审完成'], ['submittedAt', '开发完成'], ['testedAt', '测试完成'],
+                ['uatAt', 'UAT 完成'], ['pilotAt', '试点完成'], ['releasedAt', '上线推广'],
+              ].map(([value, text]) => h('option', { key: value, value }, text)))),
+          ]),
+          h('label', { key: 'date', style: { display: 'block', marginBottom: 8 } }, [
+            h('span', { key: 'l', style: label }, '完成日期'),
+            h('input', { key: 'i', type: 'date', value: batchDate, onChange: (event) => setBatchDate(event.target.value), style: Object.assign({ width: '100%' }, inputCss) }),
+          ]),
+          selectedIds.length
+            ? h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 180, overflow: 'auto' } },
+                selectedIds.map((id) => {
+                  const item = rows.find((row) => row.id === id) || {}
+                  return h('div', { key: id, style: muted }, (item.code || id) + ' · ' + (item.title || ''))
+                }))
+            : h(Notice, { key: 'empty', text: '先在下方需求表里勾选需求。', tone: 'warn' }),
+        ]) : null,
+        batch === 'status' ? h(Modal, {
+          key: 'batch-status',
+          title: '批量更新状态',
+          onClose: () => setBatch(''),
+          footer: [
+            h(Btn, { key: 'c', onClick: () => setBatch('') }, '取消'),
+            h(Btn, { key: 'o', tone: 'primary', busy: busy === 'adv', onClick: () => submitStatus().catch((err) => setNotice({ text: err.message, tone: 'error' })) }, '统一更新'),
+          ],
+        }, [
+          h(Notice, { key: 'hint', text: '状态流转作用于迭代内全部需求，逐条校验前置条件，不合法的会单独返回。', tone: 'info' }),
+          h('select', { key: 'to', value: advanceTo, onChange: (event) => setAdvanceTo(event.target.value), style: Object.assign({ width: '100%' }, inputCss) },
+            [h('option', { key: '', value: '' }, '选择目标状态…')].concat(STATUS_NAMES.map((name) => h('option', { key: name, value: name }, name)))),
+        ]) : null,
       ])
     }
 
@@ -1686,39 +2353,17 @@ window.__ModuleLoader__.load({
         { label: '补充设计规范', text: '请使用 prd-design-spec 技能，把当前分析中的界面与交互决策整理成设计规范，并以 update_analysis 提案提交。' },
       ],
       design: [
-        { label: '生成流程图', text: '请使用 prd-visuals 技能，基于最新分析版本生成流程图，并以提案提交 HTML 产物。' },
+        { label: '生成业务流程图', text: '请使用 archify 技能，基于最新分析版本生成业务流程图，再以 generate_flowchart 提案提交（diagramType=business）。' },
+        { label: '生成系统架构图', text: '请使用 archify 技能生成系统架构图，再以 generate_flowchart 提案提交（diagramType=architecture）。' },
+        { label: '生成功能流程图', text: '请使用 archify 技能生成功能流程图，再以 generate_flowchart 提案提交（diagramType=function）；archify 不可用时可退回内置渲染器。' },
+        { label: '生成数据流程图', text: '请使用 archify 技能生成数据流程图，再以 generate_flowchart 提案提交（diagramType=dataflow）。' },
+        { label: '生成时序图', text: '请使用 archify 技能生成时序图，再以 generate_flowchart 提案提交（diagramType=sequence）。' },
         { label: '生成原型', text: '请使用 prd-prototype 技能，按功能清单生成界面原型（每页覆盖默认/空/加载/错误/无权限五态），并以 generate_prototype 提案提交。' },
       ],
       review: [
         { label: '质量预检', text: '请使用 prd-quality 技能，按完整性/一致性/可验收性/安全性检查当前产物，列出阻断项。' },
         { label: '发起评审', text: '请汇总当前分析版本与说明书版本，准备 start_review 提案，评审人不少于 2 人。' },
       ],
-    }
-
-    function StatusMenu({ transitions, busy, onPick }) {
-      const list = Array.isArray(transitions) ? transitions : []
-      return h('select', {
-        value: '',
-        disabled: busy === 'advance_status',
-        onChange: (event) => {
-          const to = event.target.value
-          if (!to) return
-          const next = list.find((item) => item.to === to)
-          if (next) onPick(next)
-          event.target.value = ''
-        },
-        style: {
-          fontSize: 12,
-          height: T.control.button,
-          padding: '0 10px',
-          borderRadius: T.radius.control,
-          border: '1px solid ' + C.border2,
-          background: C.layer1,
-          color: C.text,
-        },
-      }, [h('option', { key: '', value: '' }, '状态跟进')].concat(
-        list.map((item) => h('option', { key: item.to, value: item.to, disabled: !item.allowed }, item.label + (item.allowed ? '' : '（门禁未过）'))),
-      ))
     }
 
     /** Draggable divider between the session pane and the structured column. */
@@ -1843,11 +2488,6 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function openSidebar() {
-        if (!doc) return
-        if (!openInSidebar(sessionId, doc.relPath)) onError('侧栏预览不可用：' + doc.relPath)
-      }
-
       return h('section', {
         style: {
           border: '1px solid ' + C.border,
@@ -1872,7 +2512,6 @@ window.__ModuleLoader__.load({
             onChange: setMode,
           }),
           h(Btn, { key: 'save', small: true, tone: 'primary', disabled: !doc || !dirty, busy: busy === 'save', onClick: save }, '保存'),
-          h(Btn, { key: 'side', small: true, disabled: !doc, onClick: openSidebar }, '在侧栏打开'),
           h(Btn, { key: 'x', small: true, onClick: onClose }, '关闭'),
         ]),
         h('div', { key: 'body', style: { maxHeight: '46vh', overflow: 'auto', padding: '10px 14px' } }, [
@@ -1912,12 +2551,18 @@ window.__ModuleLoader__.load({
       const [picking, setPicking] = useState(false)
       const [candidate, setCandidate] = useState('')
       const [error, setError] = useState('')
+      const [opening, setOpening] = useState(false)
       const load = () => {
         api('/requirements/' + requirementId + '/session')
           .then((body) => setBinding(body))
           .catch((err) => setError(err.message))
       }
       useEffect(() => { load() }, [requirementId])
+      useEffect(() => {
+        const onChange = () => load()
+        window.addEventListener('pmdesk:binding-changed', onChange)
+        return () => window.removeEventListener('pmdesk:binding-changed', onChange)
+      }, [requirementId])
       async function bind(mode, sessionId) {
         setError('')
         try {
@@ -1931,11 +2576,18 @@ window.__ModuleLoader__.load({
           if (onBound) onBound()
         } catch (err) {
           setError(err.message)
+          // The server is the source of truth for the binding; refresh even
+          // when the change was refused.
+          load()
         }
       }
-      function openInChat() {
-        if (!binding || !binding.sessionId) return
-        if (host && host.sessions && typeof host.sessions.open === 'function') host.sessions.open(binding.sessionId)
+      async function openInChat() {
+        if (!binding || !binding.sessionId || opening) return
+        setOpening(true)
+        setError('')
+        const result = await openHostSession(binding.sessionId)
+        if (!result.ok) setError(result.reason)
+        setOpening(false)
       }
       const bound = Boolean(binding && binding.sessionId)
       return h('div', { style: { borderBottom: '1px solid ' + C.border, padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: 6 } }, [
@@ -1947,10 +2599,16 @@ window.__ModuleLoader__.load({
           }),
           h('span', { key: 'id', style: { fontSize: 11, color: C.sub, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
             bound ? binding.sessionId : '未绑定'),
+          bound && binding.cwd
+            ? h('span', {
+                key: 'cwd', title: '会话工作区：' + binding.cwd,
+                style: { fontSize: 11, color: C.sub, maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              }, '工作区 ' + binding.cwd)
+            : null,
           bound && binding.mode ? h(Chip, { key: 'm', tone: 'idle' }, binding.mode === 'existing' ? '已有会话' : '新建会话') : null,
           h('span', { key: 'sp', style: { flex: 1 } }),
           bound
-            ? h(Btn, { key: 'open', small: true, onClick: openInChat }, '在对话中打开')
+            ? h(Btn, { key: 'open', small: true, busy: opening, onClick: openInChat }, '在对话中打开')
             : h(Btn, { key: 'new', small: true, onClick: () => bind('new') }, '新建会话'),
           h(Btn, { key: 'pick', small: true, onClick: () => setPicking((v) => !v) }, bound ? '换绑' : '绑定已有'),
         ]),
@@ -1977,7 +2635,48 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState('')
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
+      const [binding, setBinding] = useState(null)
+      const [modelCatalog, setModelCatalog] = useState({ providers: [], default: null })
+      const [modelBusy, setModelBusy] = useState(false)
+      const [permission, setPermission] = useState({ presets: [], current: '', supported: false })
+      const [permissionBusy, setPermissionBusy] = useState(false)
       const listRef = useRef(null)
+
+      const loadPermission = useCallback(() => {
+        api('/session/permission?requirementId=' + encodeURIComponent(requirementId))
+          .then((body) => setPermission({
+            presets: body.presets || [],
+            current: body.current || body.defaultPreset || '',
+            supported: Boolean(body.supported),
+          }))
+          .catch(() => {
+            /* an older host simply has no permission service */
+          })
+      }, [requirementId])
+
+      async function pickPermission(value) {
+        const preset = permission.presets.find((item) => item.id === value)
+        if (!preset || value === permission.current) return
+        const risky = Boolean(preset.confirm) || preset.risk === 'high'
+        if (risky && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+          if (!window.confirm('切换到「' + preset.label + '」？' + (preset.description || '') + '\n仅在可信会话中启用。')) return
+        }
+        setPermissionBusy(true)
+        setError('')
+        try {
+          const body = await api('/session/permission', {
+            method: 'POST',
+            body: { requirementId, preset: value, ackRisk: risky },
+          })
+          setPermission((prev) => ({ ...prev, current: body.current || (body.unchanged ? prev.current : value) }))
+        } catch (err) {
+          const extra = err.detail || err.details
+          setError(err.message + (extra && String(extra) !== err.message ? '（' + extra + '）' : ''))
+          loadPermission()
+        } finally {
+          setPermissionBusy(false)
+        }
+      }
 
       useEffect(() => {
         let alive = true
@@ -1991,10 +2690,49 @@ window.__ModuleLoader__.load({
           .catch((err) => {
             if (alive) setError(err.message)
           })
+          .finally(() => {
+            // Opening binds the session; the bar must not keep a stale state.
+            window.dispatchEvent(new Event('pmdesk:binding-changed'))
+          })
         return () => {
           alive = false
         }
       }, [requirementId])
+
+      const loadBinding = useCallback(() => {
+        api('/requirements/' + requirementId + '/session')
+          .then((body) => setBinding(body))
+          .catch(() => {})
+      }, [requirementId])
+
+      useEffect(() => {
+        loadBinding()
+        api('/session/models')
+          .then((body) => setModelCatalog(body || { providers: [], default: null }))
+          .catch(() => setModelCatalog({ providers: [], default: null }))
+      }, [loadBinding])
+
+      useEffect(() => {
+        loadPermission()
+      }, [loadPermission])
+
+      async function pickModel(value) {
+        const split = String(value).split('::')
+        if (split.length !== 2 || !split[0] || !split[1]) return
+        setModelBusy(true)
+        setError('')
+        try {
+          await api('/requirements/' + requirementId + '/session/model', {
+            method: 'POST',
+            body: { provider: split[0], model: split[1] },
+          })
+          loadBinding()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setModelBusy(false)
+        }
+      }
 
       const reload = useCallback(
         async (notify) => {
@@ -2044,6 +2782,28 @@ window.__ModuleLoader__.load({
       }
 
       const prompts = STAGE_PROMPTS[stage] || []
+      const selectStyle = {
+        height: 24,
+        maxWidth: 170,
+        fontSize: 11,
+        padding: '0 4px',
+        border: '1px solid ' + C.border2,
+        borderRadius: T.radius.control,
+        background: C.layer1,
+        color: C.text,
+      }
+      const modelOptions = []
+      for (const provider of (modelCatalog && modelCatalog.providers) || []) {
+        for (const model of provider.models || []) {
+          modelOptions.push({ value: provider.provider + '::' + model.id, label: provider.name + ' · ' + model.name })
+        }
+      }
+      const override = binding && binding.modelOverride ? binding.modelOverride : null
+      const activeModel = override && override.provider && override.model
+        ? override.provider + '::' + override.model
+        : modelCatalog && modelCatalog.default && modelCatalog.default.provider
+          ? modelCatalog.default.provider + '::' + modelCatalog.default.model
+          : ''
 
       return h('section', {
         style: {
@@ -2063,14 +2823,17 @@ window.__ModuleLoader__.load({
         h('div', { key: 'head', style: { padding: '10px 12px', borderBottom: '1px solid ' + C.border, display: 'flex', alignItems: 'center', gap: 8 } }, [
           h('strong', { key: 't', style: { fontSize: 12 } }, '会话'),
           h('span', { key: 'b', style: { fontSize: 11, color: C.sub } }, '绑定本需求'),
+          session && session.cwd
+            ? h('span', {
+                key: 'cwd',
+                title: session.cwd,
+                style: { fontSize: 10, color: C.sub, maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              }, String(session.cwd).split(/[\\/]/).filter(Boolean).slice(-2).join('/'))
+            : null,
           h('span', { key: 'u', style: { marginLeft: 'auto', fontSize: 11, color: C.sub } },
             usage ? '输入 ' + usage.inputTokens + ' / 输出 ' + usage.outputTokens : ''),
         ]),
         h(BindingBar, { key: 'bind', requirementId, stage, onBound: () => reload(true) }),
-        prompts.length
-          ? h('div', { key: 'prompts', style: { padding: '8px 12px 0', display: 'flex', gap: 6, flexWrap: 'wrap' } },
-              prompts.map((item) => h(Btn, { key: item.label, small: true, disabled: busy || !session, onClick: () => send(item.text) }, item.label)))
-          : null,
         h('div', {
           key: 'list',
           ref: listRef,
@@ -2097,50 +2860,90 @@ window.__ModuleLoader__.load({
         ]),
         error && messages.length ? h('div', { key: 'err', style: { padding: '0 12px 6px', color: C.err, fontSize: 11 } }, error) : null,
         h('div', { key: 'compose', style: { borderTop: '1px solid ' + C.border, padding: 10, display: 'flex', flexDirection: 'column', gap: 8 } }, [
-          h('textarea', {
-            key: 'input',
-            value: draft,
-            rows: 3,
-            placeholder: '输入指令，例如：按技能生成分析初稿',
-            onChange: (event) => setDraft(event.target.value),
-            onKeyDown: (event) => {
-              if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault()
-                send()
-              }
-            },
-            style: {
-              width: '100%',
-              resize: 'vertical',
-              minHeight: 64,
-              padding: 8,
-              fontSize: 12,
-              lineHeight: 1.6,
-              borderRadius: 10,
-              border: '1px solid ' + C.border2,
-              background: C.bg,
-              color: C.text,
-              boxSizing: 'border-box',
-              fontFamily: 'inherit',
-            },
-          }),
-          h('div', { key: 'row', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
-            h('span', { key: 'hint', style: { fontSize: 11, color: C.sub } }, 'Enter 发送 · Shift+Enter 换行'),
-            h(Btn, { key: 'send', small: true, busy: busy, disabled: !session || !draft.trim(), onClick: () => send() }, '发送'),
+          prompts.length
+            ? h('div', { key: 'prompts', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                prompts.map((item) => h(Btn, { key: item.label, small: true, disabled: busy || !session, onClick: () => send(item.text) }, item.label)))
+            : null,
+          h('div', {
+            key: 'box',
+            style: { border: '1px solid ' + C.border2, borderRadius: 10, background: C.bg, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+          }, [
+            h('textarea', {
+              key: 'input',
+              value: draft,
+              rows: 3,
+              placeholder: '输入指令，例如：按技能生成分析初稿',
+              onChange: (event) => setDraft(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  send()
+                }
+              },
+              style: {
+                width: '100%',
+                resize: 'vertical',
+                minHeight: 64,
+                padding: 8,
+                fontSize: 12,
+                lineHeight: 1.6,
+                border: 'none',
+                outline: 'none',
+                background: 'transparent',
+                color: C.text,
+                boxSizing: 'border-box',
+                fontFamily: 'inherit',
+              },
+            }),
+            h('div', { key: 'bar', style: { display: 'flex', alignItems: 'center', gap: 6, padding: '6px 8px', borderTop: '1px solid ' + C.border, flexWrap: 'wrap' } }, [
+              permission.presets.length
+                ? h('select', {
+                    key: 'permission',
+                    title: permission.supported
+                      ? '本会话权限：' + ((permission.presets.find((item) => item.id === permission.current) || {}).description || '')
+                      : '当前宿主未提供权限切换能力，本会话沿用宿主默认权限',
+                    value: permission.current || (permission.presets[0] && permission.presets[0].id) || '',
+                    disabled: !permission.supported || permissionBusy || busy,
+                    onChange: (event) => pickPermission(event.target.value),
+                    style: Object.assign({}, selectStyle, {
+                      maxWidth: 140,
+                      color: permission.current === 'danger-full-access' ? C.err : C.text,
+                      borderColor: permission.current === 'danger-full-access' ? C.err : C.border2,
+                      opacity: permission.supported ? 1 : 0.6,
+                    }),
+                  }, (permission.presets.some((item) => item.id === permission.current)
+                    ? permission.presets
+                    : [{ id: permission.current || 'custom', label: '自定义', description: '当前 sandbox 与审批组合不属于任何预设' }].concat(permission.presets))
+                    .map((item) => h('option', { key: item.id, value: item.id }, item.label)))
+                : null,
+              h('select', {
+                key: 'model',
+                title: '本环节使用的模型',
+                value: activeModel,
+                disabled: modelBusy,
+                onChange: (event) => pickModel(event.target.value),
+                style: selectStyle,
+              }, (modelOptions.length ? modelOptions : [{ value: '', label: '默认模型' }])
+                .concat(modelOptions.length && !modelOptions.some((item) => item.value === activeModel) && activeModel
+                  ? [{ value: activeModel, label: activeModel.split('::').join(' · ') }]
+                  : [])
+                .map((item) => h('option', { key: item.value || 'none', value: item.value }, item.label))),
+              h('span', { key: 'sp', style: { flex: 1 } }),
+              h('span', { key: 'hint', style: { fontSize: 11, color: C.sub } }, 'Enter 发送 · Shift+Enter 换行'),
+              h(Btn, { key: 'send', small: true, busy, disabled: !session || !draft.trim() || busy, onClick: () => send() }, '发送'),
+            ]),
           ]),
         ]),
       ])
     }
 
-    function RequirementWorkspace({ requirementId, role, setRole, onBack, onDossier }) {
+    function RequirementWorkspace({ requirementId, onBack, onDossier }) {
       const detail = useApi(requirementId ? '/requirements/' + requirementId : '')
       const projectId = detail.data && detail.data.project ? detail.data.project.id : ''
-      const iterations = useApi(projectId ? '/projects/' + projectId + '/iterations' : '')
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState('')
       const [artifactsBusy, setArtifactsBusy] = useState('')
       const [stage, setStage] = useState('')
-      const [preview, setPreview] = useState(null)
       const [cost, setCost] = useState(null)
       const [doc, setDoc] = useState(null)
       const [split, setSplit] = useState(loadSplit())
@@ -2203,12 +3006,8 @@ window.__ModuleLoader__.load({
       }, [requirementId, busy, detail.data])
 
       useEffect(() => {
-        setActRole(role)
-      }, [role])
-
-      useEffect(() => {
         detail.reload()
-      }, [requirementId, role])
+      }, [requirementId])
 
       useEffect(() => {
         announce = (text, tone) => setNotice({ text, tone: tone || 'ok' })
@@ -2251,17 +3050,23 @@ window.__ModuleLoader__.load({
       const suggestions = data ? data.suggestions || [] : []
       const pendingClarify = data ? data.pendingClarify || null : null
 
-      async function openPreview(url, label) {
-        setBusy('preview')
+      const draftProposal = data && data.proposals
+        ? data.proposals.find((item) => item.status === 'pending'
+            && (item.action === 'generate_analysis' || item.action === 'update_analysis')
+            && item.payload && item.payload.analysis) || null
+        : null
+      const artifactDrafts = data && data.proposals
+        ? data.proposals.filter((item) => item.status === 'pending'
+            && ['generate_flowchart', 'generate_prototype', 'revise_prototype', 'generate_spec'].includes(item.action))
+        : []
+
+      async function decideDraft(id, kind) {
+        setBusy('draft-' + id)
+        setNotice(null)
         try {
-          const response = await fetch(API + url, {
-            credentials: 'include',
-            cache: 'no-store',
-            headers: { 'x-pmdesk-role': actRole },
-          })
-          if (!response.ok) throw new Error('预览失败：' + response.status)
-          const html = await response.text()
-          setPreview({ label, html })
+          await api('/proposals/' + id + '/' + kind, { method: 'POST', body: {} })
+          setNotice({ text: kind === 'apply' ? '草稿已写入，生成新版本' : '已放弃草稿，未产生数据', tone: 'ok' })
+          detail.reload()
         } catch (error) {
           setNotice({ text: error.message, tone: 'error' })
         } finally {
@@ -2269,79 +3074,302 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function analysisStage() {
-        if (!latestAnalysis) return h(Empty, { text: '还没有分析版本。在左侧对话里说“生成分析初稿”，确认提案后这里会展示分析内容。' })
-        const lines = []
-        if (latestAnalysis.description) lines.push(h('div', { key: 'd', style: { whiteSpace: 'pre-wrap' } }, latestAnalysis.description))
-        const functions = Array.isArray(latestAnalysis.functions) ? latestAnalysis.functions : []
-        const rules = Array.isArray(latestAnalysis.rules) ? latestAnalysis.rules : []
-        const support = Array.isArray(latestAnalysis.supportFunctions) ? latestAnalysis.supportFunctions : []
-        const apps = Array.isArray(latestAnalysis.applications) ? latestAnalysis.applications : []
-        lines.push(h(Section, { key: 'fn', title: '功能设计说明（' + functions.length + '）' }, [
-          functions.length
-            ? h('ul', { key: 'l', style: { margin: 0, paddingLeft: 18 } },
-                functions.map((fn, index) => h('li', { key: index }, typeof fn === 'string' ? fn : fn.name || JSON.stringify(fn))))
-            : h(Empty, { key: 'e', text: '暂无功能点' }),
-        ]))
-        lines.push(h(Section, { key: 'rl', title: '业务规则说明（' + rules.length + '）' }, [
-          rules.length
-            ? h('ul', { key: 'l', style: { margin: 0, paddingLeft: 18 } },
-                rules.map((rule, index) => h('li', { key: index }, typeof rule === 'string' ? rule : rule.name || rule.rule || JSON.stringify(rule))))
-            : h(Empty, { key: 'e', text: '暂无业务规则' }),
-        ]))
-        lines.push(h(Section, { key: 'sp', title: '支撑功能 / 集成 / 关联应用' }, [
-          h('div', { key: 'x', style: { display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 } }, [
-            h('div', { key: 'sup' }, '支撑功能：' + (support.length ? support.join('、') : '—')),
-            h('div', { key: 'int' }, '集成说明：' + (latestAnalysis.integration || '—')),
-            h('div', { key: 'app' }, '关联应用：' + (apps.length ? apps.join('、') : (requirement.involved_apps || []).map((item) => item.name).join('、') || '—')),
-            h('div', { key: 'acc' }, '验收口径：' + (latestAnalysis.acceptance || '—')),
-          ]),
-        ]))
-        return h('div', { key: 'analysis', style: { display: 'flex', flexDirection: 'column' } }, lines)
+      function openFullPreview(kind, payload) {
+        openPreview(previewPathOf(kind, payload || {}))
       }
 
-      function designStage() {
-        const list = prototypes.length ? prototypes[0].pages || [] : []
-        return h('div', { key: 'design', style: { display: 'flex', flexDirection: 'column' } }, [
-          h(Section, { key: 'flow', title: '流程图（' + flowcharts.length + '）' }, [
-            flowcharts.length
-              ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-                  flowcharts.map((item) => h('div', { key: item.id, style: { display: 'flex', gap: 8, alignItems: 'center' } }, [
-                    h('span', { key: 't', style: { fontSize: 12 } }, item.renderer + ' · 分析版本 V' + item.analysisVersion),
-                    h(Btn, { key: 'v', small: true, busy: busy === 'preview', onClick: () => openPreview('/flowcharts/' + item.id + '/html', '流程图 ' + item.id) }, '预览'),
-                  ])))
-              : h(Empty, { key: 'e', text: '还没有流程图。分析版本生成后可由 prd-visuals 技能产出。' }),
-          ]),
-          h(Section, { key: 'pages', title: '界面原型（' + (prototypes[0] ? 'V' + prototypes[0].version + ' · ' + prototypes[0].status : '未生成') + '）' }, [
-            list.length
-              ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-                  list.map((page, index) => h('div', { key: index, style: { display: 'flex', gap: 8, alignItems: 'center' } }, [
-                    h('span', { key: 'n', style: { fontSize: 12 } }, page.name || '第 ' + (index + 1) + ' 页'),
-                    h('span', { key: 'c', style: { fontSize: 11, color: C.sub } }, '功能 ' + ((page.functions || []).length) + ''),
-                    h(Btn, {
-                      key: 'v',
-                      small: true,
-                      busy: busy === 'preview',
-                      onClick: () => openPreview('/prototypes/' + prototypes[0].id + '/html?page=' + index, (page.name || '原型') + ' 预览'),
-                    }, '预览'),
-                  ])))
-              : h(Empty, { key: 'e', text: '还没有原型页面。在左侧说“生成原型”，确认提案后会出现在这里。' }),
+
+      const DRAFT_LABELS = {
+        generate_flowchart: '流程图草稿', generate_prototype: '原型草稿',
+        revise_prototype: '原型改稿草稿', generate_spec: '说明书草稿',
+      }
+      const DIAGRAM_NAMES = {
+        business: '业务流程图', architecture: '系统架构图', function: '功能流程图',
+        dataflow: '数据流程图', sequence: '时序图',
+      }
+      const MEMORY_LABELS = { profile: '项目画像', baseline: '产品基线', 'design-spec': '设计规范' }
+      function draftMeta(proposal, currentVersion) {
+        const base = proposal && proposal.payload ? proposal.payload.baseVersion : undefined
+        if (typeof base !== 'number') return '未写入 · 待确认'
+        if (typeof currentVersion === 'number' && currentVersion !== base) return '未写入 · 基于旧版本 V' + base
+        return '未写入 · 基于 V' + base
+      }
+      const latestPrototypeVersion = prototypes.length ? prototypes[0].version : 0
+      const latestSpecVersion = data && data.specs && data.specs.length ? data.specs[0].version : 0
+      function artifactDraftCard(proposal, hasVersion, currentVersion) {
+        const pl = proposal.payload || {}
+        const line = { fontSize: 12, color: C.sub, lineHeight: 1.7 }
+        let body = null
+        if (proposal.action === 'generate_flowchart') {
+          const steps = pl.steps || pl.nodes || pl.messages || []
+          const names = steps.map((step) => (typeof step === 'string' ? step : step.name || step.text || '')).filter(Boolean)
+          body = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } }, [
+            h('div', { key: 't', style: { fontSize: 13, fontWeight: 500 } }, pl.title || '未命名流程图'),
+            h('div', { key: 'm', style: line }, (DIAGRAM_NAMES[pl.diagramType] || '功能流程图') + ' · ' + names.length + ' 个步骤'),
+            names.length ? h('div', { key: 's', style: line }, names.slice(0, 12).join(' → ') + (names.length > 12 ? ' …' : '')) : null,
+          ])
+        } else if (proposal.action === 'generate_prototype' || proposal.action === 'revise_prototype') {
+          const pages = Array.isArray(pl.pages) ? pl.pages : []
+          body = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } }, [
+            h('div', { key: 'm', style: line }, pages.length ? pages.length + ' 个页面' : '按改稿说明更新现有原型'),
+            pages.length
+              ? h('div', { key: 's', style: line }, pages.map((page) => page.name || '未命名页面').join('、'))
+              : h('div', { key: 'i', style: line }, pl.instruction || '未填写改稿说明'),
+          ])
+        } else {
+          body = h('div', { style: line }, '确认后按最新分析版本与已确认原型生成说明书正文，正文写入后再发布。')
+        }
+        return h(CardBlock, {
+          key: 'draft-' + proposal.id,
+          title: DRAFT_LABELS[proposal.action] || '草稿',
+          meta: draftMeta(proposal, currentVersion),
+        }, [
+          h('div', { key: 'n', style: { fontSize: 11, color: C.warn, marginBottom: 6, lineHeight: 1.6 } },
+            proposal.summary || '会话按技能产出，确认后写入新版本；放弃不产生数据。'),
+          body,
+          h('div', { key: 'a', style: { display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 8 } }, [
+            h(Btn, {
+              key: 'd', small: true, busy: busy === 'draft-' + proposal.id,
+              onClick: () => decideDraft(proposal.id, 'discard'),
+            }, '放弃'),
+            h(Btn, {
+              key: 'c', small: true, tone: 'primary', busy: busy === 'draft-' + proposal.id,
+              onClick: () => decideDraft(proposal.id, 'apply'),
+            }, hasVersion ? '确认更新' : '确认写入'),
           ]),
         ])
       }
 
+      function analysisCards(value) {
+        const latestAnalysis = value
+        const designs = Array.isArray(latestAnalysis.applicationDesigns) ? latestAnalysis.applicationDesigns : []
+        const systems = Array.isArray(latestAnalysis.integrationSystems) ? latestAnalysis.integrationSystems : []
+        const functions = Array.isArray(latestAnalysis.functions) ? latestAnalysis.functions : []
+        const rules = Array.isArray(latestAnalysis.rules) ? latestAnalysis.rules : []
+        const support = Array.isArray(latestAnalysis.supportFunctions) ? latestAnalysis.supportFunctions : []
+        const involved = (requirement.involved_apps || []).map((item) => item.name).filter(Boolean)
+        const labels = (items, key) => (items || []).map((item) => (typeof item === 'string' ? item : item[key] || item.name || '')).filter(Boolean)
+        const emptyLine = (text) => h('div', { style: { fontSize: 12, color: C.sub } }, text)
+
+        const cards = []
+        if (latestAnalysis.description) {
+          cards.push(h(CardBlock, { key: 'desc', title: '需求描述' }, [
+            h('div', { key: 'd', style: { whiteSpace: 'pre-wrap', fontSize: T.font.body, lineHeight: 1.6 } }, latestAnalysis.description),
+          ]))
+        }
+        const designBodies = designs.length
+          ? designs.map((design, index) => renderAnalysisDesign(design, index + '-'))
+          : [renderAnalysisDesign({ functions, rules, supportFunctions: support }, 'flat-')]
+        if (designs.length && (rules.length || support.length)) {
+          designBodies.push(h('div', { key: 'public', style: { marginTop: 8 } }, [
+            h('div', { key: 'h', style: { fontSize: 12, fontWeight: 600, color: C.text } }, '公共规则与支撑'),
+            h('div', { key: 'rl', style: analysisSubLabel() }, '业务规则说明'),
+            analysisList(rules, (rule, index) => h('li', { key: index }, analysisItemName(rule)), '暂无公共规则'),
+            h('div', { key: 'sl', style: analysisSubLabel() }, '支撑功能说明'),
+            analysisList(support, (item, index) => h('li', { key: index }, analysisItemName(item)), '暂无公共支撑'),
+          ]))
+        }
+        cards.push(h(CardBlock, {
+          key: 'fn',
+          title: '功能设计',
+          meta: designs.length
+            ? designs.length + ' 个应用 · ' + designs.reduce((sum, item) => sum + ((item && item.functions) || []).length, 0) + ' 项功能'
+            : functions.length ? functions.length + ' 项功能' : '',
+        }, designBodies))
+        cards.push(h(CardBlock, {
+          key: 'int',
+          title: '集成说明',
+          meta: systems.length ? systems.length + ' 个系统' : '',
+        }, [renderAnalysisIntegration(latestAnalysis)]))
+        const plans = Array.isArray(latestAnalysis.diagramPlan) ? latestAnalysis.diagramPlan : []
+        if (plans.length) {
+          cards.push(h(CardBlock, { key: 'plan', title: '图计划', meta: plans.length + ' 张图' },
+            plans.map((plan, index) => h('div', {
+              key: index,
+              style: { marginBottom: index === plans.length - 1 ? 0 : 8, fontSize: 12, lineHeight: 1.6 },
+            }, [
+              h('div', { key: 't' }, [
+                h('strong', { key: 'n' }, plan.title || '未命名图表'),
+                h('span', { key: 'y', style: { color: C.sub } }, ' · ' + (DIAGRAM_NAMES[plan.type] || plan.type || '未定类型')),
+              ]),
+              plan.scenario ? h('div', { key: 's', style: { color: C.sub } }, plan.scenario) : null,
+              (plan.refs || []).length
+                ? h('div', { key: 'r', style: { color: C.sub } }, '依据：' + plan.refs.join('、'))
+                : null,
+            ]))))
+        }
+        const acceptance = Array.isArray(latestAnalysis.acceptance)
+          ? labels(latestAnalysis.acceptance, 'text')
+          : latestAnalysis.acceptance
+            ? [String(latestAnalysis.acceptance)]
+            : []
+        cards.push(h(CardBlock, { key: 'rel', title: '关联应用与验收' }, [
+          h('div', { key: 'apps', style: { display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: acceptance.length ? 8 : 0 } },
+            (designs.length ? designs.map((design) => design.name) : involved).filter(Boolean).map((name, index) =>
+              h(Chip, { key: index, tone: C.brand }, name))),
+          acceptance.length
+            ? h('ul', { key: 'a', style: { margin: 0, paddingLeft: 18, fontSize: 12, lineHeight: 1.6 } },
+                acceptance.map((item, index) => h('li', { key: index }, item)))
+            : emptyLine('暂无验收口径'),
+          (latestAnalysis.flows || []).length
+            ? h('div', { key: 'f', style: { marginTop: 8, fontSize: 12, color: C.sub, lineHeight: 1.6 } },
+                '业务流程：' + latestAnalysis.flows.map((step) => (typeof step === 'string' ? step : step.name || '')).filter(Boolean).join(' → '))
+            : null,
+          (Array.isArray(latestAnalysis.memoryRefs) ? latestAnalysis.memoryRefs : []).length
+            ? h('div', { key: 'm', style: { marginTop: 8, fontSize: 12, color: C.sub, lineHeight: 1.6 } },
+                '引用项目记忆：' + latestAnalysis.memoryRefs.map((ref) =>
+                  (MEMORY_LABELS[ref.kind] || ref.kind || '') + (ref.version ? ' V' + ref.version : '')).filter(Boolean).join('、'))
+            : null,
+        ]))
+        return h('div', { key: 'analysis', style: { display: 'flex', flexDirection: 'column' } }, cards)
+      }
+
+      function analysisStage() {
+        const cards = []
+        if (draftProposal) {
+          cards.push(h(CardBlock, {
+            key: 'draft',
+            title: '分析草稿',
+            meta: draftMeta(draftProposal, data.versions && data.versions.length ? data.versions[0].version : 0),
+          }, [
+            h('div', { key: 'n', style: { fontSize: 11, color: C.warn, marginBottom: 6, lineHeight: 1.6 } },
+              draftProposal.summary || '会话按技能产出，确认后写入为新的分析版本；放弃不产生数据。'),
+            draftProposal.payload.analysis.description || draftProposal.payload.analysis.functions
+              ? analysisCards(draftProposal.payload.analysis)
+              : h(Empty, { text: '草稿正文为空，建议回会话补充后再确认。' }),
+            h('div', { key: 'a', style: { display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 8 } }, [
+              h(Btn, {
+                key: 'd', small: true, busy: busy === 'draft-' + draftProposal.id,
+                onClick: () => decideDraft(draftProposal.id, 'discard'),
+              }, '放弃'),
+              h(Btn, {
+                key: 'c', small: true, tone: 'primary', busy: busy === 'draft-' + draftProposal.id,
+                onClick: () => decideDraft(draftProposal.id, 'apply'),
+              }, latestAnalysis ? '确认更新' : '确认写入'),
+            ]),
+          ]))
+        }
+        if (!latestAnalysis) {
+          if (!cards.length) {
+            cards.push(h(CardBlock, { key: 'empty', title: '需求分析', meta: '未生成' }, [
+              h(Empty, { text: '还没有分析版本。在左侧对话里说“生成分析初稿”，技能产出后以草稿形式出现在这里，确认后落库。' }),
+            ]))
+          }
+          return h('div', { key: 'analysis', style: { display: 'flex', flexDirection: 'column', minWidth: 0 } }, cards)
+        }
+        cards.push(h(CardBlock, {
+          key: 'version',
+          title: '当前版本',
+          meta: 'V' + data.versions[0].version + (draftProposal ? ' · 草稿在上方' : ''),
+        }, [analysisCards(latestAnalysis)]))
+        return h('div', { key: 'analysis', style: { display: 'flex', flexDirection: 'column', minWidth: 0 } }, cards)
+      }
+
+      function designStage() {
+        const DIAGRAM_LABELS = {
+          business: '业务流程图', architecture: '系统架构图', function: '功能流程图',
+          dataflow: '数据流程图', sequence: '时序图',
+        }
+        const latest = prototypes.length ? prototypes[0] : null
+        const pages = latest ? latest.pages || [] : []
+        const trace = latest && latest.skillTrace && latest.skillTrace.length ? latest.skillTrace[0] : null
+        const cardGrid = { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 8 }
+        const artifactCard = (item) => h('div', {
+          key: item.key,
+          style: {
+            border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer2,
+            display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'hidden',
+          },
+        }, [
+          h('div', {
+            key: 'thumb',
+            style: { height: 96, background: C.bg, borderBottom: '1px solid ' + C.border, overflow: 'hidden' },
+          }, h(Thumb, { url: item.thumbnailUrl, title: item.title })),
+          h('div', { key: 'body', style: { padding: 10, display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 } }, [
+            h('strong', {
+              key: 't',
+              title: item.title,
+              style: { fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            }, item.title),
+            h('div', { key: 'm', style: { fontSize: 11, color: C.sub, lineHeight: 1.5 } }, item.meta || ''),
+            h('div', { key: 'a', style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 } }, item.actions),
+          ]),
+        ])
+        const flowItems = flowcharts.map((item) => artifactCard({
+          key: 'fc-' + item.id,
+          title: item.title || ('分析版本 V' + item.analysisVersion + ' 流程图'),
+          meta: (DIAGRAM_LABELS[item.diagramType] || '功能流程图') + ' · '
+            + (item.skill ? item.skill + (item.skillVersion ? ' v' + item.skillVersion : '') : item.renderer)
+            + ' · V' + item.analysisVersion,
+          thumbnailUrl: item.thumbnailUrl,
+          actions: [
+            h(Btn, {
+              key: 'f', small: true, tone: 'primary',
+              onClick: () => openFullPreview('flowchart', { id: item.id }),
+            }, '预览'),
+          ],
+        }))
+        const specCount = latest && latest.designSpec && Array.isArray(latest.designSpec.applications)
+          ? latest.designSpec.applications.length : 0
+        const pageItems = latest ? pages.map((page) => artifactCard({
+          key: 'pt-' + latest.id + '-' + page.index,
+          title: page.name || ('第 ' + (page.index + 1) + ' 页'),
+          meta: [page.module, 'V' + latest.version + ' · ' + latest.status,
+            specCount ? '设计规范 · ' + specCount + ' 个应用' : '无设计规范',
+            latest.skillTrace && latest.skillTrace.length ? latest.skillTrace[0].slug + ' v' + latest.skillTrace[0].version : '']
+            .filter(Boolean).join(' · '),
+          thumbnailUrl: page.thumbnailUrl,
+          actions: [
+            h(Btn, {
+              key: 'f', small: true, tone: 'primary',
+              onClick: () => openFullPreview('prototype', { id: latest.id, page: page.index }),
+            }, '预览'),
+          ],
+        })) : []
+        return h('div', { key: 'design', style: { display: 'flex', flexDirection: 'column' } }, [
+          ...artifactDrafts.map((proposal) => artifactDraftCard(proposal,
+            proposal.action === 'generate_flowchart' ? flowcharts.length > 0
+              : proposal.action === 'generate_prototype' || proposal.action === 'revise_prototype' ? Boolean(latest)
+                : Boolean(data && data.specs && data.specs.length),
+            proposal.action === 'generate_prototype' || proposal.action === 'revise_prototype' ? latestPrototypeVersion
+              : proposal.action === 'generate_spec' ? latestSpecVersion : undefined)),
+          h(CardBlock, { key: 'flow', title: '流程图', meta: flowcharts.length ? flowcharts.length + ' 张' : '' }, [
+            flowcharts.length
+              ? h('div', { key: 'g', style: cardGrid }, flowItems)
+              : h(Empty, { key: 'e', text: '还没有流程图。在左侧会话说“生成流程图”，由 archify 技能产出后出现在这里。' }),
+          ]),
+          h(CardBlock, {
+            key: 'pages',
+            title: '界面原型',
+            meta: latest ? 'V' + latest.version + ' · ' + latest.status + ' · ' + pages.length + ' 页' + (trace ? ' · ' + trace.slug + ' v' + trace.version : '') : '未生成',
+          }, latest && pages.length
+            ? h('div', { key: 'g', style: cardGrid }, pageItems)
+            : h(Empty, { key: 'e', text: '还没有原型页面。在左侧说“生成原型”，确认后按页面卡片出现在这里。' }),
+          ),
+        ])
+      }
+
       function reviewStage() {
-        return h('div', { key: 'review', style: { display: 'flex', flexDirection: 'column' } }, [
-          h(Section, { key: 'sg', title: '评审问题（' + suggestions.length + '）' }, [
+        return h('div', { key: 'review', style: { display: 'flex', flexDirection: 'column', minWidth: 0 } }, [
+          h(CardBlock, { key: 'sg', title: '评审问题', meta: suggestions.length ? suggestions.length + ' 条' : '暂无' }, [
             suggestions.length
-              ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-                  suggestions.map((item) => h('div', { key: item.id, style: { border: '1px solid ' + C.border, borderRadius: 10, padding: 10 } }, [
-                    h('div', { key: 'h', style: { display: 'flex', gap: 8, alignItems: 'center' } }, [
-                      h('strong', { key: 't', style: { fontSize: 12 } }, item.title),
+              ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 } },
+                  suggestions.map((item) => h('div', {
+                    key: item.id,
+                    style: {
+                      border: '1px solid ' + C.border,
+                      borderRadius: T.radius.box,
+                      padding: 10,
+                      background: C.layer2,
+                      minWidth: 0,
+                    },
+                  }, [
+                    h('div', { key: 'h', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
+                      h('strong', { key: 't', style: { fontSize: 12, minWidth: 0 } }, item.title),
                       h(Chip, { key: 's', tone: item.status === '已消除' ? C.ok : C.warn }, item.status),
                     ]),
-                    item.detail ? h('div', { key: 'd', style: { fontSize: 12, color: C.sub, marginTop: 4 } }, item.detail) : null,
-                    h('div', { key: 'i', style: { fontSize: 11, color: C.sub, marginTop: 6 } },
+                    item.detail ? h('div', { key: 'd', style: { fontSize: 12, color: C.sub, marginTop: 4, lineHeight: 1.6 } }, item.detail) : null,
+                    h('div', { key: 'i', style: { fontSize: 11, color: C.sub, marginTop: 6, lineHeight: 1.6 } },
                       item.impact && item.impact.length
                         ? '可能影响：' + item.impact.map((one) => (one.kind === 'function' ? '功能·' : '规则·') + one.label).join('；')
                         : '可能影响：暂未匹配到功能或规则'),
@@ -2393,38 +3421,31 @@ window.__ModuleLoader__.load({
                         h('header', { key: 'head', style: { padding: '12px 16px', borderBottom: '1px solid ' + C.border, background: C.layer1, display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 } }, [
                           h('div', { key: 'r1', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
                             onBack ? h(Btn, { key: 'back', small: true, onClick: onBack }, '← 返回') : null,
-                            onDossier ? h(Btn, { key: 'dossier', small: true, onClick: onDossier }, '需求详情') : null,
-                            h(StatusMenu, {
-                              key: 'status',
-                              transitions,
-                              busy,
-                              onPick: (transition) => applyAction('advance_status', { to: transition.to }, '推进到 ' + transition.to),
-                            }),
-                            h(Btn, { key: 'refresh', small: true, onClick: refreshAll }, '刷新 ⟳'),
-                            h('span', {
-                              key: 'cost',
-                              title: cost ? '输入 ' + cost.inputTokens + ' / 输出 ' + cost.outputTokens + ' tokens' : '',
-                              style: { marginLeft: 'auto', fontSize: 11, color: C.sub },
-                            }, cost ? (cost.priced ? '本次花费 ¥' + Number(cost.cost || 0).toFixed(4) : cost.tokens + ' tokens') : '花费 —'),
-                          ]),
-                          h('div', { key: 'r2', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
                             h('code', { key: 'code', style: { fontSize: 12, color: C.sub } }, requirement.code || '未编号'),
                             h(Chip, { key: 'status', tone: statusTone(requirement.status) }, requirement.status),
                             requirement.stall_since ? h(Chip, { key: 'stall', tone: C.warn }, '停滞') : null,
-                            h('strong', { key: 'title', style: { fontSize: 15 } }, requirement.title),
+                            h('strong', {
+                              key: 'title',
+                              style: { fontSize: 15, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                            }, requirement.title),
+                            h('span', { key: 'sp', style: { flex: 1 } }),
+                            onDossier ? h(Btn, { key: 'dossier', small: true, onClick: onDossier }, '需求详情') : null,
+                            h(Btn, { key: 'refresh', small: true, onClick: refreshAll }, '刷新 ⟳'),
                           ]),
-                          h('div', { key: 'r3', style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } }, [
+                          h('div', { key: 'r2', style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } }, [
                             h(SegmentedTabs, {
                               items: WORK_STAGES,
                               value: stageKey,
                               onChange: (next) => {
                                 setStage(next)
-                                setPreview(null)
                               },
                             }),
-                            stageHint(requirement.status, stageKey)
-                              ? h(Chip, { tone: C.warn }, stageHint(requirement.status, stageKey))
-                              : h(Chip, { tone: C.ok }, '当前环节'),
+                            h('span', { key: 'sp', style: { flex: 1 } }),
+                            h('span', {
+                              key: 'tokens',
+                              title: cost ? '输入 ' + cost.inputTokens + ' / 输出 ' + cost.outputTokens + ' tokens' : '',
+                              style: { fontSize: 11, color: C.sub },
+                            }, cost ? '共 ' + (cost.tokens || 0) + ' tokens' : '共 — tokens'),
                             requirement.status === '需求调研中'
                               ? h(ConfirmPoolButton, {
                                   key: 'confirm',
@@ -2459,10 +3480,14 @@ window.__ModuleLoader__.load({
                               })
                             },
                           }),
-                          h('main', { key: 'out', style: { flex: 1, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', padding: 16, display: 'flex', flexDirection: 'column', gap: 16 } }, [
+                          h('main', { key: 'out', style: { flex: 1, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', padding: 16, display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
                             doc
-                              ? h(DocPanel, {
+                              ? h(Modal, {
                                   key: 'doc',
+                                  title: '编辑产物文件',
+                                  wide: true,
+                                  onClose: () => setDoc(null),
+                                }, h(DocPanel, {
                                   outputId: doc.id,
                                   sessionId: (data && data.sessionId) || '',
                                   onClose: () => setDoc(null),
@@ -2471,25 +3496,11 @@ window.__ModuleLoader__.load({
                                     detail.reload()
                                     setNotice({ text: '产物文件已保存', tone: 'ok' })
                                   },
-                                })
-                              : null,
-                            preview
-                              ? h('section', { key: 'preview', style: { border: '1px solid ' + C.border, borderRadius: 12, overflow: 'hidden', background: '#ffffff', flexShrink: 0 } }, [
-                                  h('div', { key: 'ph', style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', borderBottom: '1px solid ' + C.border, background: C.layer1 } }, [
-                                    h('strong', { key: 't', style: { fontSize: 12, color: C.text } }, preview.label),
-                                    h('span', { key: 'h', style: { fontSize: 11, color: C.sub } }, '最新产物预览'),
-                                    h(Btn, { key: 'x', small: true, onClick: () => setPreview(null) }, '关闭'),
-                                  ]),
-                                  h('div', {
-                                    key: 'html',
-                                    style: { maxHeight: '58vh', overflow: 'auto', padding: 12, color: '#111', background: '#ffffff' },
-                                    dangerouslySetInnerHTML: { __html: preview.html },
-                                  }),
-                                ])
+                                }))
                               : null,
                         stageKey !== 'clarify' ? stageBody : null,
-                        h('div', { key: 'clarify-only', style: { display: stageKey === 'clarify' ? 'block' : 'none' } }, [
-                        h(Section, { key: 'gaps', title: '澄清缺口' }, [
+                        h('div', { key: 'clarify-only', style: { display: stageKey === 'clarify' ? 'block' : 'none', minWidth: 0 } }, [
+                        h(CardBlock, { key: 'gaps', title: '澄清缺口', meta: gapLabels.length ? gapLabels.length + ' 项待补' : '已齐全' }, [
                           gapLabels.length
                             ? h('div', { key: 'chips', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
                                 gapLabels.map((item) => h(Chip, { key: item, tone: C.warn }, item)))
@@ -2500,7 +3511,7 @@ window.__ModuleLoader__.load({
                                 ? '澄清清单已齐全，但会话里还有未确认的修改；先回复「确认」，再入池。'
                                 : '澄清清单已齐全，可以确认入池。'),
                         ]),
-                        h(Section, { key: 'clarify', title: '澄清信息（会话确认后写入）' }, [
+                        h(CardBlock, { key: 'clarify', title: '澄清信息', meta: '会话确认后写入' }, [
                           h(ClarifyForm, {
                             key: 'form',
                             requirement,
@@ -2511,9 +3522,10 @@ window.__ModuleLoader__.load({
                             onError: (message) => setNotice({ text: message, tone: 'error' }),
                           }),
                         ]),
-                        h(Section, { key: 'status', title: '状态推进' }, [
-                          h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-                            transitions.map((transition) =>
+                        h(CardBlock, { key: 'status', title: '状态推进', meta: requirement.status || '' }, [
+                          h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 } },
+                            transitions.length
+                              ? transitions.map((transition) =>
                               h('div', {
                                 key: transition.to,
                                 style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' },
@@ -2528,7 +3540,8 @@ window.__ModuleLoader__.load({
                                   ? h('span', { key: 'iss', style: { fontSize: 11, color: C.warn } }, transition.issues.join('；'))
                                   : h('span', { key: 'ok', style: { fontSize: 11, color: C.ok } }, '门禁通过'),
                               ]),
-                            ),
+                            )
+                              : h(Empty, { key: 'e', text: '当前状态没有可推进的下一步。' }),
                           ),
                           requirement.status === '需求调研中'
                             ? h('div', { key: 'confirm', style: { marginTop: 8 } }, [
@@ -2541,21 +3554,14 @@ window.__ModuleLoader__.load({
                             : null,
                         ]),
                         ]),
-                        stageKey === 'clarify'
-                          ? null
-                          : h(Section, { key: 'stage-actions', title: '阶段动作（分析 / 原型 / 说明书 / 评审 / 变更 / 排期）' }, [
-                              h(StageActions, {
-                                key: 'sa',
-                                iterations: iterations.data ? iterations.data.iterations || [] : [],
-                                busy,
-                                onRun: (action, payload) => applyAction(action, payload, ACTION_LABELS[action] || action),
-                                onError: (message) => setNotice({ text: message, tone: 'error' }),
-                              }),
-                            ]),
-                        h(Section, { key: 'stage-progress', title: '产物与进展' }, [
+                        h(CardBlock, { key: 'stage-progress', title: '产物与进展' }, [
                           h(StageProgress, { key: 'sp', detail: data }),
                         ]),
-                        h(Section, { key: 'outputs', title: '产物文件（DSH 侧栏预览）' }, [
+                        h(CardBlock, {
+                          key: 'outputs',
+                          title: '产物文件',
+                          meta: '新标签页预览',
+                        }, [
                           h(OutputsCard, {
                             key: 'out',
                             detail: data,
@@ -2563,7 +3569,7 @@ window.__ModuleLoader__.load({
                             onError: (message) => setNotice({ text: message, tone: 'error' }),
                           }),
                         ]),
-                        h(Section, { key: 'artifacts', title: '操作（优先级 / 说明书 / 评审 / 变更）' }, [
+                        h(CardBlock, { key: 'artifacts', title: '操作', meta: '优先级 / 说明书 / 评审 / 变更' }, [
                           h(Artifacts, {
                             key: 'art',
                             detail: data,
@@ -2576,7 +3582,11 @@ window.__ModuleLoader__.load({
                             onError: (message) => setNotice({ text: message, tone: 'error' }),
                           }),
                         ]),
-                        h(Section, { key: 'proposals', title: '提案' }, [
+                        h(CardBlock, {
+                          key: 'proposals',
+                          title: '提案',
+                          meta: (data.proposals || []).length ? (data.proposals || []).length + ' 条' : '暂无',
+                        }, [
                           h(Proposals, {
                             key: 'p',
                             proposals: data.proposals || [],
@@ -2595,15 +3605,21 @@ window.__ModuleLoader__.load({
                               }, id),
                           }),
                         ]),
-                        h(Section, { key: 'events', title: '事件时间线（只追加）' }, [
-                          h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-                            (data.events || []).map((event) =>
-                              h('div', { key: event.id, style: { fontSize: 12, display: 'flex', gap: 8 } }, [
-                                h('span', { key: 't', style: { color: C.sub, minWidth: 130 } }, fmt(event.at)),
-                                h(Chip, { key: 'ty', tone: C.idle }, event.type),
-                                h('span', { key: 'm', style: { flex: 1 } }, event.message || ''),
-                              ]),
-                            ),
+                        h(CardBlock, {
+                          key: 'events',
+                          title: '事件时间线',
+                          meta: '只追加 · ' + (data.events || []).length + ' 条',
+                        }, [
+                          h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } },
+                            (data.events || []).length
+                              ? (data.events || []).map((event) =>
+                                  h('div', { key: event.id, style: { fontSize: 12, display: 'flex', gap: 8, flexWrap: 'wrap', minWidth: 0 } }, [
+                                    h('span', { key: 't', style: { color: C.sub, minWidth: 130 } }, fmt(event.at)),
+                                    h(Chip, { key: 'ty', tone: C.idle }, event.type),
+                                    h('span', { key: 'm', style: { flex: 1, minWidth: 120 } }, event.message || ''),
+                                  ]),
+                                )
+                              : h(Empty, { key: 'e', text: '还没有事件。澄清、分析、评审等动作会记录在这里。' }),
                           ),
                         ]),
                           ]),
@@ -2635,11 +3651,10 @@ window.__ModuleLoader__.load({
         setBusy(requirementId)
         try {
           const body = await api('/session/open', { method: 'POST', body: { requirementId } })
-          if (host && host.sessions && typeof host.sessions.open === 'function') host.sessions.open(body.sessionId)
-          setNotice({
-            text: '已打开需求会话；在会话顶部切到 “Pmdesk” 视图继续。',
-            tone: 'ok',
-          })
+          const opened = await openHostSession(body.sessionId)
+          setNotice(opened.ok
+            ? { text: '已打开需求会话；在会话顶部切到 “Pmdesk” 视图继续。', tone: 'ok' }
+            : { text: opened.reason, tone: 'error' })
         } catch (error) {
           setNotice({ text: error.message, tone: 'error' })
         } finally {
@@ -2780,6 +3795,11 @@ window.__ModuleLoader__.load({
     // ── Workbench shell ────────────────────────────────────────────────────
     const inputCss = { fontSize: 12, padding: '5px 7px', borderRadius: 6, border: '1px solid ' + C.border2, background: C.bg, color: C.text }
     const rowCss = { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }
+    // The create wizard and the settings panel write the same profile fields; keep
+    // the options and list parsing here so the two cannot drift apart.
+    const PROJECT_TYPE_OPTIONS = [['product', '产品项目'], ['platform', '平台项目'], ['internal', '内部工具'], ['other', '其他']]
+    const splitListText = (value) => String(value || '').split(/[,，\n]/).map((item) => item.trim()).filter(Boolean)
+    const joinListText = (value) => (Array.isArray(value) ? value.join('，') : '')
     const SECTIONS = [
       ['overview', '概览'],
       ['projects', '项目'],
@@ -2873,10 +3893,6 @@ window.__ModuleLoader__.load({
       window.URL.revokeObjectURL(href)
     }
 
-    function openInTab(url) {
-      window.open(API + url, '_blank', 'noopener')
-    }
-
     function Empty({ text }) {
       return h('div', { style: { color: C.sub, fontSize: 12, padding: '12px 0' } }, text)
     }
@@ -2896,7 +3912,7 @@ window.__ModuleLoader__.load({
     function ProjectWizard({ onClose, onCreated }) {
       const [draft, setDraft] = useLocal('pmdesk.projectDraft', {
         name: '', code: '', type: 'product', description: '', ownerOrg: '', ownerName: '',
-        enterprise: '', apps: '', departments: '', branch: '', dod: '', goals: '',
+        enterprise: '', departments: '', branch: '', dod: '', goals: '', workspacePath: '',
       })
       const [step, setStep] = useState(0)
       const [busy, setBusy] = useState(false)
@@ -2932,13 +3948,17 @@ window.__ModuleLoader__.load({
               description: draft.description,
               goals: draft.goals.split('\n').map((item) => item.trim()).filter(Boolean),
               ownerOrg: draft.ownerOrg,
-              systemScope: { enterprise: draft.enterprise, apps: draft.apps.split(',').map((item) => item.trim()).filter(Boolean) },
-              enterpriseScope: { departments: draft.departments.split(',').map((item) => item.trim()).filter(Boolean) },
+              systemScope: {
+                platforms: splitListText(draft.enterprise),
+              },
+              enterpriseScope: {
+                provinceCompanies: splitListText(draft.departments),
+              },
               conventions: { branch: draft.branch, definitionOfDone: draft.dod },
               workspacePath: (draft.workspacePath || '').trim() || undefined,
             },
           })
-          setDraft({ name: '', code: '', type: 'product', description: '', ownerOrg: '', ownerName: '', enterprise: '', apps: '', departments: '', branch: '', dod: '', goals: '' })
+          setDraft({ name: '', code: '', type: 'product', description: '', ownerOrg: '', ownerName: '', enterprise: '', departments: '', branch: '', dod: '', goals: '', workspacePath: '' })
           onCreated(body.project)
         } catch (err) {
           setError(err.message)
@@ -2963,7 +3983,7 @@ window.__ModuleLoader__.load({
           h(Field, { key: 'n', label: '项目名称 *' }, h('input', { value: draft.name, onChange: set('name'), style: Object.assign({ width: '100%' }, inputCss) })),
           h(Field, { key: 'c', label: '项目编号（留空自动分配 PRJ-xxx）' }, h('input', { value: draft.code, onChange: set('code'), placeholder: 'PRJ-001', style: Object.assign({ width: '100%' }, inputCss) })),
           h(Field, { key: 't', label: '项目类型' }, h('select', { value: draft.type, onChange: set('type'), style: Object.assign({ width: '100%' }, inputCss) },
-            [['product', '产品项目'], ['platform', '平台项目'], ['internal', '内部工具'], ['other', '其他']].map(([value, text]) => h('option', { key: value, value }, text)))),
+            PROJECT_TYPE_OPTIONS.map(([value, text]) => h('option', { key: value, value }, text)))),
           h(Field, { key: 'd', label: '一句话描述' }, h('textarea', { rows: 2, value: draft.description, onChange: set('description'), style: Object.assign({ width: '100%' }, inputCss) })),
           h(Field, { key: 'g', label: '项目目标（每行一条）' }, h('textarea', { rows: 3, value: draft.goals, onChange: set('goals'), style: Object.assign({ width: '100%' }, inputCss) })),
         ]) : null,
@@ -2974,8 +3994,9 @@ window.__ModuleLoader__.load({
         ]) : null,
         step === 2 ? h('div', { key: 's2' }, [
           h(Field, { key: 'e', label: '企业范围' }, h('input', { value: draft.enterprise, onChange: set('enterprise'), style: Object.assign({ width: '100%' }, inputCss) })),
-          h(Field, { key: 'a', label: '涉及应用（逗号分隔）' }, h('input', { value: draft.apps, onChange: set('apps'), style: Object.assign({ width: '100%' }, inputCss) })),
           h(Field, { key: 'd', label: '涉及部门（逗号分隔）' }, h('input', { value: draft.departments, onChange: set('departments'), style: Object.assign({ width: '100%' }, inputCss) })),
+          h('div', { key: 'app-hint', style: { fontSize: 11, color: C.sub, marginBottom: T.space.md } },
+            '应用信息不在创建时填写：创建后到「设置 → 应用管理」补充类型与说明；需求分析里明确提出新应用时会自动登记（名称必填，其余字段后续可编辑）。'),
           h(Field, { key: 'w', label: '工作区（留空则用默认目录）' }, h('div', { style: { display: 'flex', gap: 6 } }, [
             h('input', {
               key: 'i',
@@ -3071,8 +4092,9 @@ window.__ModuleLoader__.load({
     const PAGE_SIZE = 10
 
     /** Keep a long list readable: one page of ten rows plus the pager. */
-    function slicePage(list, page) {
-      return list.slice((Math.max(1, page) - 1) * PAGE_SIZE, Math.max(1, page) * PAGE_SIZE)
+    function slicePage(list, page, size) {
+      const step = size || PAGE_SIZE
+      return list.slice((Math.max(1, page) - 1) * step, Math.max(1, page) * step)
     }
 
     function Pager(props) {
@@ -3080,10 +4102,30 @@ window.__ModuleLoader__.load({
       const size = props.size || PAGE_SIZE
       const pages = Math.max(1, Math.ceil(total / size))
       const at = Math.min(Math.max(1, props.page || 1), pages)
-      if (pages <= 1) return null
-      return h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0', fontSize: T.font.meta, color: C.sub } }, [
+      const [jump, setJump] = useState('')
+      if (pages <= 1 && !props.alwaysShow) return null
+      const goTo = () => {
+        const value = Number(jump)
+        if (Number.isFinite(value) && value >= 1) props.onChange(Math.min(Math.floor(value), pages))
+        setJump('')
+      }
+      return h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0', fontSize: T.font.meta, color: C.sub, flexWrap: 'wrap' } }, [
         h(Btn, { key: 'prev', small: true, disabled: at <= 1, onClick: () => props.onChange(at - 1) }, '上一页'),
         h('span', { key: 'at' }, '第 ' + at + ' / ' + pages + ' 页 · 共 ' + total + ' 条'),
+        props.sizeOptions
+          ? h('select', {
+              key: 'size', value: size,
+              onChange: (event) => props.onSizeChange && props.onSizeChange(Number(event.target.value)),
+              style: { padding: '2px 6px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: T.font.meta },
+            }, props.sizeOptions.map((option) => h('option', { key: option, value: option }, option + ' 条/页')))
+          : null,
+        h('input', {
+          key: 'jump', value: jump, placeholder: '页码',
+          onChange: (event) => setJump(event.target.value.replace(/[^\d]/g, '')),
+          onKeyDown: (event) => { if (event.key === 'Enter') goTo() },
+          style: { width: 56, padding: '2px 6px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: T.font.meta },
+        }),
+        h(Btn, { key: 'go', small: true, disabled: !jump, onClick: goTo }, '跳转'),
         h(Btn, { key: 'next', small: true, disabled: at >= pages, onClick: () => props.onChange(at + 1) }, '下一页'),
       ])
     }
@@ -3388,7 +4430,7 @@ window.__ModuleLoader__.load({
             h('div', { key: 'ops', style: rowCss }, [
               h(Btn, { key: 'cand', onClick: () => run('cand', async () => setCandidates(await api('/projects/' + projectId + '/iterations/' + detailId + '/candidates'))) }, '候选需求'),
               h(Btn, { key: 'spec', busy: busy === 'spec', onClick: () => run('spec', async () => { await api('/projects/' + projectId + '/iterations/' + detailId + '/spec', { method: 'POST', body: {} }); await refreshDetail() }) }, '生成说明书'),
-              h(Btn, { key: 'pub', busy: busy === 'pub', onClick: () => run('pub', async () => {
+              h(Btn, { key: 'pub', busy: busy === 'pub', disabled: Boolean(detail.quality && !detail.quality.ready), title: detail.quality && !detail.quality.ready ? '纳入需求的说明书质检未全部通过，修复后再发布' : '', onClick: () => run('pub', async () => {
                 const spec = (detail.specs || [])[0]
                 if (!spec) throw new Error('先生成迭代说明书')
                 await api('/iteration-specs/' + spec.id + '/publish', { method: 'POST', body: {} })
@@ -3398,7 +4440,8 @@ window.__ModuleLoader__.load({
             ]),
           ]),
           h('div', { key: 'stats', style: { fontSize: 12, color: C.sub, margin: '8px 0' } },
-            '计划 ' + detail.plannedDays + ' / 容量 ' + detail.iteration.capacityDays + ' 人日' + (detail.overCapacity ? ' · 超容量' : '') + ' · 剩余 ' + detail.remainingDays + ' · 阻断 ' + (detail.blockers || []).length),
+            '计划 ' + detail.plannedDays + ' / 容量 ' + detail.iteration.capacityDays + ' 人日' + (detail.overCapacity ? ' · 超容量' : '') + ' · 剩余 ' + detail.remainingDays + ' · 阻断 ' + (detail.blockers || []).length
+              + (detail.quality ? ' · 质检通过 ' + detail.quality.pass + '/' + (detail.requirements || []).length : '')),
           h('div', { key: 'reqs', style: { display: 'flex', flexDirection: 'column', gap: 4 } }, (detail.requirements || []).map((req) =>
             h('div', { key: req.id, style: Object.assign({}, rowCss, { fontSize: 12 }) }, [
               h('code', { key: 'c', style: { color: C.sub } }, req.code || '待澄清'),
@@ -3410,9 +4453,19 @@ window.__ModuleLoader__.load({
             h('span', { key: 'l', style: label }, '迭代说明书'),
             ...(detail.specs || []).map((spec) => h('div', { key: spec.id, style: rowCss }, [
               h('span', { key: 'v' }, 'V' + spec.version + ' · ' + spec.status + (spec.stale ? ' · 已过期' : '')),
-              h(Btn, { key: 'o', onClick: () => openInTab('/iteration-specs/' + spec.id + '/html') }, '打开 HTML'),
+              h(Btn, {
+                key: 'f', tone: 'primary',
+                onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id })),
+              }, '预览'),
+              h('a', {
+                key: 'w',
+                href: absoluteHostUrl(API + '/iterations/' + detailId + '/specs/' + spec.id + '/export?format=docx'),
+                target: '_blank',
+                rel: 'noopener',
+                style: { fontSize: T.font.small, color: C.brand, alignSelf: 'center' },
+              }, 'Word'),
               spec.status !== 'published'
-                ? h(Btn, { key: 'p', busy: busy === 'sp-' + spec.id, onClick: () => run('sp-' + spec.id, async () => { await api('/iteration-specs/' + spec.id + '/publish', { method: 'POST', body: {} }); await refreshDetail() }) }, '发布')
+                ? h(Btn, { key: 'p', busy: busy === 'sp-' + spec.id, disabled: Boolean(detail.quality && !detail.quality.ready), title: detail.quality && !detail.quality.ready ? '纳入需求的说明书质检未全部通过，修复后再发布' : '', onClick: () => run('sp-' + spec.id, async () => { await api('/iteration-specs/' + spec.id + '/publish', { method: 'POST', body: {} }); await refreshDetail() }) }, '发布')
                 : null,
             ])),
           ]) : null,
@@ -3429,22 +4482,218 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    const BASELINE_INSTRUCTION = '请生成当前项目的产品基线：先调用 pmdesk_query（kind=knowledge）读取全部上传材料（功能清单、操作手册）、已上线需求的文档与既有产品基线，再以 publish_baseline 提案提交 Markdown 文档，包含系统现状、功能清单、角色与流程、接口与约束、与材料的差异，以及依据材料清单。不要直接写文件，等待我确认。'
+
+    // The product baseline is knowledge the assistant distills from every upload
+    // and every shipped requirement; the card only drives the session and gates
+    // the write behind an explicit confirmation.
+    function KnowledgeBaseCard({ projectId, onChanged }) {
+      const knowledge = useApi(projectId ? '/projects/' + projectId + '/knowledge' : '')
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      const [notice, setNotice] = useState(null)
+      const [preview, setPreview] = useState(null)
+      const data = knowledge.data || {}
+      const stats = data.stats || {}
+      const uploads = data.uploads || []
+      const pending = (data.pending || [])[0] || null
+      const baseline = data.baseline || null
+
+      function reload() {
+        if (knowledge.reload) knowledge.reload()
+        if (onChanged) onChanged()
+      }
+
+      async function generate() {
+        setBusy('gen'); setError(''); setNotice(null)
+        try {
+          await api('/session/project/say', { method: 'POST', body: { projectId, text: BASELINE_INSTRUCTION } })
+          setNotice({ text: '已把生成任务发给项目助手：它会汇总上传材料与已上线需求文档，产出草稿后停在「待确认」，由你写入。', tone: 'ok' })
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      async function viewPending() {
+        setError('')
+        try {
+          const body = await api('/proposals/' + pending.id + '/view')
+          setPreview(body.proposal || null)
+        } catch (err) {
+          setError(err.message)
+        }
+      }
+
+      async function confirmPending() {
+        setBusy('apply'); setError(''); setNotice(null)
+        try {
+          await api('/proposals/' + pending.id + '/apply', { method: 'POST', body: {} })
+          setPreview(null)
+          setNotice({ text: '产品基线已写入知识库，后续生成会以它为对照。', tone: 'ok' })
+          reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      async function discardPending() {
+        setBusy('discard'); setError(''); setNotice(null)
+        try {
+          await api('/proposals/' + pending.id + '/discard', { method: 'POST', body: {} })
+          setPreview(null)
+          setNotice({ text: '已放弃这份草稿，磁盘上没有写入任何内容。', tone: 'ok' })
+          reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      function baselineUrl(item) {
+        const app = item.applicationId ? '&applicationId=' + encodeURIComponent(item.applicationId) : ''
+        return '/previews/doc?projectId=' + encodeURIComponent(projectId) + '&path=' + encodeURIComponent(item.relPath) + app
+      }
+
+      return h('div', { style: Object.assign({}, card, { display: 'flex', flexDirection: 'column', gap: 10 }) }, [
+        h('div', { key: 'head', style: Object.assign({}, rowCss, { justifyContent: 'space-between' }) }, [
+          h('div', { key: 'l', style: rowCss }, [
+            h('strong', { key: 't', style: { fontSize: T.font.sub } }, '产品基线'),
+            h(Chip, { key: 'ai', tone: C.violet }, 'AI 归纳'),
+            h('span', { key: 's', style: { fontSize: T.font.meta, color: C.sub } }, '由项目助手读取上传材料与已上线需求后归纳，确认后写入'),
+          ]),
+          h('div', { key: 'r', style: rowCss }, [
+            h(Btn, { key: 'gen', tone: 'primary', busy: busy === 'gen', onClick: generate }, '生成产品基线'),
+            h(Btn, { key: 'r', onClick: reload }, '刷新'),
+          ]),
+        ]),
+        h('div', { key: 'stats', style: Object.assign({}, rowCss, { gap: 8 }) }, [
+          h(Chip, { key: 'u', tone: C.idle }, '上传材料 ' + (stats.uploads || 0)),
+          h(Chip, { key: 'a', tone: C.idle }, '覆盖应用 ' + (stats.applications || 0)),
+          h(Chip, { key: 's', tone: C.idle }, '已上线需求 ' + (stats.shipped || 0)),
+          pending ? h(Chip, { key: 'p', tone: C.warn }, '待确认草稿 1') : null,
+        ]),
+        baseline
+          ? h('div', { key: 'latest', style: Object.assign({}, rowCss, { gap: 8, fontSize: T.font.small }) }, [
+              h('span', { key: 'l', style: { color: C.sub } }, '最新基线'),
+              h('span', { key: 'n' }, baseline.name),
+              h('span', { key: 'd', style: { color: C.sub } }, fmt(baseline.updatedAt)),
+              h(Btn, { key: 'o', small: true, onClick: () => openPreview(baselineUrl(baseline)) }, '预览'),
+            ])
+          : h('div', { key: 'none', style: { fontSize: T.font.small, color: C.sub } }, '还没有产品基线。生成后会先以草稿形式停在这里。'),
+        uploads.length
+          ? h('div', { key: 'files', style: Object.assign({}, rowCss, { gap: 6 }) },
+              uploads.slice(0, 12).map((item) => h(Chip, { key: item.relPath, tone: C.brand }, item.name))
+                .concat(uploads.length > 12 ? [h('span', { key: 'more', style: { fontSize: T.font.meta, color: C.sub } }, '等 ' + uploads.length + ' 份材料')] : []))
+          : h('div', { key: 'nofiles', style: { fontSize: T.font.small, color: C.sub } }, '还没有上传材料：可在应用管理上传功能清单、操作手册，或在需求中生成文档。'),
+        pending ? h('div', { key: 'pending', style: Object.assign({}, card, { padding: 10, border: '1px solid ' + C.border2, background: C.bg }) }, [
+          h('div', { key: 'h', style: Object.assign({}, rowCss, { justifyContent: 'space-between' }) }, [
+            h('span', { key: 't', style: { fontSize: T.font.small, fontWeight: 600 } }, '待确认草稿' + (pending.name ? '：' + pending.name : '')),
+            h('span', { key: 'd', style: { fontSize: T.font.meta, color: C.sub } }, fmt(pending.createdAt)),
+          ]),
+          pending.summary ? h('div', { key: 's', style: { fontSize: T.font.meta, color: C.sub, marginTop: 4 } }, pending.summary) : null,
+          h('pre', { key: 'c', style: { whiteSpace: 'pre-wrap', fontSize: T.font.meta, lineHeight: 1.55, background: C.layer1, padding: 8, borderRadius: 6, maxHeight: 160, overflow: 'auto', margin: '6px 0' } }, pending.contentPreview || ''),
+          (pending.basis || []).length
+            ? h('div', { key: 'b', style: { fontSize: T.font.meta, color: C.sub, marginBottom: 6 } }, '依据：' + pending.basis.join('、'))
+            : null,
+          h('div', { key: 'a', style: rowCss }, [
+            h(Btn, { key: 'v', small: true, onClick: viewPending }, '预览全文'),
+            h(Btn, { key: 'ok', small: true, tone: 'primary', busy: busy === 'apply', onClick: confirmPending }, '确认写入'),
+            h(Btn, { key: 'no', small: true, onClick: discardPending, busy: busy === 'discard' }, '放弃'),
+          ]),
+        ]) : null,
+        notice ? h(Notice, { key: 'ok', text: notice.text, tone: notice.tone }) : null,
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError('') }) : null,
+        preview ? h(Modal, {
+          key: 'preview',
+          title: '产品基线草稿',
+          wide: true,
+          onClose: () => setPreview(null),
+          footer: [
+            h(Btn, { key: 'no', onClick: discardPending, busy: busy === 'discard' }, '放弃草稿'),
+            h(Btn, { key: 'ok', tone: 'primary', busy: busy === 'apply', onClick: confirmPending }, '确认写入'),
+          ],
+        }, h('pre', { style: { whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: 1.6, background: C.bg, padding: 10, borderRadius: 6, maxHeight: '60vh', overflow: 'auto' } },
+          (preview.payload && preview.payload.content) || '（草稿正文为空）')) : null,
+      ])
+    }
+
     function DeliverablesPanel({ projectId }) {
-      const [kind, setKind] = useState('')
+      const [pageSize, setPageSize] = useState(function () {
+        try {
+          const saved = Number(window.localStorage.getItem('pmdesk.deliverablesPageSize'))
+          if ([10, 20, 50, 100].includes(saved)) return saved
+        } catch (error) { /* localStorage may be unavailable */ }
+        return 20
+      })
+      const [category, setCategory] = useState('all')
+      const [draftKeyword, setDraftKeyword] = useState('')
       const [keyword, setKeyword] = useState('')
-      const query = '?limit=50' + (kind ? '&kind=' + encodeURIComponent(kind) : '') + (keyword ? '&keyword=' + encodeURIComponent(keyword) : '')
-      const list = useApi(projectId ? '/projects/' + projectId + '/deliverables' + query : '')
-      const summary = useApi(projectId ? '/projects/' + projectId + '/deliverables/summary' : '')
+      const [iterationId, setIterationId] = useState('')
+      const [pm, setPm] = useState('')
+      const [from, setFrom] = useState('')
+      const [to, setTo] = useState('')
+      const [page, setPage] = useState(1)
       const [detail, setDetail] = useState(null)
       const [error, setError] = useState('')
       const [busy, setBusy] = useState('')
-      const [delPage, setDelPage] = useState(1)
-      const kinds = [['', '全部'], ['clarification', '澄清纪要'], ['analysis', '需求分析'], ['prototype', '原型'], ['spec', '需求说明书'], ['flowchart', '流程图'], ['iteration-spec', '迭代说明书'], ['export', '导出文件']]
+      const query = '?limit=' + pageSize + '&offset=' + ((page - 1) * pageSize) +
+        '&category=' + encodeURIComponent(category) +
+        (keyword ? '&keyword=' + encodeURIComponent(keyword) : '') +
+        (iterationId ? '&iterationId=' + encodeURIComponent(iterationId) : '') +
+        (pm ? '&pm=' + encodeURIComponent(pm) : '') +
+        (from ? '&from=' + encodeURIComponent(from) : '') +
+        (to ? '&to=' + encodeURIComponent(to) : '')
+      const list = useApi(projectId ? '/projects/' + projectId + '/deliverables' + query : '')
+      useEffect(() => { setPage(1) }, [category, keyword, iterationId, pm, from, to, pageSize])
+      function changePageSize(size) {
+        setPageSize(size)
+        try { window.localStorage.setItem('pmdesk.deliverablesPageSize', String(size)) } catch (error) { /* ignore */ }
+      }
+      const data = list.data || {}
+      const items = data.items || []
+      const counts = data.counts || {}
+      const tabs = data.categories || [
+        { key: 'all', label: '全部' }, { key: 'flowchart', label: '流程图' }, { key: 'prototype', label: '原型' },
+        { key: 'spec', label: '需求规格说明书' }, { key: 'feature-list', label: '功能清单' },
+        { key: 'manual', label: '操作手册' }, { key: 'other', label: '其它' },
+      ]
+      const options = data.options || {}
+      const hasFilters = Boolean(keyword || iterationId || pm || from || to)
 
       async function open(item) {
         setError('')
         try {
           setDetail(await api('/projects/' + projectId + '/deliverables/' + item.kind + '/' + item.id))
+        } catch (err) {
+          setError(err.message)
+        }
+      }
+      function docFilePath(item) {
+        const app = item.doc.applicationId ? '&applicationId=' + encodeURIComponent(item.doc.applicationId) : ''
+        return '/previews/doc?projectId=' + encodeURIComponent(projectId) + '&path=' + encodeURIComponent(item.doc.relPath) + app
+      }
+      const HTML_KINDS = { spec: 1, 'iteration-spec': 1, flowchart: 1, prototype: 1, analysis: 1 }
+      function preview(item) {
+        if (item.doc) {
+          if (!item.doc.previewable) return word(item)
+          return openPreview(docFilePath(item))
+        }
+        if (HTML_KINDS[item.kind]) return openPreview(previewPathOf(item.kind, { id: item.id }))
+        return open(item)
+      }
+      async function word(item) {
+        setError('')
+        try {
+          if (item.doc) return await downloadFile('/projects/' + projectId + '/docs/file?path=' + encodeURIComponent(item.doc.relPath) + (item.doc.applicationId ? '&applicationId=' + encodeURIComponent(item.doc.applicationId) : ''), item.title + '.' + item.format)
+          if (item.kind === 'spec' || item.kind === 'iteration-spec') {
+            return await downloadFile('/projects/' + projectId + '/deliverables/' + item.kind + '/' + item.id + '/word', item.title + '.docx')
+          }
+          return setError('该产物没有 Word 版本，可在详情中导出 HTML / Markdown / JSON。')
         } catch (err) {
           setError(err.message)
         }
@@ -3462,32 +4711,98 @@ window.__ModuleLoader__.load({
           setBusy('')
         }
       }
-      const items = list.data ? list.data.items || list.data.deliverables || [] : []
+      function clearFilters() {
+        setDraftKeyword(''); setKeyword(''); setIterationId(''); setPm(''); setFrom(''); setTo('')
+      }
+
+      const th = { textAlign: 'left', fontWeight: 500, fontSize: T.font.meta, color: C.sub, padding: '0 10px', height: 36, borderBottom: '1px solid ' + C.border, whiteSpace: 'nowrap' }
+      const td = { fontSize: T.font.small, padding: '10px', borderBottom: '1px solid ' + C.border, verticalAlign: 'top' }
+      const muted = { fontSize: T.font.meta, color: C.sub }
+      const head = ['类型', '产物', '所属需求', '迭代', '产品经理', '版本/状态', '创建时间', '更新时间', '操作']
+
+      function row(item) {
+        const stamp = item.stale ? ' · 待更新' : ''
+        return h('tr', { key: item.kind + ':' + item.id }, [
+          h('td', { key: 'k', style: td }, h(Chip, { tone: C.idle }, item.kindLabel || item.kind)),
+          h('td', { key: 't', style: Object.assign({}, td, { minWidth: 220 }) }, [
+            h('div', { key: 'n', style: { fontWeight: 500 } }, item.title || '未命名产物'),
+            item.doc ? h('div', { key: 's', style: muted }, (item.doc.applicationName || '全局') + ' · ' + item.doc.sectionLabel + (item.doc.previewable ? '' : ' · 不可预览')) : null,
+          ]),
+          h('td', { key: 'r', style: td }, item.requirementCode
+            ? h('div', null, [
+                h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.brand } }, item.requirementCode),
+                h('div', { key: 't', style: muted }, item.requirementTitle || ''),
+              ])
+            : h('span', { style: muted }, '—')),
+          h('td', { key: 'i', style: td }, item.iterationName || h('span', { style: muted }, '—')),
+          h('td', { key: 'p', style: td }, item.productManager || h('span', { style: muted }, '—')),
+          h('td', { key: 'v', style: td }, item.version ? 'V' + item.version + ' · ' + (item.status || '') + stamp : (item.status || '—')),
+          h('td', { key: 'ca', style: Object.assign({}, td, muted) }, item.createdAt ? fmt(item.createdAt) : '—'),
+          h('td', { key: 'ua', style: Object.assign({}, td, muted) }, item.updatedAt ? fmt(item.updatedAt) : '—'),
+          h('td', { key: 'x', style: td }, h('div', { style: { display: 'flex', gap: 6 } }, [
+            h(Btn, { key: 'p', small: true, onClick: () => preview(item) }, item.doc && !item.doc.previewable ? '下载' : '预览'),
+            h(Btn, { key: 'w', small: true, onClick: () => word(item) }, 'Word'),
+          ])),
+        ])
+      }
+
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } }, [
-        summary.data ? h('div', { key: 'sum', style: { display: 'flex', gap: 8, flexWrap: 'wrap' } }, [
-          h(StatCard, { key: 't', title: '交付物总数', value: summary.data.total || 0 }),
-          ...(summary.data.counts ? Object.keys(summary.data.counts).map((key) => h(StatCard, { key, title: key, value: summary.data.counts[key] })) : []),
-        ]) : null,
-        h('div', { key: 'bar', style: rowCss }, [
-          h('input', { key: 'k', placeholder: '搜索标题', value: keyword, onChange: (e) => setKeyword(e.target.value), style: inputCss }),
-          h('select', { key: 'kind', value: kind, onChange: (e) => setKind(e.target.value), style: inputCss },
-            kinds.map(([value, text]) => h('option', { key: value || 'all', value }, text))),
-          h(Btn, { key: 'r', onClick: () => { list.reload(); if (summary.reload) summary.reload() } }, '刷新'),
+        h(KnowledgeBaseCard, { key: 'kb', projectId, onChanged: () => { if (list.reload) list.reload() } }),
+        h('div', { key: 'tabs', style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+          tabs.map((tab) => h('button', {
+            key: tab.key,
+            type: 'button',
+            onClick: () => setCategory(tab.key),
+            style: {
+              fontSize: T.font.body,
+              height: 30,
+              padding: '0 12px',
+              borderRadius: T.radius.pill,
+              border: '1px solid ' + (category === tab.key ? 'transparent' : C.border2),
+              background: category === tab.key ? C.text : C.layer1,
+              color: category === tab.key ? C.onPrimary : C.text,
+              cursor: 'pointer',
+            },
+          }, tab.label + ' ' + (counts[tab.key] ?? 0)))
+            .concat([h('span', { key: 'sp', style: { flex: 1 } }),
+              h(Btn, { key: 'r', small: true, onClick: () => list.reload() }, '刷新')])),
+        h('div', { key: 'bar', style: Object.assign({}, rowCss, { flexWrap: 'wrap' }) }, [
+          h('input', {
+            key: 'k',
+            placeholder: '搜索需求编号/标题/产物，回车查询',
+            value: draftKeyword,
+            onChange: (e) => setDraftKeyword(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') setKeyword(draftKeyword.trim()) },
+            style: Object.assign({ width: 240 }, inputCss),
+          }),
+          h(Btn, { key: 'q', small: true, onClick: () => setKeyword(draftKeyword.trim()) }, '搜索'),
+          h('select', { key: 'i', value: iterationId, onChange: (e) => setIterationId(e.target.value), style: inputCss },
+            [h('option', { key: 'all', value: '' }, '全部迭代')].concat((options.iterations || []).map((it) =>
+              h('option', { key: it.id, value: it.id }, it.name)))),
+          h('select', { key: 'p', value: pm, onChange: (e) => setPm(e.target.value), style: inputCss },
+            [h('option', { key: 'all', value: '' }, '全部产品经理')].concat((options.productManagers || []).map((name) =>
+              h('option', { key: name, value: name }, name)))),
+          h('input', { key: 'f', type: 'date', value: from, onChange: (e) => setFrom(e.target.value), style: inputCss }),
+          h('span', { key: 'dash', style: muted }, '至'),
+          h('input', { key: 't', type: 'date', value: to, onChange: (e) => setTo(e.target.value), style: inputCss }),
+          h('span', { key: 'n', style: muted }, '共 ' + (data.total || 0) + ' 项'),
+          hasFilters ? h(Btn, { key: 'c', small: true, onClick: clearFilters }, '清空筛选') : null,
         ]),
-        error ? h(Notice, { key: 'e', text: error, tone: 'error' }) : null,
-        !list.data ? h(Spinner, { key: 'l' }) : items.length === 0 ? h(Empty, { key: 'empty', text: '没有交付物。' })
-          : h('div', { key: 'table', style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-              slicePage(items, delPage).map((item) => h('div', { key: item.kind + '-' + item.id, style: Object.assign({}, card, { padding: 8 }) }, [
-                h('div', { key: 'h', style: rowCss }, [
-                  h(Chip, { key: 'k', tone: C.idle }, item.kindLabel || item.kind),
-                  h('code', { key: 'c', style: { fontSize: 11, color: C.sub } }, item.requirementCode || ''),
-                  h('span', { key: 't', style: { flex: 1, fontSize: 12 } }, item.title),
-                  item.version ? h('span', { key: 'v', style: { fontSize: 11, color: C.sub } }, 'V' + item.version) : null,
-                  h('span', { key: 's', style: { fontSize: 11, color: item.stale ? C.warn : C.sub } }, (item.status || '') + (item.stale ? ' · 过期' : '')),
-                  h(Btn, { key: 'o', onClick: () => open(item) }, '详情'),
-                ]),
-              ]))),
-        items.length ? h(Pager, { key: 'dpg', page: delPage, total: items.length, onChange: setDelPage }) : null,
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError('') }) : null,
+        !list.data ? h(Spinner, { key: 'l' }) : items.length === 0
+          ? h(Empty, { key: 'empty', text: hasFilters ? '没有匹配的产物，可清空筛选后重试。' : '暂无产物：生成需求文档或在应用管理中上传文档后会出现在这里。' })
+          : h('div', { key: 'table' }, [
+              h('div', { key: 'wrap', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) },
+                h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
+                  h('thead', { key: 'h' }, h('tr', null, head.map((text) => h('th', { key: text, style: th }, text)))),
+                  h('tbody', { key: 'b' }, items.map(row)),
+                ])),
+              h(Pager, {
+                key: 'pg', page, total: data.total || 0, size: pageSize,
+                onChange: setPage, alwaysShow: true,
+                sizeOptions: [10, 20, 50, 100], onSizeChange: changePageSize,
+              }),
+            ]),
         detail ? h(Modal, {
           key: 'detail',
           title: (detail.item?.title || '交付物') + ' · ' + (detail.item?.kindLabel || ''),
@@ -3498,17 +4813,28 @@ window.__ModuleLoader__.load({
             h(Btn, { key: 'm', busy: busy === detail.item.kind + '-' + detail.item.id + '-markdown', onClick: () => exportItem(detail.item, 'markdown') }, '导出 Markdown'),
             h(Btn, { key: 'j', busy: busy === detail.item.kind + '-' + detail.item.id + '-json', onClick: () => exportItem(detail.item, 'json') }, '导出 JSON'),
           ] : null,
-        }, h(DeliverablePreview, { detail })) : null,
+        }, h(DeliverablePreview, { detail, projectId })) : null,
       ])
     }
 
-    function DeliverablePreview({ detail }) {
+    function DeliverablePreview({ detail, projectId }) {
       const preview = detail.preview || {}
+      const item = detail.item || {}
+      const artifactKind = { analysis: 'analysis', spec: 'spec', 'iteration-spec': 'iteration-spec', flowchart: 'flowchart', prototype: 'prototype' }[item.kind]
+      const htmlBlock = (path, title) => h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+        h('div', { key: 'm', style: { fontSize: 12, color: C.sub } }, title + '：预览在新标签页打开，导出请使用下方按钮。'),
+        h('div', { key: 'o', style: rowCss }, [
+          h(Btn, { key: 'f', tone: 'primary', onClick: () => openPreview(path) }, '预览'),
+        ]),
+      ])
+      if (artifactKind) {
+        return htmlBlock(previewPathOf(artifactKind, { id: item.id }), item.title || '预览')
+      }
+      if (preview.type === 'markdown' && preview.htmlUrl) {
+        return htmlBlock(preview.htmlUrl, detail.item?.title || '预览')
+      }
       if (preview.type === 'markdown') {
         return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
-          preview.htmlUrl ? h('div', { key: 'o', style: rowCss }, [
-            h(Btn, { key: 'b', tone: 'primary', onClick: () => openInTab(preview.htmlUrl) }, '在新标签页打开 HTML'),
-          ]) : null,
           h('pre', {
             key: 'md',
             style: { whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: 1.55, background: C.bg, padding: 10, borderRadius: 6, maxHeight: 480, overflow: 'auto' },
@@ -3521,8 +4847,7 @@ window.__ModuleLoader__.load({
       if (preview.type === 'html') {
         return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
           h('div', { key: 'm', style: { fontSize: 12, color: C.sub } }, '渲染器：' + (preview.renderer || 'builtin')),
-          h(Btn, { key: 'o', tone: 'primary', onClick: () => openInTab(preview.url || '') }, '在新标签页打开'),
-          h('div', { key: 'hint', style: { fontSize: 11, color: C.sub } }, 'HTML 以 sandbox CSP 独立打开；工作台不内嵌 iframe。'),
+          preview.url ? htmlBlock(preview.url, detail.item?.title || '预览') : h(Empty, { key: 'e', text: '该产物没有可预览的 HTML 正文。' }),
         ])
       }
       if (preview.type === 'pages') {
@@ -3649,28 +4974,60 @@ window.__ModuleLoader__.load({
       usePalette()
       const library = useApi('/skills')
       const [notice, setNotice] = useState(null)
+      const [busy, setBusy] = useState('')
       const fileRef = React.useRef(null)
       const skills = library.data ? library.data.skills || [] : []
+      const pack = library.data ? library.data.pack || null : null
+      async function syncPack() {
+        setBusy('sync'); setNotice(null)
+        try {
+          const result = await api('/skills/sync', { method: 'POST', body: {} })
+          const refreshed = (result.materializedProjects || []).length
+          const upgraded = result.sync && result.sync.imported ? `已升级到 ${result.pack && result.pack.version ? result.pack.version : '新版本'}，` : ''
+          setNotice({ text: `${upgraded}已刷新 ${refreshed} 个项目的技能副本。`, tone: 'ok' })
+          if (library.reload) library.reload()
+        } catch (err) {
+          setNotice({ text: err.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
+      }
       function importZip(file) {
         if (!file) return
         const reader = new FileReader()
         reader.onload = async () => {
+          setBusy('import'); setNotice(null)
           try {
             const base64 = String(reader.result || '').split(',')[1] || ''
-            await api('/skills/import', { method: 'POST', body: { fileName: file.name, contentBase64: base64 } })
-            setNotice({ text: '技能包已导入。', tone: 'ok' })
-            library.reload()
+            const result = await api('/skills/import', { method: 'POST', body: { fileName: file.name, contentBase64: base64 } })
+            const refreshed = (result.materializedProjects || []).length
+            setNotice({ text: `技能包已导入${refreshed ? `，已刷新 ${refreshed} 个项目的技能副本` : ''}。`, tone: 'ok' })
+            if (library.reload) library.reload()
           } catch (err) {
             setNotice({ text: err.message, tone: 'error' })
+          } finally {
+            setBusy('')
           }
         }
         reader.readAsDataURL(file)
       }
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10, fontSize: 13, color: C.text } }, [
         h('div', { key: 'h', style: { fontSize: 12, color: C.sub } }, '全局技能库；项目级的启用与环节绑定在「Pmdesk → 技能」中配置。'),
+        pack ? h('div', {
+          key: 'pack',
+          style: {
+            display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '8px 10px', borderRadius: 6,
+            background: pack.stale ? '#fff7e8' : C.bg, border: '1px solid ' + (pack.stale ? '#f0d6a8' : C.border), fontSize: 12,
+          },
+        }, [
+          h('span', { key: 't', style: { color: pack.stale ? C.warn : C.text } },
+            `技能包 ${pack.name} · 当前 ${pack.version || '未安装'}${pack.seedVersion ? ' · 随包 ' + pack.seedVersion : ''}`),
+          pack.stale ? h('span', { key: 's', style: { color: C.warn } }, '技能库落后于随包版本') : null,
+          pack.stale ? h(Btn, { key: 'b', busy: busy === 'sync', onClick: syncPack }, '同步技能包') : null,
+        ]) : null,
         notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
         h('div', { key: 'bar', style: rowCss }, [
-          h(Btn, { key: 'i', onClick: () => fileRef.current && fileRef.current.click() }, '导入技能包…'),
+          h(Btn, { key: 'i', busy: busy === 'import', onClick: () => fileRef.current && fileRef.current.click() }, '导入技能包…'),
           h('input', { key: 'f', ref: fileRef, type: 'file', accept: '.zip', style: { display: 'none' }, onChange: (e) => { importZip(e.target.files && e.target.files[0]); e.target.value = '' } }),
         ]),
         !library.data ? h(Spinner, { key: 'l' }) : h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 4 } },
@@ -3686,19 +5043,38 @@ window.__ModuleLoader__.load({
       const [form, setForm] = useState(null)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
+      const [notice, setNotice] = useState('')
       useEffect(() => {
-        const data = profile.data
+        const data = profile.data && (profile.data.profile || profile.data)
         if (!data) return
+        const scope = data.systemScope || {}
+        const enterprise = data.enterpriseScope || {}
+        const conventions = data.conventions || {}
         setForm({
           name: data.name || '',
+          code: data.code || '',
+          type: data.type || 'product',
+          branch: conventions.branch || '',
+          definitionOfDone: conventions.definitionOfDone || '',
           description: data.description || '',
           background: data.background || '',
           ownerOrg: data.ownerOrg || '',
           goals: (data.goals || []).join('\n'),
+          platforms: joinListText(scope.platforms),
+          applications: joinListText(scope.applications),
+          modules: joinListText(scope.modules),
+          excluded: joinListText(scope.excluded),
+          systemNotes: scope.notes || '',
+          mode: enterprise.mode === 'personalized' ? 'personalized' : 'unified',
+          total: enterprise.total ? String(enterprise.total) : '',
+          specialCompanies: joinListText(enterprise.specialCompanies),
+          provinceCompanies: joinListText(enterprise.provinceCompanies),
+          enterpriseNotes: enterprise.notes || '',
         })
       }, [profile.data])
       if (!projectId) return h(Empty, { text: '先选择一个项目。' })
-      if (!profile.data) return profile.error ? h(Notice, { text: profile.error, tone: 'error' }) : h(Spinner)
+      const loaded = profile.data && (profile.data.profile || profile.data)
+      if (!loaded) return profile.error ? h(Notice, { text: profile.error, tone: 'error' }) : h(Spinner)
       const field = (key, text, multiline) =>
         h('label', { key, style: { display: 'block', marginBottom: T.space.md } }, [
           h('span', { key: 'l', style: label }, text),
@@ -3717,19 +5093,44 @@ window.__ModuleLoader__.load({
                 style: Object.assign({ width: '100%' }, inputCss),
               }),
         ])
+      const group = (key, title, children, hint) =>
+        h('div', { key, style: Object.assign({}, card, { marginBottom: T.space.md }) }, [
+          h('div', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, marginBottom: T.space.xs } }, title),
+          hint ? h('div', { key: 'h', style: { fontSize: T.font.meta, color: C.sub, marginBottom: T.space.md } }, hint) : null,
+          ...children,
+        ])
       async function save() {
         setBusy(true)
         setError('')
+        setNotice('')
         try {
-          await api('/projects/' + projectId + '/profile', {
+          const result = await api('/projects/' + projectId + '/profile', {
             method: 'POST',
             body: {
+              type: form.type,
               description: form.description,
               background: form.background,
               ownerOrg: form.ownerOrg,
               goals: form.goals.split('\n').map((line) => line.trim()).filter(Boolean),
+              systemScope: {
+                platforms: splitListText(form.platforms),
+                applications: splitListText(form.applications),
+                modules: splitListText(form.modules),
+                excluded: splitListText(form.excluded),
+                notes: form.systemNotes,
+              },
+              enterpriseScope: {
+                mode: form.mode,
+                total: Number(form.total) || 0,
+                specialCompanies: splitListText(form.specialCompanies),
+                provinceCompanies: splitListText(form.provinceCompanies),
+                notes: form.enterpriseNotes,
+              },
+              conventions: { branch: form.branch, definitionOfDone: form.definitionOfDone },
             },
           })
+          const synced = result.profile && result.profile.synced ? result.profile.synced : []
+          setNotice(synced.length ? '已保存，并在应用管理中新增 ' + synced.map((item) => item.name).join('、') : '已保存。')
           profile.reload()
           if (onSaved) onSaved()
         } catch (err) {
@@ -3738,22 +5139,68 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }
-      return h('div', { style: card }, [
+      const modeLabel = { unified: '统一建设', personalized: '个性化建设' }
+      return h('div', null, [
         h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: T.space.md } }, [
           h('strong', { key: 't', style: { fontSize: T.font.sub } }, '项目画像'),
-          h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, profile.data.code),
+          h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, loaded.code),
           h('span', { key: 'sp', style: { flex: 1 } }),
           h(Btn, { key: 's', tone: 'primary', busy, onClick: save }, '保存'),
         ]),
         error ? h(Notice, { key: 'e', text: error, tone: 'error' }) : null,
-        h('div', { key: 'g', style: { fontSize: T.font.meta, color: C.sub, marginBottom: T.space.md } },
-          '画像用于技能执行时的上下文；应用与约定在生成分析/说明书时被引用。'),
-        field('description', '一句话描述'),
-        field('background', '背景', true),
-        field('ownerOrg', '归属组织'),
-        field('goals', '目标（每行一条）', true),
-        h('div', { key: 'scope', style: { fontSize: T.font.small, color: C.sub } },
-          '系统范围：' + JSON.stringify(profile.data.systemScope || {}) + ' · 企业范围：' + JSON.stringify(profile.data.enterpriseScope || {})),
+        notice ? h(Notice, { key: 'n', text: notice, tone: 'ok', onClose: () => setNotice('') }) : null,
+        group('basic', '基本信息', [
+          h('div', { key: 'ident', style: { display: 'flex', gap: T.space.md, marginBottom: T.space.md, fontSize: T.font.small } }, [
+            h('span', { key: 'n' }, '名称：' + (loaded.name || '—')),
+            h('span', { key: 'c', style: { color: C.sub } }, '编号：' + (loaded.code || '—') + '（名称与编号创建后不可修改）'),
+          ]),
+          h('div', { key: 'workspace', style: { marginBottom: T.space.md, fontSize: T.font.small } }, [
+            h('div', { key: 'l', style: label }, '工作区'),
+            h('code', { key: 'v', style: { display: 'block', padding: '6px 8px', borderRadius: T.radius.box, border: '1px solid ' + C.border, background: C.bg, color: C.text, wordBreak: 'break-all' } },
+              loaded.workspacePath || '未配置，使用默认数据目录'),
+            h('div', { key: 'h', style: { marginTop: 4, fontSize: T.font.meta, color: C.sub } },
+              '需求会话、项目记忆会话、知识库会话与产物文件都落在该目录；目录移动不会自动同步到已有项目。'),
+          ]),
+          h('label', { key: 'type', style: { display: 'block', marginBottom: T.space.md } }, [
+            h('span', { key: 'l', style: label }, '项目类型'),
+            h('select', {
+              key: 'v',
+              value: form ? form.type : 'product',
+              onChange: (e) => setForm((prev) => Object.assign({}, prev, { type: e.target.value })),
+              style: Object.assign({ width: '100%' }, inputCss),
+            }, PROJECT_TYPE_OPTIONS.map(([value, text]) => h('option', { key: value, value }, text))),
+          ]),
+          field('description', '一句话描述'),
+          field('background', '背景', true),
+          field('ownerOrg', '归属组织'),
+          field('goals', '目标（每行一条）', true),
+        ]),
+        group('system', '系统范围', [
+          field('platforms', '平台（多个用逗号分隔）'),
+          field('applications', '应用（多个用逗号分隔）'),
+          field('modules', '模块（多个用逗号分隔）'),
+          field('excluded', '不纳入范围（多个用逗号分隔）'),
+          field('systemNotes', '范围说明', true),
+        ], '新增的平台与应用保存后自动登记到应用管理，并建立对应的产品基线与设计规范目录。'),
+        group('enterprise', '企业范围', [
+          h('label', { key: 'mode', style: { display: 'block', marginBottom: T.space.md } }, [
+            h('span', { key: 'l', style: label }, '建设模式'),
+            h('select', {
+              key: 'v',
+              value: form ? form.mode : 'unified',
+              onChange: (e) => setForm((prev) => Object.assign({}, prev, { mode: e.target.value })),
+              style: Object.assign({ width: '100%' }, inputCss),
+            }, Object.keys(modeLabel).map((key) => h('option', { key, value: key }, modeLabel[key]))),
+          ]),
+          field('total', '企业总数'),
+          field('specialCompanies', '特殊企业（多个用逗号分隔）'),
+          field('provinceCompanies', '省公司（多个用逗号分隔）'),
+          field('enterpriseNotes', '企业范围说明', true),
+        ], '用于方案中的覆盖范围、试点与推广口径。'),
+        group('conventions', '交付约定', [
+          field('branch', '分支约定'),
+          field('definitionOfDone', '完成定义（DoD）', true),
+        ], '创建项目时填写的约定，会话与交付检查会引用这些口径。'),
       ])
     }
 
@@ -3829,47 +5276,386 @@ window.__ModuleLoader__.load({
         : [h('div', { key: 'e', style: { fontSize: 12, color: C.sub } }, '暂无数据')])
     }
 
-    function DocsPanel({ projectId, section }) {
-      const data = useApi(projectId ? '/projects/' + projectId + '/docs' : '')
-      const [preview, setPreview] = useState(null)
+    /**
+     * Product baseline and design spec files for one scope (an application, or
+     * the project-level global scope). Preview always leaves the page: the DSH
+     * sidebar first, then a preview provider, then a download/new tab.
+     */
+    const DOC_SECTION_LABELS = { baseline: '产品基线', design: '设计规范', functions: '功能清单', manual: '操作手册' }
+
+    function DocsPanel({ projectId, applicationId }) {
+      const query = applicationId ? '?applicationId=' + encodeURIComponent(applicationId) : ''
+      const data = useApi(projectId ? '/projects/' + projectId + '/docs' + query : '')
       const [busy, setBusy] = useState('')
       const [notice, setNotice] = useState(null)
-      const info = data.data && data.data.sections ? data.data.sections[section] : null
+      const sections = (data.data && data.data.sections) || {}
       async function open(item) {
         setBusy(item.relPath)
+        const path = '/previews/doc?projectId=' + encodeURIComponent(projectId)
+          + '&path=' + encodeURIComponent(item.relPath)
+          + (applicationId ? '&applicationId=' + encodeURIComponent(applicationId) : '')
+        const opened = openPreview(path)
+        setNotice(opened
+          ? { text: '已在新页面打开：' + item.name, tone: 'ok' }
+          : { text: '无法打开预览：宿主未提供 HTTP 地址或浏览器拦截了新窗口', tone: 'error' })
+        setBusy('')
+      }
+      function pickUpload(kind) {
+        const input = document.createElement('input')
+        input.type = 'file'
+        input.accept = '.md,.markdown,.txt,.html,.htm,.json,.csv,.docx,.xlsx,.png,.jpg,.jpeg,.gif,.webp'
+        input.onchange = async () => {
+          const file = input.files && input.files[0]
+          if (!file) return
+          if (file.size > 50 * 1024 * 1024) { setNotice({ text: '文件超过 50 MB 上限。', tone: 'error' }); return }
+          setBusy('upload-' + kind)
+          try {
+            const bytes = new Uint8Array(await file.arrayBuffer())
+            let binary = ''
+            for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+              binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000))
+            }
+            const body = { section: kind, name: file.name, contentBase64: btoa(binary) }
+            if (applicationId) body.applicationId = applicationId
+            const result = await api('/projects/' + projectId + '/docs/upload', { method: 'POST', body })
+            setNotice({ text: '已上传 ' + result.doc.name + (result.doc.backup ? '，旧版本已备份' : ''), tone: 'ok' })
+            data.reload()
+          } catch (error) {
+            setNotice({ text: error.message, tone: 'error' })
+          } finally {
+            setBusy('')
+          }
+        }
+        input.click()
+      }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
+        notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
+        ['baseline', 'design', 'functions', 'manual'].map((kind) => {
+          const info = sections[kind]
+          const title = DOC_SECTION_LABELS[kind]
+          return h(Section, { key: kind, title: title + '（' + (info ? info.items.length : 0) + '）' }, [
+            h('div', { key: 'bar', style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 } }, [
+              h('div', { key: 'hint', style: { flex: 1, fontSize: 12, color: C.sub } },
+                '文件存放在 ' + (info ? info.folder : title) + '/ 目录；可由技能生成，也可直接上传（≤50 MB，md/txt/html/json/csv/docx/xlsx/png/jpg/jpeg/gif/webp）。'),
+              h(Btn, { key: 'u', small: true, busy: busy === 'upload-' + kind, onClick: () => pickUpload(kind) }, '上传'),
+            ]),
+            !info || !info.items.length
+              ? h('div', { key: 'e', style: { fontSize: 12, color: C.sub } },
+                  applicationId ? '该应用还没有文件；产品基线与设计规范缺失时需求分析回落到全局文档。' : '还没有全局文件。')
+              : info.items.map((item) => h('div', { key: item.relPath, style: Object.assign({}, card, { padding: 10, marginBottom: 8 }) }, [
+                  h('div', { key: 'r', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
+                    h('code', { key: 'p', style: { fontSize: 11, color: C.sub } }, item.relPath),
+                    item.readable === false ? h('span', { key: 'nt', style: { fontSize: 10, color: C.sub, border: '1px solid ' + C.border, borderRadius: 999, padding: '0 6px' } }, ['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(String(item.ext || '').replace('.', '')) ? '图片' : '非文本') : null,
+                    h('span', { key: 'sp', style: { flex: 1 } }),
+                    h('span', { key: 's', style: { fontSize: 11, color: C.sub } }, Math.max(1, Math.round(item.bytes / 1024)) + ' KB · ' + String(item.updatedAt).slice(0, 10)),
+                    h(Btn, { key: 'v', small: true, busy: busy === item.relPath, onClick: () => open(item) }, '预览'),
+                  ]),
+                ])),
+          ])
+        }),
+      ])
+    }
+
+    /** 设置 → 应用管理 · 项目记忆：三类文档的版本、状态与查看/整理入口。 */
+    function MemoryPanel({ projectId }) {
+      const [scope, setScope] = useState('project')
+      const appsData = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
+      const applications = (appsData.data && appsData.data.applications) || []
+      const scopeQuery = scope === 'project' ? '' : '?applicationId=' + encodeURIComponent(scope)
+      const data = useApi(projectId ? '/projects/' + projectId + '/memory' + scopeQuery : '')
+      const [busy, setBusy] = useState('')
+      const [notice, setNotice] = useState(null)
+      const docs = (data.data && data.data.memory) || []
+      const toneOf = (status) => (status === 'active' ? C.ok : status === 'stale' ? C.warn : C.idle)
+      const labelOf = (status) => (status === 'active' ? '当前' : status === 'stale' ? '待更新' : '未生成')
+      async function refreshMemory() {
+        setBusy('refresh')
+        setNotice(null)
         try {
-          const body = await api('/projects/' + projectId + '/docs/content?path=' + encodeURIComponent(item.relPath))
-          setPreview({ item, content: body.content, previewable: body.previewable })
+          const res = await api('/projects/' + projectId + '/memory/refresh', {
+            method: 'POST',
+            body: scope === 'project' ? {} : { applicationId: scope },
+          })
+          await api('/session/project/say', { method: 'POST', body: { projectId, text: res.prompt } })
+          setNotice({ text: '已在项目会话中发起整理；助手生成提案后需在工作台确认，确认后才写入文件。', tone: 'ok' })
+          data.reload()
         } catch (error) {
           setNotice({ text: error.message, tone: 'error' })
         } finally {
           setBusy('')
         }
       }
+      const viewUrl = (kind) => '/previews/memory?projectId=' + encodeURIComponent(projectId)
+        + '&kind=' + encodeURIComponent(kind)
+        + (scope === 'project' ? '' : '&applicationId=' + encodeURIComponent(scope))
+      return h('div', { style: card }, [
+        h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
+          h('strong', { key: 't', style: { fontSize: T.font.sub } }, '项目记忆'),
+          h('select', {
+            key: 'scope', value: scope,
+            onChange: (event) => { setScope(event.target.value); setNotice(null) },
+            style: { padding: '4px 8px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 12 },
+          }, [h('option', { key: 'project', value: 'project' }, '项目级')]
+            .concat(applications.map((app) => h('option', { key: app.id, value: app.id }, '应用 · ' + app.name)))),
+          h('span', { key: 's', style: { flex: 1, fontSize: T.font.meta, color: C.sub } },
+            scope === 'project'
+              ? '项目画像 · 产品基线 · 设计规范，分析时由助手按索引读取'
+              : '应用级产品基线与设计规范；未单独生成时沿用项目级兜底，分析时优先读取'),
+          h(Btn, { key: 'r', small: true, busy: busy === 'refresh', onClick: refreshMemory }, '立即整理'),
+        ]),
+        notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
+        data.error ? h(Notice, { key: 'e', text: data.error, tone: 'error' }) : null,
+        h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 } },
+          docs.map((doc) => h('div', {
+            key: doc.kind,
+            style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', border: '1px solid ' + C.border, borderRadius: T.radius.box },
+          }, [
+            h('span', { key: 'k', style: { width: 76, fontSize: 12, color: C.text } }, doc.label),
+            h(Chip, { key: 'st', tone: toneOf(doc.status) }, labelOf(doc.status)),
+            doc.fallback ? h(Chip, { key: 'fb', tone: C.warn }, '沿用项目级兜底') : null,
+            h('span', { key: 'v', style: { fontSize: 11, color: C.sub } },
+              doc.version ? 'V' + doc.version + (doc.confirmedAt ? ' · ' + String(doc.confirmedAt).slice(0, 10) : '') : '尚未生成'),
+            h('span', { key: 'sp', style: { flex: 1 } }),
+            doc.status !== 'missing' && doc.relPath
+              ? h(Btn, {
+                  key: 'view', small: true,
+                  onClick: () => openPreview(viewUrl(doc.kind)),
+                }, '查看')
+              : null,
+          ]))),
+      ])
+    }
+
+    /** 设置 → 应用管理：应用清单 + 全局条目，右侧切换查看该范围的两类文档。 */
+    function ApplicationsPanel({ projectId }) {
+      const list = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
+      const [selected, setSelected] = useState('global')
+      const [draft, setDraft] = useState({ name: '', type: '', description: '' })
+      const [edit, setEdit] = useState(null)
+      const [busy, setBusy] = useState('')
+      const [notice, setNotice] = useState(null)
+      const canManage = actRole === 'pm' || actRole === 'admin'
+      const applications = (list.data && list.data.applications) || []
+      const typeOptions = (list.data && list.data.types) || []
+      const globalEntry = list.data && list.data.global
+      const current = selected === 'global' ? null : applications.find((item) => item.id === selected) || null
+      const typeLabel = (value) => (typeOptions.find((item) => item.value === value) || {}).label || '未设置类型'
+
+      function selectRow(key) {
+        setSelected(key)
+        const app = applications.find((item) => item.id === key) || null
+        setEdit(app ? { name: app.name, type: app.type || '', description: app.description || '' } : null)
+      }
+
+      async function create() {
+        const clean = String(draft.name || '').trim()
+        if (!clean) { setNotice({ text: '应用名称不能为空。', tone: 'error' }); return }
+        setBusy('create')
+        try {
+          const created = await api('/projects/' + projectId + '/applications', {
+            method: 'POST',
+            body: { name: clean, type: draft.type, description: draft.description },
+          })
+          setDraft({ name: '', type: '', description: '' })
+          setSelected(created.application.id)
+          setEdit({
+            name: created.application.name,
+            type: created.application.type || '',
+            description: created.application.description || '',
+          })
+          setNotice({ text: '已创建应用 ' + created.application.code + '，并初始化产品基线与设计规范目录。', tone: 'ok' })
+          list.reload()
+        } catch (error) {
+          setNotice({ text: error.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      async function saveEdit() {
+        if (!current || !edit) return
+        const clean = String(edit.name || '').trim()
+        if (!clean) { setNotice({ text: '应用名称不能为空。', tone: 'error' }); return }
+        setBusy('save')
+        try {
+          await api('/applications/' + current.id, {
+            method: 'PATCH',
+            body: { name: clean, type: edit.type, description: edit.description },
+          })
+          setNotice({ text: '应用信息已保存。', tone: 'ok' })
+          list.reload()
+        } catch (error) {
+          setNotice({ text: error.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      function summary(entry, kind) {
+        const docs = entry && entry.docs ? entry.docs[kind] : null
+        return docs ? docs.count + ' 个文件' + (docs.lastUpdated ? ' · ' + String(docs.lastUpdated).slice(0, 10) : '') : '—'
+      }
+      const fieldStyle = { width: '100%', padding: '7px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 13 }
+      const rows = [{ key: 'global', title: '全局', sub: '项目级兜底文档', docs: globalEntry && globalEntry.docs }]
+        .concat(applications.map((app) => ({
+          key: app.id,
+          title: app.name,
+          sub: app.code + (app.typeLabel ? ' · ' + app.typeLabel : '') + (app.status === 'disabled' ? ' · 已停用' : ''),
+          docs: app.docs,
+        })))
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
         notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
-        h(Section, { key: 'list', title: (section === 'baseline' ? '产品基线' : '设计规范') + '（' + (info ? info.items.length : 0) + '）' }, [
-          h('div', { key: 'hint', style: { fontSize: 12, color: C.sub, marginBottom: 8 } },
-            '文件存放在项目工作区 ' + (info ? info.folder : '') + '/ 目录；可在需求会话里让 Pmdesk 按技能生成或更新最新版本。'),
-          !info || !info.items.length
-            ? h('div', { key: 'e', style: { fontSize: 12, color: C.sub } }, '还没有文件。把历史文档放到该目录，或在会话里说「更新产品基线」。')
-            : info.items.map((item) => h('div', { key: item.relPath, style: Object.assign({}, card, { padding: 10, marginBottom: 8 }) }, [
-                h('div', { key: 'r', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
-                  h('code', { key: 'p', style: { fontSize: 11, color: C.sub } }, item.relPath),
-                  h('span', { key: 'sp', style: { flex: 1 } }),
-                  h('span', { key: 's', style: { fontSize: 11, color: C.sub } }, Math.max(1, Math.round(item.bytes / 1024)) + ' KB · ' + String(item.updatedAt).slice(0, 10)),
-                  h(Btn, { key: 'v', small: true, busy: busy === item.relPath, onClick: () => open(item) }, item.previewable ? '预览' : '不可预览'),
-                ]),
-              ])),
-        ]),
-        preview
-          ? h(Section, { key: 'pv', title: '预览 · ' + preview.item.relPath }, [
-              h('div', { key: 'c', style: { maxHeight: '52vh', overflow: 'auto', border: '1px solid ' + C.border, borderRadius: T.radius.box, padding: 12, background: C.layer1 } },
-                preview.previewable
-                  ? h('div', { dangerouslySetInnerHTML: { __html: /\.(md|markdown)$/i.test(preview.item.relPath) ? markdownToHtml(preview.content) : preview.content } })
-                  : h('div', { style: { fontSize: 12, color: C.sub } }, '该类型不支持内联预览，请在侧栏或系统程序中打开。')),
+        h(MemoryPanel, { key: 'memory', projectId }),
+        canManage
+          ? h('div', { key: 'new', style: Object.assign({}, card, { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }) }, [
+              h('input', {
+                key: 'name', value: draft.name, placeholder: '新应用名称 *（编号自动分配）',
+                onChange: (event) => setDraft((prev) => ({ ...prev, name: event.target.value })),
+                style: Object.assign({ flex: '1 1 200px' }, fieldStyle),
+              }),
+              h('select', {
+                key: 'type', value: draft.type,
+                onChange: (event) => setDraft((prev) => ({ ...prev, type: event.target.value })),
+                style: Object.assign({ flex: '0 0 150px' }, fieldStyle),
+              }, [h('option', { key: '', value: '' }, '类型（可选）')]
+                .concat(typeOptions.map((item) => h('option', { key: item.value, value: item.value }, item.label)))),
+              h('input', {
+                key: 'desc', value: draft.description, placeholder: '应用说明（可选）',
+                onChange: (event) => setDraft((prev) => ({ ...prev, description: event.target.value })),
+                style: Object.assign({ flex: '1 1 220px' }, fieldStyle),
+              }),
+              h(Btn, { key: 'add', busy: busy === 'create', onClick: create }, '新建应用'),
             ])
           : null,
+        h('div', { key: 'body', style: { display: 'grid', gridTemplateColumns: '260px minmax(0, 1fr)', gap: T.space.md } }, [
+          h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+            rows.map((row) => h('div', {
+              key: row.key,
+              onClick: () => selectRow(row.key),
+              style: Object.assign({}, card, {
+                padding: '10px 12px', cursor: 'pointer',
+                borderColor: selected === row.key ? C.brand : C.border,
+              }),
+            }, [
+              h('div', { key: 't', style: { fontSize: 13, fontWeight: 600, color: C.text } }, row.title),
+              h('div', { key: 's', style: { fontSize: 11, color: C.sub, margin: '2px 0 4px' } }, row.sub),
+              h('div', { key: 'd', style: { fontSize: 11, color: C.sub } }, '基线 ' + summary(row, 'baseline')),
+              h('div', { key: 'g', style: { fontSize: 11, color: C.sub } }, '规范 ' + summary(row, 'design')),
+            ]))),
+          !applications.length && selected !== 'global'
+            ? h(Empty, { key: 'e', text: '还没有应用。登记应用后，需求可关联应用专属的产品基线与设计规范。' })
+            : h('div', { key: 'docs', style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
+                current
+                  ? h('div', { key: 'info', style: Object.assign({}, card) }, [
+                      h('div', { key: 'head', style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } }, [
+                        h('strong', { key: 'n', style: { fontSize: T.font.sub } }, current.name),
+                        h('span', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, current.code),
+                        h(Chip, { key: 't', tone: C.idle }, typeLabel(current.type)),
+                      ]),
+                      h('div', { key: 'd', style: { fontSize: 12, color: C.sub, marginTop: 6, whiteSpace: 'pre-wrap' } },
+                        current.description || '暂无应用说明。'),
+                      canManage && edit
+                        ? h('div', { key: 'edit', style: { display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 150px', gap: 8, marginTop: 12 } }, [
+                            h('input', {
+                              key: 'en', value: edit.name, placeholder: '应用名称 *',
+                              onChange: (event) => setEdit((prev) => ({ ...prev, name: event.target.value })),
+                              style: fieldStyle,
+                            }),
+                            h('select', {
+                              key: 'et', value: edit.type,
+                              onChange: (event) => setEdit((prev) => ({ ...prev, type: event.target.value })),
+                              style: fieldStyle,
+                            }, [h('option', { key: '', value: '' }, '未设置类型')]
+                              .concat(typeOptions.map((item) => h('option', { key: item.value, value: item.value }, item.label)))),
+                            h('textarea', {
+                              key: 'ed', rows: 2, value: edit.description, placeholder: '应用说明',
+                              onChange: (event) => setEdit((prev) => ({ ...prev, description: event.target.value })),
+                              style: Object.assign({ gridColumn: '1 / -1', resize: 'vertical' }, fieldStyle),
+                            }),
+                            h('div', { key: 'ea', style: { gridColumn: '1 / -1', display: 'flex', justifyContent: 'flex-end' } },
+                              h(Btn, { small: true, tone: 'primary', busy: busy === 'save', onClick: saveEdit }, '保存应用信息')),
+                          ])
+                        : null,
+                    ])
+                  : h('div', { key: 'who', style: { fontSize: 12, color: C.sub } },
+                      '全局文档：应用没有专属文档时回落到这里。'),
+                h(DocsPanel, { key: 'panel', projectId, applicationId: current ? current.id : null }),
+              ]),
+        ]),
+      ])
+    }
+
+    function VersionPanel() {
+      const data = useApi('/version')
+      if (!data.data) return data.error ? h(Notice, { text: data.error, tone: 'error' }) : h(Spinner)
+      const info = data.data
+      const statusLabel = { linked: '已链接本地源码', different: '已安装（与源码目录不同）', missing: '未在 DSH 中安装' }
+      const statusTone = { linked: C.ok, different: C.warn, missing: C.err }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
+        h('div', { key: 'head', style: card }, [
+          h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
+            h('strong', { key: 't', style: { fontSize: T.font.sub } }, '版本与更新'),
+            h('span', { key: 'sp', style: { flex: 1 } }),
+            h(Btn, { key: 'r', small: true, onClick: () => data.reload() }, '重新检查'),
+          ]),
+          h('div', { key: 'hint', style: { fontSize: T.font.meta, color: C.sub, margin: '6px 0 12px' } },
+            '只读检查：更新插件请在本机源码目录拉取新版本后重启 DSH；工作台不会自行下载或覆盖文件。'),
+          info.pendingRestart
+            ? h(Notice, { key: 'p', text: '检测到插件文件已在启动后被修改，请重启 DSH 使新版本生效。', tone: 'warn' })
+            : h('div', { key: 'ok', style: { fontSize: T.font.meta, color: C.ok, marginBottom: 8 } }, '当前运行版本与磁盘文件一致。'),
+          h('div', { key: 'kv', style: { display: 'grid', gridTemplateColumns: '120px 1fr', gap: '4px 12px', fontSize: T.font.small } }, [
+            h('span', { key: 'a', style: { color: C.sub } }, '进程启动'),
+            h('span', { key: 'b' }, fmt(info.startedAt)),
+            h('span', { key: 'c', style: { color: C.sub } }, 'Node'),
+            h('span', { key: 'd' }, info.node + ' · ' + info.platform),
+            h('span', { key: 'e', style: { color: C.sub } }, '数据目录'),
+            h('code', { key: 'f', style: { fontSize: T.font.meta, wordBreak: 'break-all' } }, info.dataDir),
+            h('span', { key: 'g', style: { color: C.sub } }, '源码目录'),
+            h('code', { key: 'h2', style: { fontSize: T.font.meta, wordBreak: 'break-all' } }, info.sourceRoot || '—'),
+          ]),
+        ]),
+        h('div', { key: 'bundles', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) },
+          h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
+            h('thead', { key: 'h' }, h('tr', null, ['插件包', '版本', '入口更新时间', 'DSH 安装状态', '安装路径'].map((text) =>
+              h('th', { key: text, style: { textAlign: 'left', fontWeight: 500, fontSize: T.font.meta, color: C.sub, padding: '10px', borderBottom: '1px solid ' + C.border } }, text)))),
+            h('tbody', { key: 'b' }, (info.bundles || []).map((bundle) =>
+              h('tr', { key: bundle.name }, [
+                h('td', { key: 'n', style: { padding: '10px', fontSize: T.font.small } }, [
+                  h('div', { key: 'a', style: { fontWeight: 500 } }, bundle.name),
+                  h('div', { key: 'b', style: { fontSize: T.font.meta, color: C.sub } }, bundle.packageName || ''),
+                ]),
+                h('td', { key: 'v', style: { padding: '10px', fontSize: T.font.small } }, bundle.version || '—'),
+                h('td', { key: 'm', style: { padding: '10px', fontSize: T.font.meta, color: C.sub } }, bundle.mtime ? fmt(bundle.mtime) : '—'),
+                h('td', { key: 's', style: { padding: '10px' } }, h(Chip, { tone: statusTone[bundle.installedStatus] || C.idle }, statusLabel[bundle.installedStatus] || bundle.installedStatus)),
+                h('td', { key: 'p', style: { padding: '10px', fontSize: T.font.meta, color: C.sub, wordBreak: 'break-all' } }, bundle.installedPath || '—'),
+              ]))),
+          ])),
+      ])
+    }
+
+    const ABOUT_TABS = [
+      { key: 'version', label: '版本与更新' },
+      { key: 'outputs', label: '输出策略' },
+      { key: 'statuses', label: '状态字典' },
+      { key: 'danger', label: '危险操作' },
+    ]
+
+    function AboutPanel({ projectId, onSaved }) {
+      const [tab, setTab] = useState('version')
+      const panel = tab === 'version'
+        ? h(VersionPanel, { key: 'v' })
+        : h(SettingsValuesPanel, { key: tab, projectId, section: tab, onSaved })
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
+        h('div', { key: 'about', style: card }, [
+          h('div', { key: 't', style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } }, [
+            h('strong', { key: 'n', style: { fontSize: T.font.sub } }, '关于 PmDesk'),
+            h('span', { key: 'd', style: { fontSize: T.font.meta, color: C.sub } }, '需求、迭代与产物的项目支持工作台'),
+          ]),
+          h('div', { key: 'h', style: { fontSize: T.font.meta, color: C.sub, marginTop: 6, lineHeight: 1.6 } },
+            '运行版本、输出策略、状态字典和危险操作集中在这里。危险操作需要在本页输入「确认」才会写入。'),
+        ]),
+        h(SegmentedTabs, { key: 'tabs', items: ABOUT_TABS, value: tab, onChange: setTab }),
+        panel,
       ])
     }
 
@@ -3878,23 +5664,20 @@ window.__ModuleLoader__.load({
       const tabs = [
         { key: 'project', label: '项目信息' },
         { key: 'people', label: '人员与角色' },
-        { key: 'statuses', label: '状态字典' },
-        { key: 'baseline', label: '产品基线' },
-        { key: 'design', label: '设计规范' },
+        { key: 'apps', label: '应用管理' },
         { key: 'skills', label: '技能管理' },
         { key: 'model', label: '模型与凭据' },
         { key: 'audit', label: '审计' },
-        { key: 'outputs', label: '输出策略' },
-        { key: 'danger', label: '危险操作' },
+        { key: 'about', label: '关于 PmDesk' },
       ]
       const panel = tab === 'project'
         ? h(ProjectInfoPanel, { key: 'p', projectId, onSaved: onRefresh })
-        : tab === 'baseline'
-          ? h(DocsPanel, { key: 'bl', projectId, section: 'baseline' })
-          : tab === 'design'
-            ? h(DocsPanel, { key: 'dg', projectId, section: 'design' })
+        : tab === 'apps'
+          ? h(ApplicationsPanel, { key: 'apps', projectId })
         : tab === 'skills'
           ? h(SkillsPanel, { key: 's', projectId })
+          : tab === 'about'
+            ? h(AboutPanel, { key: 'about', projectId, onSaved: onRefresh })
           : tab === 'people'
             ? h(UsersPanel, { key: 'u' })
             : tab === 'audit'
@@ -3912,6 +5695,7 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(null)
       const [busy, setBusy] = useState('')
       const [notice, setNotice] = useState(null)
+      const [confirmText, setConfirmText] = useState('')
       const values = draft || (data.data && data.data.values) || {}
       function set(key, value) {
         setDraft(Object.assign({}, values, { [key]: value }))
@@ -3920,13 +5704,16 @@ window.__ModuleLoader__.load({
         setBusy('save')
         setNotice(null)
         try {
-          let confirm
-        if (section === 'danger') {
-          confirm = window.prompt('危险操作需要二次确认，请输入「确认」后继续', '')
-          if (confirm !== '确认') return
-        }
-        await api('/settings/' + scope, { method: 'PUT', body: { values, confirm } })
+          if (section === 'danger' && confirmText.trim() !== '确认') {
+            setNotice({ text: '危险操作需要先在下方输入「确认」再保存', tone: 'warn' })
+            return
+          }
+          await api('/settings/' + scope, {
+            method: 'PUT',
+            body: { values, confirm: section === 'danger' ? confirmText.trim() : undefined },
+          })
           setDraft(null)
+          setConfirmText('')
           setNotice({ text: '已保存', tone: 'ok' })
           if (onSaved) onSaved()
           data.reload()
@@ -3977,9 +5764,19 @@ window.__ModuleLoader__.load({
             ])
           })
           : h(Empty, { key: 'e', text: '这个分区还没有可配置项' })),
+        section === 'danger'
+          ? h('div', { key: 'confirm', style: Object.assign({}, card, { display: 'flex', flexDirection: 'column', gap: 6 }) }, [
+              h('div', { key: 'l', style: { fontSize: T.font.small, color: C.warn } }, '危险操作：保存前请在下方输入「确认」，写入后会记入审计。'),
+              h('input', {
+                key: 'i', value: confirmText, placeholder: '输入「确认」',
+                onChange: (event) => setConfirmText(event.target.value),
+                style: Object.assign({ maxWidth: 220 }, inputCss),
+              }),
+            ])
+          : null,
         h('div', { key: 'actions', style: { display: 'flex', gap: 8 } }, [
-          h(Btn, { key: 's', primary: true, busy: busy === 'save', onClick: save }, '保存设置'),
-          h(Btn, { key: 'r', onClick: () => { setDraft(null); data.reload() } }, '重新读取'),
+          h(Btn, { key: 's', primary: true, busy: busy === 'save', disabled: section === 'danger' && confirmText.trim() !== '确认', onClick: save }, '保存设置'),
+          h(Btn, { key: 'r', onClick: () => { setDraft(null); setConfirmText(''); data.reload() } }, '重新读取'),
         ]),
         h('div', { key: 'hint', style: { fontSize: T.font.small, color: C.sub } }, '作用域：' + (projectId ? '项目 ' + projectId + '（未设置时回落到全局）' : '全局')),
       ])
@@ -4076,23 +5873,30 @@ window.__ModuleLoader__.load({
     }
 
     // Pool page: browsing only, creation happens in a modal.
+    const POOL_PAGE = 20
+
     function PoolPage({ projectId, onManage, onDetail }) {
-      const reqs = useApi(projectId ? '/projects/' + projectId + '/requirements?limit=200' : '')
-      const iterations = useApi(projectId ? '/projects/' + projectId + '/iterations' : '')
+      const [draftKeyword, setDraftKeyword] = useState('')
       const [keyword, setKeyword] = useState('')
       const [status, setStatus] = useState('')
-      const [iterationId, setIterationId] = useState('')
+      const [app, setApp] = useState('')
+      const [ownerId, setOwnerId] = useState('')
       const [creating, setCreating] = useState(false)
       const [draft, setDraft] = useState({ title: '', sourceText: '' })
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState('')
       const [poolPage, setPoolPage] = useState(1)
-      const all = reqs.data ? reqs.data.requirements || [] : []
-      const iterationOptions = iterations.data ? iterations.data.iterations || [] : []
-      const rows = all.filter((item) =>
-        (!keyword || item.title.includes(keyword) || (item.code || '').toUpperCase().includes(keyword.toUpperCase())) &&
-        (!status || item.status === status) &&
-        (!iterationId || item.iterationId === iterationId))
+      const query = '?limit=200' +
+        (keyword ? '&keyword=' + encodeURIComponent(keyword) : '') +
+        (status ? '&status=' + encodeURIComponent(status) : '') +
+        (app ? '&app=' + encodeURIComponent(app) : '') +
+        (ownerId ? '&ownerId=' + encodeURIComponent(ownerId) : '')
+      const reqs = useApi(projectId ? '/projects/' + projectId + '/requirements' + query : '')
+      const usersApi = useApi(projectId ? '/users' : '')
+      const rows = reqs.data ? reqs.data.requirements || [] : []
+      const appOptions = reqs.data ? reqs.data.apps || [] : []
+      const userOptions = usersApi.data ? usersApi.data.users || [] : []
+      useEffect(() => { setPoolPage(1) }, [keyword, status, app, ownerId])
 
       async function create() {
         if (!draft.title.trim()) { setNotice({ text: '标题不能为空', tone: 'error' }); return }
@@ -4110,27 +5914,72 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const th = { textAlign: 'left', fontWeight: 500, fontSize: T.font.meta, color: C.sub, padding: '0 10px', height: 36, borderBottom: '1px solid ' + C.border, whiteSpace: 'nowrap' }
+      const td = { fontSize: T.font.small, padding: '10px', borderBottom: '1px solid ' + C.border, verticalAlign: 'top' }
+      const muted = { fontSize: T.font.meta, color: C.sub }
+      const pill = (tone, text, key, title) => h('span', {
+        key,
+        title,
+        style: { fontSize: T.font.meta, lineHeight: '18px', padding: '1px 7px', borderRadius: T.radius.pill, background: tone + '16', color: tone, whiteSpace: 'nowrap' },
+      }, text)
+
+      function appCell(item) {
+        const list = item.involvedApps || []
+        if (!list.length) return h('span', { style: muted }, '—')
+        const shown = list.slice(0, 2)
+        const rest = list.length - shown.length
+        return h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
+          shown.map((entry, index) => pill(entry.external ? C.warn : C.brand, entry.name, 'a' + index, entry.external ? '外部应用' : entry.name))
+            .concat(rest > 0 ? [pill(C.sub, '+' + rest, 'more', list.map((entry) => entry.name).join('、'))] : []))
+      }
+
       function row(item) {
-        return h('div', { key: item.id, style: Object.assign({}, card, { padding: '10px 12px' }) }, [
-          h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } }, [
-            h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub, minWidth: 118 } }, item.code || '待澄清'),
-            h(Chip, { key: 's', tone: statusTone(item.status) }, item.status),
-            h('span', { key: 't', style: { flex: 1, minWidth: 200, fontSize: T.font.body } }, item.title),
-            h('span', { key: 'p', style: { fontSize: T.font.meta, color: C.sub } }, item.priority ? item.priority.grade || '' : ''),
-            h('span', { key: 'i', style: { fontSize: T.font.meta, color: C.sub } }, item.iterationName || '未排期'),
-            h(Btn, { key: 'm', small: true, onClick: () => onManage(item.id) }, '需求管理'),
-            h(Btn, { key: 'd', small: true, onClick: () => onDetail(item.id) }, '详情'),
-          ]),
+        return h('tr', { key: item.id }, [
+          h('td', { key: 'c', style: td }, h('code', { style: { fontSize: T.font.meta, color: C.sub } }, item.code || '待编号')),
+          h('td', { key: 't', style: Object.assign({}, td, { minWidth: 200 }) }, h('div', { style: { fontWeight: 500 } }, item.title)),
+          h('td', { key: 's', style: td }, h(Chip, { tone: statusTone(item.status) }, item.status)),
+          h('td', { key: 'o', style: td }, item.ownerName || h('span', { style: muted }, '未指定')),
+          h('td', { key: 'p', style: td }, item.productManager || h('span', { style: muted }, '未填写')),
+          h('td', { key: 'a', style: td }, appCell(item)),
+          h('td', { key: 'g', style: td }, item.priority && item.priority.grade ? pill(C.brand, item.priority.grade, 'g') : h('span', { style: muted }, '—')),
+          h('td', { key: 'm', style: td }, item.milestone && item.milestone.state !== 'none'
+            ? h('div', null, [
+                h('div', { key: 'l', style: { color: item.milestone.state === 'overdue' ? C.err : C.text } }, item.milestone.label),
+                item.milestone.at ? h('div', { key: 'd', style: muted }, String(item.milestone.at).slice(0, 10)) : null,
+              ])
+            : h('span', { style: muted }, '—')),
+          h('td', { key: 'u', style: td }, item.openSuggestions > 0
+            ? pill(C.warn, item.openSuggestions + ' 条', 'u')
+            : h('span', { style: muted }, '—')),
+          h('td', { key: 'up', style: Object.assign({}, td, muted) }, item.updatedAt ? String(fmt(item.updatedAt)) : '—'),
+          h('td', { key: 'x', style: td }, h('div', { style: { display: 'flex', gap: 6 } }, [
+            h(Btn, { key: 'd', small: true, onClick: () => onDetail(item.id) }, '查看详情'),
+            h(Btn, { key: 'm', small: true, onClick: () => onManage(item.id) }, '工作台'),
+          ])),
         ])
       }
 
+      const head = ['编号', '需求标题', '状态', '负责人', '产品经理', '涉及应用', '优先级', '最近里程碑', '未闭环建议', '更新时间', '操作']
+
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
         h('div', { key: 'bar', style: { display: 'flex', alignItems: 'center', gap: T.space.sm, flexWrap: 'wrap' } }, [
-          h('input', { key: 'k', placeholder: '搜索标题/编号', value: keyword, onChange: (e) => setKeyword(e.target.value), style: Object.assign({ width: 220 }, inputCss) }),
+          h('input', {
+            key: 'k',
+            placeholder: '搜索标题或编号，回车查询',
+            value: draftKeyword,
+            onChange: (e) => setDraftKeyword(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') setKeyword(draftKeyword.trim()) },
+            style: Object.assign({ width: 240 }, inputCss),
+          }),
+          h(Btn, { key: 'q', small: true, onClick: () => setKeyword(draftKeyword.trim()) }, '搜索'),
           h('select', { key: 's', value: status, onChange: (e) => setStatus(e.target.value), style: inputCss },
             [''].concat(STATUS_NAMES).map((name) => h('option', { key: name || 'all', value: name }, name || '全部状态'))),
-          h('select', { key: 'i', value: iterationId, onChange: (e) => setIterationId(e.target.value), style: inputCss },
-            [h('option', { key: 'all', value: '' }, '全部迭代')].concat(iterationOptions.map((it) => h('option', { key: it.id, value: it.id }, it.name)))),
+          h('select', { key: 'a', value: app, onChange: (e) => setApp(e.target.value), style: inputCss },
+            [h('option', { key: 'all', value: '' }, '全部应用')].concat(appOptions.map((entry) =>
+              h('option', { key: entry.id, value: entry.name }, entry.name)))),
+          h('select', { key: 'o', value: ownerId, onChange: (e) => setOwnerId(e.target.value), style: inputCss },
+            [h('option', { key: 'all', value: '' }, '全部负责人')].concat(userOptions.map((user) =>
+              h('option', { key: user.id, value: user.id }, user.name)))),
           h('span', { key: 'sp', style: { flex: 1 } }),
           h(Btn, { key: 'n', tone: 'primary', onClick: () => { setNotice(null); setCreating(true) } }, '新增需求'),
         ]),
@@ -4138,8 +5987,17 @@ window.__ModuleLoader__.load({
         reqs.error ? h(Notice, { key: 'e', text: reqs.error, tone: 'error' }) : null,
         !reqs.data ? h(Spinner, { key: 'l' }) : rows.length === 0
           ? h(Empty, { key: 'e', text: '没有匹配的需求' })
-          : h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: T.space.sm } },
-              slicePage(rows, poolPage).map(row).concat([h(Pager, { key: 'pg', page: poolPage, total: rows.length, onChange: setPoolPage })])),
+          : h('div', { key: 'table' }, [
+              h('div', { key: 'wrap', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) },
+                h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
+                  h('thead', { key: 'h' }, h('tr', null, head.map((text) => h('th', { key: text, style: th }, text)))),
+                  h('tbody', { key: 'b' }, slicePage(rows, poolPage, POOL_PAGE).map(row)),
+                ])),
+              h('div', { key: 'pg', style: { display: 'flex', alignItems: 'center', gap: 8, padding: '4px 2px' } }, [
+                h('span', { key: 'n', style: { fontSize: T.font.meta, color: C.sub } }, '共 ' + rows.length + ' 条'),
+                h(Pager, { key: 'p', page: poolPage, total: rows.length, size: POOL_PAGE, onChange: setPoolPage }),
+              ]),
+            ]),
         creating
           ? h(Modal, {
               key: 'modal',
@@ -4166,155 +6024,567 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    // Read-only dossier: everything the requirement accumulated, one page.
+    // Requirement detail: what the requirement accumulated, with click-to-edit fields.
     function DossierPage({ requirementId, onBack, onManage }) {
       const data = useApi(requirementId ? '/requirements/' + requirementId + '/dossier' : '')
-      const [preview, setPreview] = useState(null)
+      const usersApi = useApi(requirementId ? '/users' : '')
+      const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState('')
-      async function openPreview(url, label) {
-        setBusy('preview')
-        try {
-          const response = await fetch(API + url, { credentials: 'include', cache: 'no-store', headers: { 'x-pmdesk-role': actRole } })
-          if (!response.ok) throw new Error('预览失败：' + response.status)
-          setPreview({ label, html: await response.text() })
-        } catch (error) {
-          setPreview({ label, html: '<p>' + error.message + '</p>' })
-        } finally {
-          setBusy('')
-        }
-      }
+      const [cardBusy, setCardBusy] = useState('')
+      const [cardErrors, setCardErrors] = useState({})
+      const [contentOpen, setContentOpen] = useState(false)
+      const [contentOverflow, setContentOverflow] = useState(false)
+      const contentRef = useRef(null)
+      useEffect(() => {
+        if (contentOpen || !contentRef.current) return
+        setContentOverflow(contentRef.current.scrollHeight > 500)
+      }, [data.data, contentOpen])
       if (data.error) return h('div', { style: { padding: 16 } }, h(Notice, { text: data.error, tone: 'error' }))
       if (!data.data) return h('div', { style: { padding: 16, color: C.sub } }, '加载中…')
       const d = data.data
       const r = d.requirement
-      const clar = d.clarification || {}
       const requester = d.requester || {}
       const analysis = d.analysis ? d.analysis.analysis || {} : null
-      const kv = (rows) => h('div', { style: { display: 'grid', gridTemplateColumns: '120px 1fr', gap: '6px 12px', fontSize: T.font.body } },
-        rows.filter((row) => row[1] != null && row[1] !== '').map((row, index) => [
-          h('span', { key: 'k' + index, style: { color: C.sub, fontSize: T.font.small } }, row[0]),
-          h('span', { key: 'v' + index }, String(row[1])),
-        ]))
-      const functions = analysis && Array.isArray(analysis.functions) ? analysis.functions : []
-      const rules = analysis && Array.isArray(analysis.rules) ? analysis.rules : []
-      const prototypes = d.prototypes || []
-      const pages = prototypes.length ? prototypes[0].pages || [] : []
-      return h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: T.space.lg, alignItems: 'start' } }, [
-        h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: T.space.sm, flexWrap: 'wrap', gridColumn: '1 / -1' } }, [
+      const users = (usersApi.data && usersApi.data.users) || []
+      const userOptions = users.map((item) => ({ value: item.id, label: item.name + (item.title ? ' · ' + item.title : '') }))
+      const userName = (id) => {
+        const found = users.find((item) => item.id === id)
+        return found ? found.name : ''
+      }
+      const canEdit = actRole === 'pm' || actRole === 'admin'
+      const baseUpdatedAt = d.basic.updatedAt
+      async function reloadDossier() {
+        if (data.reload) data.reload()
+      }
+      async function saveBasic(patch) {
+        await api('/requirements/' + requirementId, { method: 'PATCH', body: Object.assign({ baseUpdatedAt }, patch) })
+        await reloadDossier()
+      }
+      async function saveSubmit(patch) {
+        await api('/requirements/' + requirementId + '/submit-info', { method: 'POST', body: Object.assign({ baseUpdatedAt }, patch) })
+        await reloadDossier()
+      }
+      async function saveRoles(key, value) {
+        const roles = Object.assign({}, d.roles || {}, { [key]: value || null })
+        await api('/requirements/' + requirementId + '/roles', { method: 'POST', body: { roles, baseUpdatedAt } })
+        await reloadDossier()
+      }
+      async function saveMilestone(key, value) {
+        await api('/requirements/' + requirementId + '/milestones', { method: 'PATCH', body: { [key]: value, baseUpdatedAt } })
+        await reloadDossier()
+      }
+      async function runCard(key, task) {
+        setCardBusy(key)
+        setCardErrors((prev) => Object.assign({}, prev, { [key]: '' }))
+        try {
+          await task()
+          await reloadDossier()
+        } catch (error) {
+          setCardErrors((prev) => Object.assign({}, prev, { [key]: error.message }))
+        } finally {
+          setCardBusy('')
+        }
+      }
+      function advance(to, label) {
+        return runCard('advance', async () => {
+          await api('/requirements/' + requirementId + '/actions', {
+            method: 'POST',
+            body: { action: 'advance_status', summary: '推进到 ' + label, payload: { to } },
+          })
+        })
+      }
+      function confirmPool() {
+        return runCard('confirm', async () => {
+          await api('/requirements/' + requirementId + '/actions', {
+            method: 'POST',
+            body: { action: 'confirm_requirement', summary: '确认入池并分配编号', payload: {} },
+          })
+        })
+      }
+      // Stage generation lives in the bound session: page buttons only hand the
+      // task to the agent, which must load the stage skill and submit a proposal.
+      function askSession(key, text) {
+        return runCard(key, async () => {
+          await api('/session/say', { method: 'POST', body: { requirementId, text } })
+          if (onManage) onManage()
+        })
+      }
+      function generateFlowchart() {
+        return askSession('flowchart',
+          '请使用已绑定的流程图技能（prd-visuals 或 archify），按当前分析版本生成流程图，并提交 generate_flowchart 提案，等我确认。')
+      }
+      function generateSpec() {
+        return askSession('spec',
+          '请使用需求文档技能组装需求规格说明书，提交 generate_spec 提案，等我确认。')
+      }
+      function generateIterationSpec() {
+        return runCard('iteration', async () => {
+          await api('/projects/' + (d.project && d.project.id ? d.project.id : r.project_id) + '/iterations/' + d.iteration.id + '/spec', {
+            method: 'POST',
+            body: {},
+          })
+        })
+      }
+
+      const priorities = d.basic.priority || {}
+      const flow = (d.flowcharts || [])[0] || null
+      const prototype = (d.prototypes || [])[0] || null
+      const pages = prototype ? prototype.pages || [] : []
+      const spec = (d.specs || [])[0] || null
+      const iteration = d.iteration || null
+      const iterationSpec = iteration ? iteration.spec : null
+      const flowSteps = (analysis && Array.isArray(analysis.flows) ? analysis.flows : [])
+        .map((step) => (typeof step === 'string' ? { name: step } : { name: step.name || step.title || '' }))
+        .filter((step) => step.name)
+      const transitions = d.transitions || []
+      const milestones = d.milestones || {}
+      const milestoneFields = milestones.fields || []
+      const events = d.events || []
+      const cardStyle = Object.assign({}, card, { padding: 14, minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' })
+      const clarAnswers = (d.clarification && d.clarification.answers) || {}
+      const clarifyValue = (key) => {
+        const found = clarAnswers[key]
+        if (!found) return ''
+        return typeof found === 'string' ? found : String(found.value || '')
+      }
+      const detailGoal = clarifyValue('goal')
+      const detailScope = clarifyValue('scope')
+      const descriptionValue = r.description
+        || (analysis && analysis.description)
+        || detailGoal
+        || detailScope
+        || ''
+      const detailDesigns = analysis && Array.isArray(analysis.applicationDesigns) ? analysis.applicationDesigns : []
+      const detailRuleRows = []
+      const detailSupportRows = []
+      const scopeOfItem = (appName, item) => [appName, analysisItemModule(item)].filter(Boolean).join(' · ')
+      const collectRows = (rows, appName, items) => (Array.isArray(items) ? items : []).forEach((item) => {
+        const name = analysisItemName(item)
+        if (name) rows.push({ scope: scopeOfItem(appName, item), name })
+      })
+      detailDesigns.forEach((design) => {
+        collectRows(detailRuleRows, design.name, design.rules)
+        collectRows(detailSupportRows, design.name, design.supportFunctions)
+      })
+      collectRows(detailRuleRows, '公共规则', analysis && analysis.rules)
+      collectRows(detailSupportRows, '公共支撑', analysis && analysis.supportFunctions)
+      const groupLabel = (key, text) => h('div', {
+        key: 'g-' + key,
+        style: { fontSize: T.font.meta, fontWeight: 600, color: C.sub, margin: T.space.md + 'px 0 ' + T.space.xs + 'px' },
+      }, text)
+      const info = (key, title, value) => h('div', { key, style: { minWidth: 0 } }, [
+        h('div', { key: 'l', style: { fontSize: T.font.meta, color: C.sub } }, title),
+        h('div', { key: 'v', style: { fontSize: T.font.small, lineHeight: 1.6, marginTop: 2, minWidth: 0 } },
+          value == null || value === '' ? '未填写' : value),
+      ])
+      const stateLabel = (value, stale) => {
+        if (!value) return ['未生成', C.idle]
+        const known = {
+          draft: ['草稿', C.warn],
+          published: ['已发布', C.ok],
+          confirmed: ['已确认', C.ok],
+          rendered: ['已生成', C.ok],
+          open: ['进行中', C.warn],
+        }[value] || [value, C.idle]
+        return [known[0] + (stale ? ' · 已过期' : ''), stale ? C.warn : known[1]]
+      }
+      function docCard(props) {
+        const status = props.status || ['未生成', C.idle]
+        const preview = props.preview
+        const generate = props.generate
+        return h('div', { key: props.key, style: Object.assign({}, cardStyle, { display: 'flex', flexDirection: 'column', gap: T.space.sm }) }, [
+          h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, [
+            h('strong', { key: 't', style: { fontSize: T.font.body } }, props.title),
+            h(Chip, { key: 's', tone: status[1] }, status[0]),
+            h('span', { key: 'sp', style: { flex: 1 } }),
+            props.meta ? h('span', { key: 'm', style: { fontSize: T.font.meta, color: C.sub } }, props.meta) : null,
+          ]),
+          h('div', { key: 'b', style: { fontSize: T.font.small, color: C.sub, lineHeight: 1.6 } }, props.body || ''),
+          props.hint ? h('div', { key: 'hint', style: { fontSize: T.font.meta, color: C.sub, lineHeight: 1.5 } }, props.hint) : null,
+          cardErrors[props.key] ? h('div', { key: 'err', style: { fontSize: T.font.meta, color: C.err, lineHeight: 1.5 } }, cardErrors[props.key]) : null,
+          preview || generate || (props.actions || []).length
+            ? h('div', { key: 'a', style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 'auto' } }, [
+                preview ? h(Btn, { key: 'p', small: true, tone: 'primary', busy: busy === 'preview', onClick: preview.onClick }, preview.label || '预览') : null,
+                ...(props.actions || []).map((action, index) => h(Btn, {
+                  key: 'x' + index, small: true, busy: action.busy, disabled: action.disabled,
+                  title: action.title || '', onClick: action.onClick,
+                }, action.label)),
+                generate
+                  ? h(Btn, {
+                      key: 'g',
+                      small: true,
+                      tone: preview ? undefined : 'primary',
+                      busy: cardBusy === props.key,
+                      disabled: Boolean(generate.disabled || cardBusy),
+                      title: generate.hint || '',
+                      onClick: generate.onClick,
+                    }, generate.label || '生成')
+                  : null,
+              ].filter(Boolean))
+            : null,
+        ])
+      }
+
+      const flowStatus = flow ? ['已生成', C.ok] : ['未生成', C.idle]
+      const protoStatus = stateLabel(prototype && prototype.status)
+      const specStatus = stateLabel(spec && spec.status)
+      const iterStatus = stateLabel(iterationSpec && iterationSpec.status, iterationSpec && iterationSpec.stale)
+      const flowDisabled = !canEdit || !flowSteps.length || !['需求分析中', '需求评审中'].includes(r.status)
+      const flowHint = !analysis
+        ? '先在工作台生成分析版本。'
+        : !flowSteps.length
+          ? '分析里还没有业务流程步骤，无法生成流程图。'
+          : !['需求分析中', '需求评审中'].includes(r.status)
+            ? '仅在需求分析中或需求评审中可以生成流程图。'
+            : !canEdit ? '当前角色只可查看。' : ''
+      const specDisabled = !canEdit || !analysis || !prototype || prototype.status !== 'confirmed' || r.status !== '需求分析中'
+      const specHint = !analysis
+        ? '先生成分析版本。'
+        : !prototype || prototype.status !== 'confirmed'
+          ? '需先确认原型，才能组装说明书。'
+          : r.status !== '需求分析中'
+            ? '仅在需求分析中可以组装说明书。'
+            : !canEdit ? '当前角色只可查看。' : ''
+
+      const blocked = transitions.filter((item) => !item.allowed && (item.issues || []).length)
+      const overdue = milestones.overdue || []
+      const allowed = transitions.find((item) => item.allowed)
+      let nextTitle = '当前阶段已完成'
+      let nextBody = '没有可以继续推进的状态，按需发起变更或等待排期。'
+      let nextAction = null
+      if (r.status === '需求调研中') {
+        nextTitle = '确认入池并分配编号'
+        nextBody = (d.gapLabels || []).length ? '先补齐澄清缺口：' + d.gapLabels.join('、') : '澄清清单已齐全，可以确认入池。'
+        nextAction = canEdit
+          ? h(ConfirmPoolButton, { key: 'confirm', busy: cardBusy === 'confirm', onConfirm: confirmPool })
+          : null
+      } else if (blocked.length) {
+        nextTitle = '先处理门禁'
+        nextBody = blocked[0].issues.join('；')
+        nextAction = onManage ? h(Btn, { key: 'go', small: true, onClick: onManage }, '进入工作台处理') : null
+      } else if (overdue.length) {
+        nextTitle = '里程碑逾期'
+        nextBody = overdue[0].label + ' 计划 ' + overdue[0].plan + '，尚未回填实际日期。'
+        nextAction = onManage ? h(Btn, { key: 'go', small: true, onClick: onManage }, '进入工作台处理') : null
+      } else if (allowed) {
+        nextTitle = '可以推进到「' + allowed.label + '」'
+        nextBody = '门禁已通过；推进后会记录里程碑与事件。'
+        nextAction = canEdit
+          ? h(Btn, { key: 'go', small: true, tone: 'primary', busy: cardBusy === 'advance', onClick: () => advance(allowed.to, allowed.label) }, '推进')
+          : null
+      }
+
+      return h('div', {
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: T.space.lg,
+          minWidth: 0,
+          color: C.text,
+          fontSize: T.font.body,
+        },
+      }, [
+        h('div', {
+          key: 'head',
+          style: { display: 'flex', alignItems: 'center', gap: T.space.sm, flexWrap: 'wrap', minWidth: 0 },
+        }, [
           h(Btn, { key: 'b', small: true, onClick: onBack }, '← 返回'),
-          h('h2', { key: 't', style: { fontSize: T.font.page, fontWeight: 600, margin: 0 } }, r.title),
+          h('h2', { key: 't', style: { fontSize: T.font.page, fontWeight: 600, margin: 0, minWidth: 0 } }, r.title),
           h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, r.code || '未编号'),
           h(Chip, { key: 's', tone: statusTone(r.status) }, r.status),
           h('span', { key: 'sp', style: { flex: 1 } }),
-          h(Btn, { key: 'm', small: true, tone: 'primary', onClick: onManage }, '进入需求管理'),
+          onManage ? h(Btn, { key: 'm', small: true, tone: 'primary', onClick: onManage }, '进入需求管理') : null,
         ]),
-        preview
-          ? h(Modal, { key: 'pv', title: preview.label, wide: true, onClose: () => setPreview(null) }, [
-              h('div', { key: 'h', style: { maxHeight: '70vh', overflow: 'auto', background: '#fff', borderRadius: 10, padding: 12 }, dangerouslySetInnerHTML: { __html: preview.html } }),
-            ])
-          : null,
-        h('div', { key: 'basic', style: card }, [
-          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '基本信息'),
-          kv([
-            ['编号', r.code || '未编号'],
-            ['状态', d.basic.statusLabel],
-          ['环节', (d.status && (d.status.stageLabel || d.status.stage)) || '—'],
-            ['优先级', (d.basic.priority || {}).grade || '未评分'],
-            ['所属迭代', d.basic.iterationId || '未排期'],
-            ['提出人', [requester.enterprise, requester.department, requester.name].filter(Boolean).join(' / ')],
-            ['涉及应用', (d.involvedApps || []).map((item) => item.name + (item.confidence ? '（' + item.confidence + '）' : '')).join('、')],
-            ['创建时间', fmt(d.basic.createdAt)],
-            ['更新时间', fmt(d.basic.updatedAt)],
-          ]),
-        ]),
-        h('div', { key: 'clar', style: card }, [
-          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '需求澄清'),
-          kv([
-            ['角色', clar.roles],
-            ['目标', clar.goal],
-            ['范围', clar.scope],
-            ['边界', clar.boundary],
-            ['验收口径', clar.acceptance],
-            ['提出方', [requester.enterprise, requester.department, requester.name, requester.levelText || requester.level].filter(Boolean).join(' / ')],
-          ]),
-        ]),
-        h('div', { key: 'sub', style: card }, [
-          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '提交方与四类人员'),
-          kv([
-            ['提交方', [d.submitter && d.submitter.enterprise, d.submitter && d.submitter.department, d.submitter && d.submitter.name, d.submitter && d.submitter.position].filter(Boolean).join(' / ') || '—'],
-            ['产品经理', (d.roles && d.roles.pm) || '—'],
-            ['技术负责人', (d.roles && d.roles.tech) || '—'],
-            ['测试负责人', (d.roles && d.roles.test) || '—'],
-            ['实施负责人', (d.roles && d.roles.implement) || '—'],
-          ]),
-        ]),
-        h('div', { key: 'fn', style: card }, [
-          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '功能点与文档（' + (d.functions || []).length + '）'),
-          (d.functions || []).length
-            ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 6, fontSize: T.font.body } },
-                (d.functions || []).map((fn) => {
-                  const docs = (d.functionDocs || []).filter((doc) => doc.function_id === fn.id)
-                  return h('div', { key: fn.id, style: { display: 'flex', gap: 8 } }, [
-                    h('span', { key: 'c', style: { color: C.sub, fontFamily: 'ui-monospace, monospace', fontSize: T.font.small } }, fn.id),
-                    h('span', { key: 'n', style: { flex: 1 } }, fn.name),
-                    h('span', { key: 'd', style: { color: C.sub, fontSize: T.font.small } }, docs.length ? docs.map((doc) => doc.doc_kind).join('、') : '未关联文档'),
+        notice ? h(Notice, { key: 'notice', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
+        h('div', {
+          key: 'body',
+          style: { display: 'flex', flexWrap: 'wrap', gap: T.space.lg, alignItems: 'flex-start', minWidth: 0 },
+        }, [
+          h('div', {
+            key: 'main',
+            style: { flex: '1 1 560px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: T.space.lg },
+          }, [
+            h('section', { key: 'basic', style: cardStyle }, [
+              h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: '0 0 ' + T.space.sm + 'px' } }, '基本信息'),
+              h(InlineField, { key: 'title', label: '需求名称', value: r.title, disabled: !canEdit, onSave: (v) => saveBasic({ title: v }) }),
+              h(InlineField, { key: 'desc', label: '需求说明', value: descriptionValue, multiline: true, disabled: !canEdit, onSave: (v) => saveBasic({ description: v }) }),
+              groupLabel('submit', '提交方'),
+              h('div', {
+                key: 'submit',
+                style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: T.space.sm, minWidth: 0 },
+              }, [
+                h(InlineField, { key: 'ent', label: '提交单位', value: d.submitter && d.submitter.enterprise, disabled: !canEdit, onSave: (v) => saveSubmit({ enterprise: v }) }),
+                h(InlineField, { key: 'dep', label: '提交部门', value: d.submitter && d.submitter.department, disabled: !canEdit, onSave: (v) => saveSubmit({ department: v }) }),
+                h(InlineField, { key: 'nm', label: '提交人', value: d.submitter && d.submitter.name, disabled: !canEdit, onSave: (v) => saveSubmit({ name: v }) }),
+                h(InlineField, { key: 'pos', label: '职务', value: d.submitter && d.submitter.position, disabled: !canEdit, onSave: (v) => saveSubmit({ position: v }) }),
+                info('level', '提出人级别', (d.submitter && d.submitter.levelText) || '未填写'),
+                info('contact', '联系方式', (d.submitter && d.submitter.contact) || '未填写'),
+              ]),
+              groupLabel('readonly', '只读信息'),
+              h('div', {
+                key: 'readonly',
+                style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: T.space.md, minWidth: 0 },
+              }, [
+                info('code', '需求编号', r.code || '未编号'),
+                info('status', '当前状态', h(Chip, { tone: statusTone(r.status) }, d.basic.statusLabel || r.status)),
+                info('stage', '所属环节', (d.status && (d.status.stageLabel || d.status.stage)) || '—'),
+                info('priority', '优先级', priorities.grade || '未评分'),
+                info('iteration', '所属迭代', iteration ? iteration.name : '未排期'),
+                info('apps', '涉及应用', (d.involvedApps || []).map((item) => item.name + (item.confidence ? '（' + item.confidence + '）' : '')).join('、')),
+                info('created', '创建时间', fmt(d.basic.createdAt)),
+                info('updated', '更新时间', fmt(d.basic.updatedAt)),
+                info('requester', '提出方', [requester.enterprise, requester.department, requester.name].filter(Boolean).join(' / ')),
+              ]),
+            ]),
+            h('section', { key: 'content', style: cardStyle }, [
+              h('div', { key: 'h', style: { display: 'flex', alignItems: 'baseline', gap: T.space.sm, flexWrap: 'wrap' } }, [
+                h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: 0 } }, '需求内容'),
+                h('span', { key: 'm', style: { fontSize: T.font.meta, color: C.sub } },
+                  analysis ? '来自分析 V' + d.analysis.version : '尚未生成分析版本'),
+              ]),
+              h('div', {
+                key: 'body',
+                ref: contentRef,
+                style: contentOpen
+                  ? { minWidth: 0 }
+                  : { position: 'relative', maxHeight: 500, overflow: 'hidden' },
+              }, [
+              h('div', { key: 'goal', style: { marginTop: T.space.sm } }, [
+                h('div', { key: 'l', style: analysisSubLabel() }, '需求目标'),
+                h('div', { key: 'v', style: { fontSize: T.font.small, lineHeight: 1.6, whiteSpace: 'pre-wrap' } },
+                  detailGoal || '尚未填写需求目标，可在需求管理的澄清环节补充'),
+              ]),
+              h('div', { key: 'design', style: { marginTop: T.space.md } }, [
+                h('div', { key: 'l', style: analysisSubLabel() }, '功能设计'),
+                detailDesigns.length
+                  ? h('div', { key: 'v' }, detailDesigns.map((design, index) =>
+                      renderAnalysisDesign(design, 'detail-' + index + '-', { rules: false, support: false })))
+                  : h('div', { key: 'v', style: { fontSize: T.font.small, color: C.sub, lineHeight: 1.6 } },
+                      analysis && (analysis.functions || []).length
+                        ? renderAnalysisDesign({ name: '全部应用', functions: analysis.functions }, 'detail-flat-', { rules: false, support: false })
+                        : '尚未生成功能设计'),
+              ]),
+              h('div', { key: 'rules', style: { marginTop: T.space.md } }, [
+                h('div', { key: 'l', style: analysisSubLabel() }, '业务规则说明'),
+                detailRuleRows.length
+                  ? h('ul', { key: 'v', style: { margin: 0, paddingLeft: 16, fontSize: T.font.small, lineHeight: 1.6 } },
+                      detailRuleRows.map((row, index) => h('li', { key: index }, [
+                        h('span', { key: 'p', style: { color: C.sub } }, row.scope ? row.scope + '：' : ''),
+                        row.name,
+                      ])))
+                  : h('div', { key: 'v', style: { fontSize: T.font.small, color: C.sub } }, '暂无业务规则'),
+              ]),
+              h('div', { key: 'support', style: { marginTop: T.space.md } }, [
+                h('div', { key: 'l', style: analysisSubLabel() }, '支撑功能'),
+                detailSupportRows.length
+                  ? h('ul', { key: 'v', style: { margin: 0, paddingLeft: 16, fontSize: T.font.small, lineHeight: 1.6 } },
+                      detailSupportRows.map((row, index) => h('li', { key: index }, [
+                        h('span', { key: 'p', style: { color: C.sub } }, row.scope ? row.scope + '：' : ''),
+                        row.name,
+                      ])))
+                  : h('div', { key: 'v', style: { fontSize: T.font.small, color: C.sub } }, '暂无支撑功能'),
+              ]),
+              h('div', { key: 'integration', style: { marginTop: T.space.md } }, [
+                h('div', { key: 'l', style: analysisSubLabel() }, '集成关系'),
+                renderAnalysisIntegration(analysis || {}),
+              ]),
+              !contentOpen && contentOverflow
+                ? h('div', {
+                    key: 'fade',
+                    style: {
+                      position: 'absolute', left: 0, right: 0, bottom: 0, height: 48, pointerEvents: 'none',
+                      background: 'linear-gradient(' + C.layer1 + '00, ' + C.layer1 + ')',
+                    },
+                  })
+                : null,
+              ]),
+              contentOverflow || contentOpen
+                ? h('div', { key: 'toggle', style: { display: 'flex', justifyContent: 'center', marginTop: T.space.sm } }, [
+                    h(Btn, { small: true, onClick: () => setContentOpen(!contentOpen) }, contentOpen ? '收起' : '展开全部'),
                   ])
-                }))
-            : h(Empty, { key: 'e', text: '还没有功能点（在会话里让模型生成分析时一并产出）' }),
-        ]),
-        h('div', { key: 'an', style: Object.assign({}, card, { gridColumn: '1 / -1' }) }, [
-          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '需求分析' + (d.analysis ? ' · V' + d.analysis.version : '')),
-          analysis
-            ? h('div', { key: 'b', style: { display: 'flex', flexDirection: 'column', gap: 8, fontSize: T.font.body } }, [
-                h('div', { key: 'd', style: { whiteSpace: 'pre-wrap' } }, analysis.description || '（无描述）'),
-                h('div', { key: 'f' }, '功能：' + (functions.length ? functions.map((fn) => (typeof fn === 'string' ? fn : fn.name)).join('、') : '—')),
-                h('div', { key: 'r' }, '规则：' + (rules.length ? rules.map((rule) => (typeof rule === 'string' ? rule : rule.name || rule.rule)).join('；') : '—')),
-                h('div', { key: 'i' }, '集成：' + (analysis.integration || '—')),
-                h('div', { key: 'a' }, '验收：' + (analysis.acceptance || '—')),
-              ])
-            : h(Empty, { key: 'e', text: '还没有分析版本' }),
-        ]),
-        h('div', { key: 'flow', style: card }, [
-          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '流程图（' + (d.flowcharts || []).length + '）'),
-          (d.flowcharts || []).length
-            ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-                (d.flowcharts || []).map((item) => h('div', { key: item.id, style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: T.font.body } }, [
-                  h('span', { key: 'n', style: { flex: 1 } }, item.renderer + ' · 分析版本 V' + item.analysisVersion),
-                  h(Btn, { key: 'v', small: true, busy: busy === 'preview', onClick: () => openPreview('/flowcharts/' + item.id + '/html', '流程图') }, '预览'),
-                ])))
-            : h(Empty, { key: 'e', text: '还没有流程图' }),
-        ]),
-        h('div', { key: 'proto', style: card }, [
-          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '界面原型' + (prototypes.length ? ' · V' + prototypes[0].version + ' · ' + prototypes[0].status : '')),
-          pages.length
-            ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-                pages.map((page, index) => h('div', { key: index, style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: T.font.body } }, [
-                  h('span', { key: 'n', style: { flex: 1 } }, page.name || '第 ' + (index + 1) + ' 页'),
-                  h(Btn, { key: 'v', small: true, busy: busy === 'preview', onClick: () => openPreview('/prototypes/' + prototypes[0].id + '/html?page=' + index, page.name || '原型') }, '预览'),
-                ])))
-            : h(Empty, { key: 'e', text: '还没有界面原型' }),
-        ]),
-        h('div', { key: 'files', style: card }, [
-          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '产物文件（DSH 侧栏预览）'),
-          h(OutputsCard, {
-            key: 'o',
-            detail: d,
-            compact: false,
-            onError: (message) => setPreview({ label: '侧栏预览', html: '<p>' + message + '</p>' }),
-          }),
-        ]),
-        h('div', { key: 'log', style: card }, [
-          h('h3', { key: 't', style: { fontSize: T.font.sub, margin: '0 0 10px' } }, '操作日志（' + (d.events || []).length + '）'),
-          h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 4, fontSize: T.font.small, maxHeight: 260, overflow: 'auto' } },
-            (d.events || []).map((event) => h('div', { key: event.id, style: { display: 'flex', gap: 8 } }, [
-              h('span', { key: 't', style: { color: C.sub, minWidth: 140 } }, fmt(event.at)),
-              h(Chip, { key: 'ty', tone: C.idle }, event.type),
-              h('span', { key: 'm', style: { flex: 1 } }, event.message || ''),
-            ]))),
+                : null,
+            ]),
+          ]),
+          h('div', {
+            key: 'rail',
+            style: { flex: '0 0 300px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: T.space.lg },
+          }, [
+            h('section', { key: 'next', style: cardStyle }, [
+              h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: '0 0 ' + T.space.sm + 'px' } }, '下一步'),
+              h('strong', { key: 'n', style: { display: 'block', fontSize: T.font.body, lineHeight: 1.5 } }, nextTitle),
+              h('div', { key: 'b', style: { fontSize: T.font.small, color: C.sub, lineHeight: 1.6, margin: '4px 0 ' + T.space.sm + 'px' } }, nextBody),
+              nextAction,
+            ]),
+            h('section', { key: 'status', style: cardStyle }, [
+              h('div', { key: 'h', style: { display: 'flex', alignItems: 'baseline', gap: T.space.sm, flexWrap: 'wrap', marginBottom: T.space.sm } }, [
+                h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: 0 } }, '状态推进'),
+                h(Chip, { key: 's', tone: statusTone(r.status) }, r.status),
+              ]),
+              cardErrors.advance ? h('div', { key: 'err', style: { fontSize: T.font.meta, color: C.err, marginBottom: 6 } }, cardErrors.advance) : null,
+              h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 } }, transitions.length
+                ? transitions.map((item) => h('div', { key: item.to, style: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } }, [
+                    h(Btn, {
+                      key: 'go',
+                      small: true,
+                      disabled: !item.allowed || !canEdit || cardBusy === 'advance',
+                      busy: cardBusy === 'advance',
+                      onClick: () => advance(item.to, item.label),
+                    }, '→ ' + item.label),
+                    h('span', { key: 'i', style: { fontSize: T.font.meta, lineHeight: 1.5, color: item.issues.length ? C.warn : C.ok } },
+                      item.issues.length ? item.issues.join('；') : '门禁通过'),
+                  ]))
+                : h(Empty, { key: 'e', text: '当前状态没有可推进项。' })),
+              r.status === '需求调研中'
+                ? h('div', { key: 'confirm', style: { marginTop: T.space.sm } }, [
+                    h(ConfirmPoolButton, { key: 'c', busy: cardBusy === 'confirm', onConfirm: confirmPool }),
+                  ])
+                : null,
+            ]),
+            h('section', { key: 'docs', style: { display: 'flex', flexDirection: 'column', gap: T.space.md, minWidth: 0 } }, [
+              h('div', { key: 'h', style: { display: 'flex', alignItems: 'baseline', gap: T.space.sm, flexWrap: 'wrap' } }, [
+                h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: 0 } }, '过程文档'),
+                h('span', { key: 'm', style: { fontSize: T.font.meta, color: C.sub } }, '流程图 / 原型 / 需求说明书 / 迭代说明书'),
+              ]),
+              h('div', {
+                key: 'grid',
+                style: { display: 'grid', gridTemplateColumns: '1fr', gap: T.space.md, minWidth: 0 },
+              }, [
+                docCard({
+                  key: 'flowchart',
+                  title: '流程图',
+                  status: flowStatus,
+                  meta: flow ? 'V' + flow.analysisVersion + (flow.skill ? ' · ' + flow.skill : '') : '',
+                  body: flow ? '生成于 ' + fmt(flow.createdAt) : '还没有流程图。',
+                  preview: flow ? {
+                    label: '预览',
+                    onClick: () => openPreview(previewPathOf('flowchart', { id: flow.id })),
+                  } : null,
+                  actions: [],
+                  generate: canEdit ? { label: '去会话生成', onClick: generateFlowchart, disabled: flowDisabled, hint: flowHint } : null,
+                  hint: flowDisabled && canEdit ? flowHint : '',
+                }),
+                docCard({
+                  key: 'prototype',
+                  title: '界面原型',
+                  status: protoStatus,
+                  meta: prototype ? 'V' + prototype.version : '',
+                  body: prototype ? pages.length + ' 页 · ' + fmt(prototype.createdAt) : '还没有界面原型。',
+                  preview: prototype && pages.length ? {
+                    label: '预览',
+                    onClick: () => openPreview(previewPathOf('prototype', { id: prototype.id, page: 0 })),
+                  } : null,
+                  actions: [],
+                  generate: canEdit && onManage
+                    ? { label: '去工作台生成', onClick: onManage, hint: '原型由会话按技能生成，进入工作台继续。' }
+                    : null,
+                  hint: !canEdit ? '当前角色只可查看。' : '',
+                }),
+                docCard({
+                  key: 'spec',
+                  title: '需求说明书',
+                  status: specStatus,
+                  meta: spec ? 'V' + spec.version : '',
+                  body: spec
+                    ? '生成于 ' + fmt(spec.createdAt) + (spec.quality
+                        ? (spec.quality.conclusion === 'pass' ? ' · 质检通过' : ' · 需修改（' + (spec.quality.blockers || 0) + ' 项阻断）')
+                        : ' · 未质检')
+                    : '还没有需求说明书。',
+                  preview: spec ? {
+                    label: '预览',
+                    onClick: () => openPreview(previewPathOf('spec', { id: spec.id })),
+                  } : null,
+                  actions: [],
+                  generate: canEdit ? { label: '去会话生成', onClick: generateSpec, disabled: specDisabled, hint: specHint } : null,
+                  hint: specDisabled && canEdit ? specHint : '',
+                }),
+                docCard({
+                  key: 'iteration',
+                  title: '迭代说明书',
+                  status: iterStatus,
+                  meta: iterationSpec ? 'V' + iterationSpec.version : (iteration ? iteration.name : '未排期'),
+                  body: iterationSpec ? '生成于 ' + fmt(iterationSpec.createdAt) : (iteration ? '该迭代尚未生成说明书。' : '需求尚未排入迭代。'),
+                  preview: iterationSpec ? {
+                    label: '预览',
+                    onClick: () => openPreview(previewPathOf('iteration-spec', { id: iterationSpec.id })),
+                  } : null,
+                  actions: [],
+                  generate: canEdit ? {
+                    onClick: generateIterationSpec,
+                    disabled: !iteration,
+                    hint: iteration ? '按当前迭代范围生成，可能较慢。' : '先在工作台把需求排入迭代。',
+                  } : null,
+                  hint: !canEdit ? '当前角色只可查看。' : (!iteration ? '先在工作台把需求排入迭代。' : ''),
+                }),
+              ]),
+            ]),
+            h('section', { key: 'owners', style: cardStyle }, [
+              h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: '0 0 ' + T.space.xs + 'px' } }, '负责人'),
+              [['pm', '产品经理'], ['tech', '技术负责人'], ['test', '测试负责人'], ['implement', '实施负责人']].map(([roleKey, labelText]) =>
+                h(InlineField, {
+                  key: roleKey,
+                  label: labelText,
+                  value: (d.roles && d.roles[roleKey]) || '',
+                  options: userOptions,
+                  format: (v) => userName(v) || v,
+                  disabled: !canEdit,
+                  onSave: (v) => saveRoles(roleKey, v),
+                })),
+            ]),
+            h('section', { key: 'track', style: cardStyle }, [
+              h('div', { key: 'h', style: { display: 'flex', alignItems: 'baseline', gap: T.space.sm, flexWrap: 'wrap', marginBottom: T.space.sm } }, [
+                h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: 0 } }, '需求追踪'),
+                h('span', { key: 'm', style: { fontSize: T.font.meta, color: C.sub } }, '里程碑与状态事件'),
+              ]),
+              h('div', { key: 'ms', style: { overflowX: 'auto', minWidth: 0 } }, [
+                h('table', { key: 't', style: { width: '100%', borderCollapse: 'collapse', fontSize: T.font.small } }, [
+                  h('thead', { key: 'h' }, h('tr', { key: 'r' }, [
+                    h('th', { key: 'n', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '节点'),
+                    h('th', { key: 'p', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '计划'),
+                    h('th', { key: 'a', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '实际'),
+                    h('th', { key: 's', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '状态'),
+                  ])),
+                  h('tbody', { key: 'b' }, milestoneFields.length
+                    ? milestoneFields.map((field) => h('tr', { key: field.key }, [
+                        h('td', { key: 'n', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border, color: field.overdue ? C.err : C.text } }, field.label),
+                        h('td', { key: 'p', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border, color: C.sub } }, field.plan || '—'),
+                        h('td', { key: 'a', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border, minWidth: 120 } },
+                          canEdit
+                            ? h(InlineField, {
+                                compact: true,
+                                label: field.label,
+                                type: 'date',
+                                value: field.actual || '',
+                                hint: field.auto ? '由状态推进自动记录' : '',
+                                onSave: (v) => saveMilestone(field.key, v),
+                              })
+                            : h('span', { style: { color: field.overdue ? C.err : C.text } }, field.actual || '—')),
+                        h('td', { key: 's', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border } },
+                          h(Chip, {
+                            tone: field.actual ? C.ok : field.overdue ? C.err : C.idle,
+                          }, field.actual ? '已完成' : field.overdue ? '已逾期' : field.auto ? '自动记录' : '未开始')),
+                      ]))
+                    : h('tr', { key: 'e' }, h('td', { colSpan: 4, style: { padding: '10px 8px', color: C.sub } }, '还没有时间节点。'))),
+                ]),
+              ]),
+              groupLabel('events', '状态事件'),
+              h('div', {
+                key: 'events',
+                style: { display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 260, overflow: 'auto', minWidth: 0 },
+              }, events.length
+                ? events.map((event) => h('div', {
+                    key: event.id,
+                    style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: T.font.small, padding: '4px 0', borderBottom: '1px solid ' + C.border },
+                  }, [
+                    h('span', { key: 't', style: { color: C.sub, minWidth: 130 } }, fmt(event.at)),
+                    h(Chip, { key: 'ty', tone: C.idle }, event.type),
+                    h('span', { key: 'm', style: { flex: 1, minWidth: 120 } }, event.message || ''),
+                  ]))
+                : h(Empty, { key: 'e', text: '尚无状态事件。' })),
+            ]),
+          ]),
         ]),
       ])
     }
-
 
     /**
      * Keep one broken panel from blanking the whole surface: show the error and a retry.
@@ -4423,7 +6693,7 @@ window.__ModuleLoader__.load({
         { key: 'clarify', label: '需求澄清' },
         { key: 'pool', label: '需求池' },
         { key: 'iterations', label: '迭代' },
-        { key: 'deliverables', label: '输出物' },
+        { key: 'deliverables', label: '知识库' },
         { key: 'settings', label: '设置' },
       ]
       const dataDir = health.data && health.data.dataDir ? health.data.dataDir : 'C:\\Users\\5\\.dsh\\pmdesk'
@@ -4435,7 +6705,7 @@ window.__ModuleLoader__.load({
       ])
 
       const listBody = section === 'workbench'
-        ? h(OverviewPanel, { key: 'ov', projectId, tick })
+        ? h(OverviewPanel, { key: 'ov', projectId, tick, onRegister: () => setSection('clarify'), onOpenPool: () => setSection('pool') })
         : section === 'clarify'
           ? h(ClarifyPage, { key: 'cl', projectId, onManage: openManage })
           : section === 'pool'
@@ -4449,11 +6719,11 @@ window.__ModuleLoader__.load({
       const body = view && view.mode === 'iteration-plan'
         ? h(IterationPlanPage, { key: 'itp', iterationId: view.id, projectId, onBack: () => setView({ mode: 'iteration', id: view.id }) })
         : view && view.mode === 'iteration'
-        ? h(IterationDetailPage, { key: 'itd', iterationId: view.id, projectId, onBack: () => setView(null), onPlan: () => setView({ mode: 'iteration-plan', id: view.id }) })
+        ? h(IterationDetailPage, { key: 'itd', iterationId: view.id, projectId, onBack: () => setView(null), onPlan: () => setView({ mode: 'iteration-plan', id: view.id }), onDetail: (id) => openDossier(id), onManage: (id) => openManage(id) })
         : view && view.mode === 'dossier'
         ? h(DossierPage, { key: 'ds', requirementId: view.id, onBack: () => setView(null), onManage: () => openManage(view.id) })
         : view && view.mode === 'manage'
-          ? h(RequirementWorkspace, { key: 'mg', requirementId: view.id, role, setRole, onBack: () => setView(null), onDossier: () => openDossier(view.id) })
+          ? h(RequirementWorkspace, { key: 'mg', requirementId: view.id, onBack: () => setView(null), onDossier: () => openDossier(view.id) })
           : h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: T.space.lg } }, [
               current
                 ? h('div', { key: 'title', style: { display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' } }, [
@@ -4694,6 +6964,17 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         host = ctx
         resolveSidebarRight(ctx)
+
+        // Other plugins may take over artifact previews: they resolve
+        // `ctx.pmdeskPreview` and call `registerProvider({ id, open })`.
+        const previewService = { version: 1, registerProvider: registerPreviewProvider, open: pmdeskPreview }
+        try {
+          if (typeof ctx.provide === 'function') ctx.provide('pmdeskPreview', previewService)
+          else if (typeof ctx.set === 'function') ctx.set('pmdeskPreview', previewService)
+          else ctx.pmdeskPreview = previewService
+        } catch (error) {
+          try { ctx.pmdeskPreview = previewService } catch (inner) { /* host owns the ctx */ }
+        }
 
         // Follow the theme the user picks in DSH (`theme` service; the same
         // idiom dshmarket uses). Optional: without it the light palette stays.

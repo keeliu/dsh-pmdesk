@@ -110,5 +110,145 @@ check('project setting read back', settingsRead.body?.settings?.values?.['output
 const forbidden = await call('PUT', '/settings/global', { values: { 'outputs.autoPreview': false } }, 'developer')
 check('settings write forbidden for developer', forbidden.status === 403, String(forbidden.status))
 
+// 11. approval gate: rejection writes nothing, approval applies exactly once
+const gateReq = await call('POST', `/projects/${projectId}/requirements`, { title: '审批闸门验证' })
+const gateId = gateReq.body?.requirement?.id
+const gateProposal = await call('POST', `/requirements/${gateId}/proposals`, {
+  action: 'update_clarification',
+  payload: { values: { goal: '宿主审批拒绝不落库' } },
+  summary: '补目标',
+})
+const gateProposalId = gateProposal.body?.proposal?.id
+check('proposal starts pending', gateProposal.status === 201 && gateProposal.body?.proposal?.status === 'pending', JSON.stringify(gateProposal.body).slice(0, 200))
+const discarded = await call('POST', `/proposals/${gateProposalId}/discard`, {})
+check('a rejected proposal is discarded', discarded.status === 200 && discarded.body?.proposal?.status === 'discarded', JSON.stringify(discarded.body).slice(0, 200))
+const gateRead = await call('GET', `/requirements/${gateId}`)
+check('rejection writes nothing to the requirement', !JSON.stringify(gateRead.body?.requirement?.clarification || {}).includes('宿主审批拒绝不落库'), JSON.stringify(gateRead.body?.requirement?.clarification || {}).slice(0, 160))
+
+const onceProposal = await call('POST', `/requirements/${gateId}/proposals`, {
+  action: 'update_clarification',
+  payload: { values: { goal: '宿主审批通过只应用一次' } },
+  summary: '补目标',
+})
+const onceProposalId = onceProposal.body?.proposal?.id
+const firstApply = await call('POST', `/proposals/${onceProposalId}/apply`, {})
+check('an approved proposal applies', firstApply.status === 200, JSON.stringify(firstApply.body).slice(0, 200))
+const appliedRead = await call('GET', `/requirements/${gateId}`)
+check('approval wrote the requirement', JSON.stringify(appliedRead.body?.requirement?.clarification || {}).includes('宿主审批通过只应用一次'), JSON.stringify(appliedRead.body?.requirement?.clarification || {}).slice(0, 160))
+const secondApply = await call('POST', `/proposals/${onceProposalId}/apply`, {})
+check('a decided proposal cannot apply twice', secondApply.status === 409 && secondApply.body?.code === 'PROPOSAL_DECIDED', `${secondApply.status} ${JSON.stringify(secondApply.body).slice(0, 160)}`)
+
+// 12. agent scope isolation: one session per requirement, no cross-binding
+const secondReq = await call('POST', `/projects/${projectId}/requirements`, { title: '作用域隔离验证' })
+const secondReqId = secondReq.body?.requirement?.id
+const sessionA = await call('POST', '/session/open', { requirementId })
+const sessionB = await call('POST', '/session/open', { requirementId: secondReqId })
+check('each requirement owns a distinct session', Boolean(sessionA.body?.sessionId) && Boolean(sessionB.body?.sessionId) && sessionA.body.sessionId !== sessionB.body.sessionId, `${sessionA.body?.sessionId} / ${sessionB.body?.sessionId}`)
+const reopened = await call('POST', '/session/open', { requirementId })
+check('reopening resumes the same session', reopened.body?.sessionId === sessionA.body?.sessionId && reopened.body?.reused === true, `${reopened.body?.sessionId} / reused=${reopened.body?.reused}`)
+const crossBind = await call('POST', `/requirements/${secondReqId}/session`, { mode: 'existing', sessionId: sessionA.body?.sessionId })
+check('a bound session cannot move to another requirement', crossBind.status === 409 && crossBind.body?.code === 'SESSION_ALREADY_BOUND', `${crossBind.status} ${JSON.stringify(crossBind.body).slice(0, 160)}`)
+const probeA = await call('GET', `/requirements/${requirementId}/session`)
+const probeB = await call('GET', `/requirements/${secondReqId}/session`)
+check('each requirement reports its own binding', probeA.body?.sessionId === sessionA.body?.sessionId && probeB.body?.sessionId === sessionB.body?.sessionId, `${probeA.body?.sessionId} / ${probeB.body?.sessionId}`)
+
+// 13. knowledge base + iteration board
+const knowledge = await call('GET', `/projects/${projectId}/knowledge`)
+check(
+  'knowledge snapshot exposes materials and baseline state',
+  knowledge.status === 200 && Array.isArray(knowledge.body?.uploads) && Boolean(knowledge.body?.stats) && Array.isArray(knowledge.body?.pending),
+  JSON.stringify(knowledge.body?.stats || {}).slice(0, 160),
+)
+const board = await call('GET', `/projects/${projectId}/iterations/${iterationId}`)
+check(
+  'iteration board carries metrics, coverage and blockers',
+  board.status === 200 && Boolean(board.body?.metrics) && Boolean(board.body?.coverage) && Array.isArray(board.body?.blockerItems),
+  JSON.stringify(board.body?.metrics || {}).slice(0, 160),
+)
+const batchEmpty = await call('POST', `/projects/${projectId}/iterations/${iterationId}/milestones`, { requirementIds: [], field: 'reviewedAt', date: '2026-11-10' })
+check('batch milestone requires selected requirements', batchEmpty.status === 400 && batchEmpty.body?.code === 'MILESTONE_IDS_REQUIRED', `${batchEmpty.status} ${JSON.stringify(batchEmpty.body || {}).slice(0, 160)}`)
+
+// 14. workspace binding, permission presets and per-app analysis surface
+const boundDetail = await call('GET', `/requirements/${requirementId}`)
+const workspacePath = boundDetail.body?.project?.workspacePath || ''
+check('the requirement bundle exposes the project workspace', Boolean(workspacePath), workspacePath || 'missing')
+check('the opened session runs inside that workspace', sessionA.body?.cwd === workspacePath, `${sessionA.body?.cwd} / ${workspacePath}`)
+
+const permission = await call('GET', `/session/permission?requirementId=${encodeURIComponent(requirementId)}`)
+const presetIds = (permission.body?.presets || []).map((item) => item.id)
+check(
+  'the permission catalogue offers the three presets',
+  permission.status === 200 && ['read-only', 'workspace-write', 'danger-full-access'].every((id) => presetIds.includes(id)),
+  presetIds.join(','),
+)
+const badPreset = await call('POST', '/session/permission', { requirementId, preset: 'root-everything' })
+check('an unknown permission preset is refused', badPreset.status === 400, `${badPreset.status} ${JSON.stringify(badPreset.body).slice(0, 160)}`)
+const riskyPreset = await call('POST', '/session/permission', { requirementId, preset: 'danger-full-access' })
+check(
+  'full access needs the explicit risk acknowledgement',
+  riskyPreset.status === 409 && riskyPreset.body?.code === 'PERMISSION_RISK_UNCONFIRMED',
+  `${riskyPreset.status} ${JSON.stringify(riskyPreset.body).slice(0, 160)}`,
+)
+
+const appList = await call('GET', `/projects/${projectId}/applications`)
+check('the project application list is reachable', appList.status === 200 && Array.isArray(appList.body?.applications), `${appList.status}`)
+
+// 15. stage skill gate, artifact preview and thumbnail surface
+const pageAnalysis = await call('POST', `/requirements/${secondReqId}/actions`, {
+  action: 'generate_analysis',
+  payload: { analysis: { description: 'x', functions: [{ name: 'f' }] } },
+})
+check(
+  'the page cannot generate analysis without the session skill',
+  pageAnalysis.status === 409 && pageAnalysis.body?.code === 'SKILL_REQUIRED',
+  `${pageAnalysis.status} ${JSON.stringify(pageAnalysis.body).slice(0, 160)}`,
+)
+const afterGate = await call('GET', `/requirements/${secondReqId}`)
+check(
+  'a refused stage writes no version',
+  (afterGate.body?.versions || []).length === 0,
+  `versions=${(afterGate.body?.versions || []).length}`,
+)
+
+const badThumb = await call('GET', `/requirements/${secondReqId}/thumbnail`)
+check('thumbnail needs kind and artifactId', badThumb.status === 400 && badThumb.body?.code === 'THUMBNAIL_PARAMS', `${badThumb.status}`)
+const missingThumb = await call('GET', `/requirements/${secondReqId}/thumbnail?kind=flowchart&artifactId=missing`)
+check('a missing artifact never returns an image', missingThumb.status !== 200, `${missingThumb.status} ${JSON.stringify(missingThumb.body).slice(0, 120)}`)
+const missingSpec = await call('GET', '/specs/nope/html')
+check('an unknown spec html is 404', missingSpec.status === 404, `${missingSpec.status}`)
+const deliverableHtml = await call('GET', `/projects/${projectId}/deliverables/analysis/nope/html`)
+check('the deliverables html route answers a browser request', deliverableHtml.status === 404, `${deliverableHtml.status} ${deliverableHtml.text.slice(0, 120)}`)
+check(
+  'a missing deliverable html is never a broken page',
+  deliverableHtml.body?.code === 'DELIVERABLE_NOT_FOUND',
+  JSON.stringify(deliverableHtml.body).slice(0, 160),
+)
+const badDeliverableKind = await call('GET', `/projects/${projectId}/deliverables/clarification/x/html`)
+check(
+  'an unsupported deliverable kind is refused with a code',
+  badDeliverableKind.status === 400 && badDeliverableKind.body?.code === 'DELIVERABLE_HTML_UNSUPPORTED',
+  `${badDeliverableKind.status} ${JSON.stringify(badDeliverableKind.body).slice(0, 120)}`,
+)
+
+// 5. unified preview routes keep their rejection contract
+const pvUnsupported = await call('GET', '/previews/artifact/nonsense/XYZ')
+check(
+  'an unsupported preview kind is refused with a code',
+  pvUnsupported.status === 400 && pvUnsupported.body?.code === 'PREVIEW_UNSUPPORTED',
+  `${pvUnsupported.status} ${JSON.stringify(pvUnsupported.body).slice(0, 120)}`,
+)
+const pvMissing = await call('GET', '/previews/artifact/spec/SPEC-NOPE')
+check(
+  'a missing artifact preview answers 404',
+  pvMissing.status === 404 && pvMissing.body?.code === 'PREVIEW_NOT_FOUND',
+  `${pvMissing.status} ${JSON.stringify(pvMissing.body).slice(0, 120)}`,
+)
+const pvDoc = await call('GET', '/previews/doc')
+check(
+  'doc preview without projectId is refused',
+  pvDoc.status === 400,
+  `${pvDoc.status} ${JSON.stringify(pvDoc.body).slice(0, 120)}`,
+)
+
 console.log(`\n${pass} passed, ${fail} failed`)
 if (fail > 0) process.exit(1)

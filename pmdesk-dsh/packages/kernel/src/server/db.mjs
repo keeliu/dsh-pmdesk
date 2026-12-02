@@ -127,8 +127,7 @@ CREATE TABLE IF NOT EXISTS flowcharts (
   html_sha256 TEXT,
   created_by TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  UNIQUE (requirement_id, analysis_version)
+  updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS reviews (
   id TEXT PRIMARY KEY,
@@ -383,6 +382,22 @@ CREATE TABLE IF NOT EXISTS project_proposals (
   applied_at TEXT,
   result_json TEXT
 );
+CREATE TABLE IF NOT EXISTS spec_quality_checks (
+  id TEXT PRIMARY KEY,
+  requirement_id TEXT NOT NULL,
+  spec_id TEXT NOT NULL,
+  spec_version INTEGER NOT NULL,
+  conclusion TEXT NOT NULL,
+  findings_json TEXT NOT NULL,
+  checks_json TEXT NOT NULL,
+  sources_json TEXT NOT NULL,
+  skill_slug TEXT,
+  skill_version TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spec_quality_spec ON spec_quality_checks(spec_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_spec_quality_req ON spec_quality_checks(requirement_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_req_project ON requirements(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_events_req ON events(requirement_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_versions_req ON requirement_versions(requirement_id, version);
@@ -402,6 +417,37 @@ CREATE INDEX IF NOT EXISTS idx_projects_status ON projects(status, updated_at);
 `)
 
 try { db.exec('ALTER TABLE suggestions ADD COLUMN annotation_ids_json TEXT') } catch { /* 已存在 */ }
+// Older databases allowed one flowchart per analysis version. A requirement can
+// carry several diagram types for the same version, and every confirm writes a
+// new row, so the unique constraint had to go; rebuild the table in place.
+const flowchartTable = get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'flowcharts'")
+if (flowchartTable && /UNIQUE\s*\(\s*requirement_id\s*,\s*analysis_version\s*\)/i.test(flowchartTable.sql || '')) {
+  db.exec(`
+    BEGIN;
+    CREATE TABLE flowcharts_rebuilt (
+      id TEXT PRIMARY KEY,
+      requirement_id TEXT NOT NULL,
+      analysis_version INTEGER NOT NULL,
+      renderer TEXT NOT NULL,
+      skill_binding_id TEXT,
+      skill_slug TEXT,
+      skill_version TEXT,
+      source_json TEXT,
+      html TEXT NOT NULL,
+      html_size INTEGER,
+      html_sha256 TEXT,
+      created_by TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO flowcharts_rebuilt (id, requirement_id, analysis_version, renderer, skill_binding_id, skill_slug, skill_version, source_json, html, html_size, html_sha256, created_by, created_at, updated_at)
+      SELECT id, requirement_id, analysis_version, renderer, skill_binding_id, skill_slug, skill_version, source_json, html, html_size, html_sha256, created_by, created_at, updated_at FROM flowcharts;
+    DROP TABLE flowcharts;
+    ALTER TABLE flowcharts_rebuilt RENAME TO flowcharts;
+    COMMIT;
+  `)
+}
+
 for (const ddl of [
   'ALTER TABLE requirements ADD COLUMN requester_json TEXT',
   'ALTER TABLE requirements ADD COLUMN milestones_json TEXT',
@@ -422,8 +468,10 @@ for (const ddl of [
   'ALTER TABLE iteration_specs ADD COLUMN docx_size INTEGER',
   'ALTER TABLE iteration_specs ADD COLUMN docx_sha256 TEXT',
   'ALTER TABLE prototypes ADD COLUMN updated_at TEXT',
+  'ALTER TABLE prototypes ADD COLUMN design_spec_json TEXT',
   'ALTER TABLE specs ADD COLUMN updated_at TEXT',
   'ALTER TABLE iteration_specs ADD COLUMN updated_at TEXT',
+  'ALTER TABLE iteration_specs ADD COLUMN formats_json TEXT',
   'ALTER TABLE batch_operations ADD COLUMN kind TEXT',
   'ALTER TABLE batch_operations ADD COLUMN changes_json TEXT',
   'ALTER TABLE specs ADD COLUMN skill_binding_id TEXT',
@@ -606,10 +654,67 @@ CREATE TABLE IF NOT EXISTS function_id_history (
   new_function_id TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS applications (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  code TEXT NOT NULL,
+  name TEXT NOT NULL,
+  type TEXT DEFAULT '',
+  description TEXT,
+  workspace_path TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (project_id, name)
+);
+CREATE TABLE IF NOT EXISTS application_sources (
+  id TEXT PRIMARY KEY,
+  application_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  location TEXT,
+  title TEXT,
+  license TEXT,
+  status TEXT NOT NULL DEFAULT 'draft',
+  note TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  confirmed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS application_baselines (
+  id TEXT PRIMARY KEY,
+  application_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft',
+  content_path TEXT NOT NULL,
+  features_json TEXT,
+  sources_json TEXT,
+  confirmed_by TEXT,
+  confirmed_at TEXT,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS schema_migrations (
   id TEXT PRIMARY KEY,
   applied_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS project_memory_docs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  version INTEGER NOT NULL DEFAULT 1,
+  summary TEXT,
+  content_hash TEXT,
+  source_json TEXT,
+  confirmed_at TEXT,
+  confirmed_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS project_memory_docs_lookup
+  ON project_memory_docs (project_id, kind, status);
 `
 
 db.exec(KERNEL_TABLES)
@@ -687,6 +792,11 @@ const KERNEL_COLUMNS = [
   ['output_files', 'generated_from', 'TEXT'],
   ['requirement_sessions', 'mode', "TEXT DEFAULT 'new'"],
   ['requirement_sessions', 'model_override', 'TEXT'],
+  ['requirement_sessions', 'cwd', 'TEXT'],
+  ['prototypes', 'skill_trace_json', 'TEXT'],
+  ['specs', 'skill_slug', 'TEXT'],
+  ['specs', 'skill_version', 'TEXT'],
+  ['project_memory_docs', 'application_id', 'TEXT'],
 ]
 
 for (const [table, column, type] of KERNEL_COLUMNS) {
@@ -696,6 +806,13 @@ for (const [table, column, type] of KERNEL_COLUMNS) {
     // column already present
   }
 }
+
+// Application-level memory: NULL keeps the project-level row, each application
+// gets its own baseline / design-spec row.
+db.exec(`
+CREATE INDEX IF NOT EXISTS project_memory_docs_app_lookup
+  ON project_memory_docs (project_id, kind, IFNULL(application_id, ''), status);
+`)
 
 db.exec(`
 UPDATE projects SET type = 'product' WHERE type IS NULL OR type = '';
@@ -714,7 +831,29 @@ db.exec(`
 UPDATE requirements SET level = 'story' WHERE level IS NULL OR level = '';
 UPDATE projects SET kind = 'master_platform' WHERE kind IS NULL OR kind = '';
 UPDATE requirement_sessions SET mode = 'new' WHERE mode IS NULL OR mode = '';
+-- 2026-12-02 application types became a fixed enum; the old free-form values
+-- stay empty until the user picks a type in settings.
+UPDATE applications SET type = '' WHERE type IN ('platform', 'application');
 `)
+
+// One conversation belongs to one requirement. Existing duplicates cannot be
+// resolved automatically, so the index is skipped with a warning and the write
+// paths keep their own check as the first line of defence.
+try {
+  const duplicates = all(
+    'SELECT session_id, COUNT(*) AS n FROM requirement_sessions GROUP BY session_id HAVING n > 1',
+  )
+  if (duplicates.length) {
+    console.warn(
+      '[pmdesk] requirement_sessions has duplicate session ids; the unique index is skipped until they are resolved:',
+      duplicates.map((row) => `${row.session_id} (${row.n})`).join(', '),
+    )
+  } else {
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS requirement_sessions_session ON requirement_sessions (session_id)')
+  }
+} catch (error) {
+  console.warn('[pmdesk] could not create requirement_sessions_session:', error && error.message)
+}
 
 export function backfillProjectWorkspaces() {
   const rows = all("SELECT id, workspace_path FROM projects WHERE workspace_path IS NULL OR workspace_path = ''")

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pmdesk kernel",
+    "description": "Deterministic pmdesk backend: SQLite repository, status gates, proposal lifecycle and the /pmdesk/api surface shared by the workbench page and the agent tools."
+  }
+}

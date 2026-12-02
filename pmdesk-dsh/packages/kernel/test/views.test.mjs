@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { store, views, api, identity, seedProject, seedRequirement, addMember, seedUser, eventsOf } from './helpers.mjs'
+import { store, views, api, identity, docs, deliverables, seedProject, seedRequirement, addMember, seedUser, eventsOf } from './helpers.mjs'
 
 const pm = { id: 'U-PM', role: 'pm', name: '林产品' }
 const reviewer = { id: 'U-RV', role: 'reviewer', name: '周评审' }
@@ -57,6 +57,41 @@ test('pool filters by keyword and priority, sorts by score and clamps the page s
   assert.equal(clamped.limit, 100)
 })
 
+test('requirement rows expose pool columns and filter by involved app', () => {
+  const p = project()
+  seedUser({ id: 'U-PM2', name: '钱产品' })
+  store.run(
+    'INSERT INTO applications (id, project_id, code, name, type, description, workspace_path, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+    'APPX-POOL', p.id, 'APP-0001', '发票中心', 'application', '', 'x', 'active', store.now(), store.now(),
+  )
+  const target = seedRequirement(p, {
+    title: '发票开具',
+    involved_apps_json: JSON.stringify([{ name: '发票中心' }, { name: '外部税局', kind: 'external' }]),
+  })
+  store.run('UPDATE requirements SET roles_json = ? WHERE id = ?', JSON.stringify({ pm: 'U-PM2' }), target.id)
+  store.run('UPDATE requirements SET milestones_json = ? WHERE id = ?', JSON.stringify({ plan: { submittedAt: '2020-01-01' } }), target.id)
+  seedRequirement(p, { title: '其它需求' })
+  store.run("INSERT INTO suggestions (id, review_id, requirement_id, seq, title, status, created_at) VALUES ('S-POOL-1','RV-1',?,1,'建议一','待处理',?)", target.id, store.now())
+  store.run("INSERT INTO suggestions (id, review_id, requirement_id, seq, title, status, created_at) VALUES ('S-POOL-2','RV-1',?,2,'建议二','已闭环',?)", target.id, store.now())
+
+  const all = views.requirementRows(p.id)
+  const row = all.requirements.find((item) => item.id === target.id)
+  assert.equal(row.productManager, '钱产品')
+  assert.deepEqual(row.involvedApps.map((item) => item.name), ['发票中心', '外部税局'])
+  assert.equal(row.involvedApps[0].external, false)
+  assert.equal(row.involvedApps[1].external, true)
+  assert.equal(row.openSuggestions, 1)
+  assert.equal(row.milestone.state, 'overdue')
+  assert.equal(row.milestone.label, '开发完成逾期')
+  assert.ok(row.updatedAt)
+  assert.equal(all.apps.length, 1)
+
+  const filtered = views.requirementRows(p.id, { app: '发票中心' })
+  assert.equal(filtered.total, 1)
+  assert.equal(filtered.requirements[0].id, target.id)
+  assert.equal(views.requirementRows(p.id, { app: '未登记应用' }).total, 0)
+})
+
 test('tracking groups by stage and builds per-role todos', () => {
   const p = project()
   seedRequirement(p, { status: '需求调研中' })
@@ -98,10 +133,20 @@ test('project profile update is audited and keeps untouched fields', () => {
   assert.equal(before.background, '')
   const updated = views.updateProjectProfile(p.id, { background: '公司级客户管理', systemScope: { applications: ['CRM'] } }, pm)
   assert.equal(updated.background, '公司级客户管理')
-  assert.deepEqual(updated.systemScope, { applications: ['CRM'] })
+  assert.deepEqual(updated.systemScope.applications, ['CRM'])
+  assert.deepEqual(updated.systemScope.platforms, [])
+  assert.equal(updated.synced.length, 1)
+  assert.equal(updated.synced[0].name, 'CRM')
+  const apps = store.all('SELECT name, type FROM applications WHERE project_id = ?', p.id)
+  // The profile scope only names applications; type / description stay for
+  // settings → 应用管理 to fill in later.
+  assert.deepEqual(apps.map((item) => [item.name, item.type]), [['CRM', '']])
+  const again = views.updateProjectProfile(p.id, { systemScope: { applications: ['CRM', '发票中心'] } }, pm)
+  assert.equal(again.synced.length, 1)
+  assert.equal(again.synced[0].name, '发票中心')
   const audits = store.all("SELECT * FROM audits WHERE object_type = 'project' AND object_id = ?", p.id)
-  assert.equal(audits.length, 1)
-  assert.equal(audits[0].action, 'project.profile.update')
+  assert.equal(audits.length, 2)
+  assert.ok(audits.every((row) => row.action === 'project.profile.update'))
 })
 
 test('requirement profile fills leads, which unblocks the later stage gates', () => {
@@ -255,4 +300,126 @@ test('bootstrap identity is idempotent and role normalisation stays stable', () 
   assert.equal(identity.normalizeRole('评审人'), 'reviewer')
   assert.equal(identity.normalizeRole(undefined), 'pm')
   void seedUser
+})
+
+test('overview adds totals, the active iteration, risks, events and a summary', () => {
+  const p = project()
+  const today = new Date()
+  const iso = (offset) => {
+    const date = new Date(today.getTime() + offset * 24 * 3600 * 1000)
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+  }
+  store.run(
+    'INSERT INTO iterations (id, project_id, name, goal, start_date, end_date, capacity_days, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+    'IT-OV', p.id, 'S1', '', iso(-2), iso(6), 10, 'active', store.now(),
+  )
+  const late = seedRequirement(p, { title: '逾期里程碑', status: '开发中', milestones_json: JSON.stringify({ plan: { submittedAt: '2020-01-01' } }) })
+  store.run('UPDATE requirements SET iteration_id = ? WHERE id = ?', 'IT-OV', late.id)
+  const data = views.overview(p.id)
+  assert.equal(data.totals.total, 1)
+  assert.equal(data.activeIteration.name, 'S1')
+  assert.equal(data.activeIteration.requirementCount, 1)
+  assert.ok(data.activeIteration.usedDays >= 1 && data.activeIteration.usedDays <= data.activeIteration.totalDays)
+  assert.ok(data.risks.some((item) => item.type === 'milestone' && item.level === 'mid'))
+  assert.ok(data.summary.lines.length >= 3)
+  assert.ok(Array.isArray(data.recentEvents))
+})
+
+test('deliverables expose the seven categories and include uploaded documents', () => {
+  const p = project()
+  store.run('UPDATE projects SET workspace_path = ? WHERE id = ?', store.dataRoot + '/projects/' + p.id, p.id)
+  const uploaded = docs.saveProjectDoc(p.id, {
+    section: 'functions', name: '功能清单.md', contentBase64: Buffer.from('# 功能清单\n- 导入').toString('base64'),
+  })
+  assert.equal(uploaded.section, 'functions')
+  const design = docs.saveProjectDoc(p.id, {
+    section: 'design', name: '设计规范.md', contentBase64: Buffer.from('# 设计规范').toString('base64'),
+  })
+  assert.ok(design.relPath.includes('设计规范'))
+
+  const all = deliverables.listDeliverables(p.id, { category: 'all', limit: 50 })
+  assert.deepEqual(Object.keys(all.counts), ['all', 'flowchart', 'prototype', 'spec', 'feature-list', 'manual', 'other'])
+  assert.equal(all.counts.all, 2)
+  assert.equal(all.counts['feature-list'], 1)
+  assert.equal(all.counts.other, 1)
+
+  const functions = deliverables.listDeliverables(p.id, { category: 'feature-list', limit: 50 })
+  assert.equal(functions.total, 1)
+  // Switching tabs must not zero the other tabs' counters.
+  assert.equal(functions.counts.all, 2)
+  assert.equal(functions.counts['feature-list'], 1)
+  assert.equal(functions.counts.other, 1)
+  assert.equal(functions.items[0].kindLabel, '功能清单')
+  assert.equal(functions.items[0].doc.previewable, true)
+  assert.equal(functions.items[0].requirementId, null)
+
+  const manual = deliverables.listDeliverables(p.id, { category: 'manual', limit: 50 })
+  assert.equal(manual.total, 0)
+
+  const badExt = () => docs.saveProjectDoc(p.id, { section: 'functions', name: '程序.exe', contentBase64: Buffer.from('x').toString('base64') })
+  assert.throws(badExt, /不支持的文件类型/)
+  const reuploaded = docs.saveProjectDoc(p.id, { section: 'functions', name: '功能清单.md', contentBase64: Buffer.from('# v2').toString('base64') })
+  assert.ok(reuploaded.backup && reuploaded.backup.includes('.history'))
+})
+
+test('design docs accept raster images but not SVG, and images stay preview-only', async () => {
+  const p = project()
+  store.run('UPDATE projects SET workspace_path = ? WHERE id = ?', store.dataRoot + '/projects/' + p.id, p.id)
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+  const saved = docs.saveProjectDoc(p.id, { section: 'design', name: '界面标注.png', contentBase64: png.toString('base64') })
+  assert.ok(saved.relPath.endsWith('界面标注.png'))
+
+  const svg = () => docs.saveProjectDoc(p.id, { section: 'design', name: '图标.svg', contentBase64: Buffer.from('<svg/>').toString('base64') })
+  assert.throws(svg, /不支持的文件类型/)
+
+  const listed = docs.listProjectDocs(p.id)
+  const image = listed.sections.design.items.find((item) => item.name === '界面标注.png')
+  assert.equal(image.previewable, true)
+  assert.equal(image.readable, false)
+
+  const response = await api.handleApi({
+    method: 'GET',
+    pathname: '/previews/doc',
+    query: { projectId: p.id, path: saved.relPath },
+    role: 'pm',
+  })
+  assert.equal(response.status, 200)
+  assert.match(response.raw, /^image\/png/)
+  assert.equal(Buffer.compare(Buffer.from(response.body), png), 0)
+})
+
+test('version report lists bundles and a restart flag through the route', async () => {
+  const response = await api.handleApi({ method: 'GET', pathname: '/version', role: 'pm' })
+  assert.equal(response.status, 200)
+  assert.ok(Array.isArray(response.body.bundles))
+  const kernel = response.body.bundles.find((item) => item.name === 'pmdesk-kernel')
+  assert.ok(kernel && kernel.version)
+  assert.equal(typeof response.body.pendingRestart, 'boolean')
+  assert.ok(response.body.node)
+})
+
+test('project profile reads legacy scope keys and normalizes them', () => {
+  const p = project()
+  store.run(
+    "UPDATE projects SET system_scope_json = ?, enterprise_scope_json = ? WHERE id = ?",
+    JSON.stringify({ enterprise: '统一门户', apps: ['CRM', 'OA'] }),
+    JSON.stringify({ departments: ['销售管理部'] }),
+    p.id,
+  )
+  const profile = views.projectProfile(p.id)
+  assert.deepEqual(profile.systemScope.platforms, ['统一门户'])
+  assert.deepEqual(profile.systemScope.applications, ['CRM', 'OA'])
+  assert.deepEqual(profile.enterpriseScope.provinceCompanies, ['销售管理部'])
+  assert.equal(profile.type, 'product')
+})
+
+test('project profile edits the type and conventions but refuses an unknown type', () => {
+  const p = project()
+  const updated = views.updateProjectProfile(p.id, {
+    type: 'platform',
+    conventions: { branch: 'feature/*', definitionOfDone: '评审通过' },
+  }, pm)
+  assert.equal(updated.type, 'platform')
+  assert.equal(updated.conventions.branch, 'feature/*')
+  assert.throws(() => views.updateProjectProfile(p.id, { type: 'nonsense' }, pm), /项目类型不合法/)
 })

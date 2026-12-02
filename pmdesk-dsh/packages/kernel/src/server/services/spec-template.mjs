@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
+import { assertSpecContract } from './spec-contract.mjs'
 
-export const SPEC_PLACEHOLDERS = ['docTitle', 'docSubtitle', 'toc', 'content', 'footer']
+export const SPEC_PLACEHOLDERS = ['docTitle', 'docSubtitle', 'docNav', 'toc', 'content', 'footer']
 export const REQUIRED_PLACEHOLDERS = ['content']
 export const MAX_SPEC_HTML_BYTES = 10 * 1024 * 1024
 
@@ -30,7 +31,9 @@ table.grid td{padding:8px 10px;border:1px solid var(--line);vertical-align:top}
 .notice ul{margin:6px 0 0;padding-left:18px}
 .warn{color:#b25b00}.ok-note{color:#1f7a4d}
 .page-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-.page-card{border:1px solid var(--line);border-radius:10px;padding:12px}
+.page-card{border:1px solid var(--line);border-radius:10px;padding:12px;margin:0}
+.page-card img{display:block;width:100%;border-radius:6px;background:var(--soft)}
+.thumb-missing{display:flex;align-items:center;justify-content:center;height:120px;background:var(--soft);border:1px dashed var(--line);border-radius:6px;color:var(--muted);font-size:12px}
 .page-meta{display:flex;gap:8px;color:var(--muted);font-size:11px;margin-top:8px;flex-wrap:wrap}
 .proto-link{display:none}
 .wf{display:flex;gap:6px;height:120px;background:#f7f8fa;border-radius:6px;padding:6px;margin-top:6px}
@@ -42,7 +45,7 @@ table.grid td{padding:8px 10px;border:1px solid var(--line);vertical-align:top}
 @media print{.toc{display:none}.wrap{box-shadow:none;max-width:none}.content{padding:0}body{background:#fff}h2{break-after:avoid}.page-card{break-inside:avoid}.req-chapter{break-before:page}}
 @media(max-width:900px){.toc{display:none}.content{padding:20px}.meta-grid,.page-grid{grid-template-columns:1fr}}
 </style></head><body><div class="wrap">
-<nav class="toc"><div class="doc">迭代需求分析说明书</div><div class="sub">{{docSubtitle}}</div>{{toc}}</nav>
+<nav class="toc"><div class="doc">{{docNav}}</div><div class="sub">{{docSubtitle}}</div>{{toc}}</nav>
 <main class="content"><div class="title"><h1>{{docTitle}}</h1>
 <div class="doc-meta">{{docSubtitle}}</div></div>
 {{content}}
@@ -85,7 +88,7 @@ const UNSAFE_PATTERNS = [
   [/<\s*(script|iframe|object|embed|base)\b/i, '脚本或可嵌入标签'],
   [/\son[a-z]+\s*=/i, '事件属性'],
   [/(?:href|src)\s*=\s*(["'])\s*javascript:/i, 'javascript 链接'],
-  [/(?:href|src)\s*=\s*(["'])\s*data:/i, 'data 内联资源'],
+  [/(?:href|src)\s*=\s*(["'])\s*data:(?!image\/(?:png|jpeg|webp);base64,)/i, 'data 内联资源'],
   [/url\(\s*["']?\s*(?:https?:)?\/\//i, '外部样式资源'],
   [/(?:src|href)\s*=\s*(["'])\s*(?:https?:)?\/\//i, '外部资源引用']
 ]
@@ -98,18 +101,19 @@ export function assertSpecSafety(html) {
   }
 }
 
-export function assertSpecStructure(html, { requirementCount = 0 } = {}) {
+export function assertSpecStructure(html, { docType = 'requirement', requirementCount = 0, codes = [] } = {}) {
   if (/<script/i.test(html)) throw templateError('说明书模板包含脚本', 'SPEC_TEMPLATE_UNSAFE')
-  const chapters = (html.match(/class="req-chapter"/g) || []).length
-  const anchors = (html.match(/data-req-id="/g) || []).length
-  const ids = (html.match(/id="req-[^"]+"/g) || []).length
-  if (chapters !== requirementCount || anchors !== requirementCount || ids !== requirementCount) {
-    const e = new Error(`说明书渲染不一致：需求 ${requirementCount} 条，章节 ${chapters}，锚点 ${anchors}`)
-    e.statusCode = 500
-    e.code = 'SPEC_RENDER_INCONSISTENT'
-    e.details = { requirementCount, chapters, anchors, ids }
-    throw e
+  if (docType === 'iteration' && requirementCount) {
+    const chapters = (html.match(/class="req-chapter"/g) || []).length
+    const anchors = (html.match(/data-req-id="/g) || []).length
+    const ids = (html.match(/id="req-[^"]+"/g) || []).length
+    if (chapters !== requirementCount || anchors !== requirementCount || ids !== requirementCount) {
+      const e = new Error(`说明书渲染不一致：需求 ${requirementCount} 条，章节 ${chapters}，锚点 ${anchors}`)
+      e.statusCode = 500
+      e.code = 'SPEC_RENDER_INCONSISTENT'
+      e.details = { requirementCount, chapters, anchors, ids }
+      throw e
+    }
   }
-  if (!/id="overview"/.test(html)) throw templateError('说明书缺少迭代总览章节')
-  if (!/id="appendix-a"/.test(html)) throw templateError('说明书缺少附录章节')
+  return assertSpecContract(html, { docType, codes })
 }

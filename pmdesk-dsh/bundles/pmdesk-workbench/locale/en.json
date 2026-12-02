@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "title": "Pmdesk workbench",
+    "description": "Requirement workbench page, sidebar entry and proposal card: one requirement per session, with a structured preview beside the conversation."
+  },
   "workbench.title": "Pmdesk",
   "workbench.empty": "Select a requirement or register one.",
   "panel.label": "Pmdesk"

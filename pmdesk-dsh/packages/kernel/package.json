@@ -12,6 +12,7 @@
     "test": "node --test \"test/*.test.mjs\""
   },
   "dependencies": {
-    "docx": "^9.16.1"
+    "docx": "^9.16.1",
+    "fflate": "^0.8.2"
   }
 }

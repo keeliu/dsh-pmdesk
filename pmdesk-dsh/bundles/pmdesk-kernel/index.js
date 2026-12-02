@@ -18,7 +18,9 @@ function resolveDataDir() {
   return process.env.PMDESK_DATA_DIR || path.join(os.homedir(), '.dsh', 'pmdesk')
 }
 
-function readBody(req, limit = 64 * 1024 * 1024) {
+// 50 MB uploads arrive base64-encoded inside JSON (~4/3 expansion), so the
+// host must accept bodies larger than the document limit itself.
+function readBody(req, limit = 96 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let size = 0
@@ -54,7 +56,13 @@ export function apply(ctx) {
     kernel.identity.ensureBootstrap()
     try {
       const seeded = kernel.skills.ensureSeedSkills()
-      if (seeded.imported) ctx.logger?.info?.(`pmdesk seed skills imported: ${seeded.count}`)
+      if (seeded.imported) {
+        const pack = seeded.pack ? `${seeded.pack.name}@${seeded.pack.version}` : 'seed'
+        const refreshed = seeded.materialize ? seeded.materialize.projects.length : 0
+        ctx.logger?.info?.(`pmdesk seed skills synced: ${pack}, ${seeded.count} skills, ${refreshed} projects refreshed`)
+      } else if (seeded.error) {
+        ctx.logger?.warn?.(`pmdesk seed skills failed: ${seeded.error}`)
+      }
     } catch (error) {
       ctx.logger?.warn?.(`pmdesk seed skills failed: ${error.message}`)
     }

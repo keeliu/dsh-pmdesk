@@ -77,6 +77,10 @@ export function iterationDetailV2(iterationId) {
     specs: specs.map((row) => ({
       id: row.id, version: row.version, status: row.status, stale: row.stale === 1,
       requirementCount: row.requirement_count, createdAt: row.created_at,
+      mode: row.mode, skillSlug: row.skill_slug, skillVersion: row.skill_version,
+      publishedAt: row.published_at,
+      formats: parseJson(row.formats_json, {}),
+      missing: parseJson(row.missing_json, []),
     })),
   }
 }

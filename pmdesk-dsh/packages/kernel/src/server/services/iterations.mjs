@@ -2,18 +2,21 @@
  * Iteration domain: planning, scope, capacity, release and close.
  *
  * Candidate rules are enforced in the kernel, not in the UI: a requirement can
- * enter an iteration from 待开发 onwards, must not be closed/discarded/suspended,
- * and must have no unresolved review suggestion.
+ * enter an iteration once it has entered requirement analysis (待需求分析 and
+ * later), must not be closed/discarded/suspended, and must have no unresolved
+ * review suggestion.
  */
-import { all, get, run, now, uid, nextCounter, logEvent } from '../db.mjs'
+import { all, get, run, now, uid, nextCounter, logEvent, parseJson } from '../db.mjs'
 import {
-  ITERATION_ELIGIBLE_INDEX,
+  isIterationEligible,
   STATUS_INDEX,
+  STAGES,
   EXCEPTION_STATES,
   requireAction,
   recordAudit,
 } from '../core.mjs'
-import { listRequirements } from '../repo.mjs'
+import { MILESTONE_FIELDS, MILESTONE_KEYS, normalizeMilestones, applyMilestones } from './milestones.mjs'
+import { listRequirements, requirementQualitySummary } from '../repo.mjs'
 import { markIterationSpecsStale } from './iteration-spec.mjs'
 
 const ITERATION_STATUSES = ['planning', 'released', 'closed']
@@ -47,6 +50,21 @@ export function iterationView(row) {
     capacityDays: Number(row.capacity_days) || 0,
     status: row.status,
     statusLabel: ITERATION_STATUS_LABELS[row.status] || row.status,
+    purpose: row.purpose || '',
+    scope: (() => {
+      try {
+        return JSON.parse(row.scope_json || '{}')
+      } catch {
+        return {}
+      }
+    })(),
+    roles: (() => {
+      try {
+        return JSON.parse(row.roles_json || '{}')
+      } catch {
+        return {}
+      }
+    })(),
     ownerId: row.owner_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at || row.created_at,
@@ -147,27 +165,154 @@ export function updateIteration(iterationId, patch = {}, actor) {
   return iterationDetail(iterationId)
 }
 
+const SHIPPED = ['全国推广中', '已关闭']
+
+function dateText(value = new Date()) {
+  return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`
+}
+
+function daysBetween(from, to) {
+  const start = Date.parse(`${from}T00:00:00`)
+  const end = Date.parse(`${to}T00:00:00`)
+  if (Number.isNaN(start) || Number.isNaN(end)) return 0
+  return Math.round((end - start) / 86400000)
+}
+
+function milestoneSummaryOf(ms, today) {
+  const overdue = MILESTONE_FIELDS.find((field) => ms.plan[field.key] && !ms[field.key] && ms.plan[field.key] < today)
+  if (overdue) return { state: 'overdue', label: `${overdue.short}逾期`, at: ms.plan[overdue.key] }
+  const done = [...MILESTONE_FIELDS].reverse().find((field) => ms[field.key])
+  if (done) return { state: 'done', label: done.short, at: ms[done.key] }
+  return { state: 'none', label: '', at: '' }
+}
+
+function userNamesOf(ids) {
+  const map = {}
+  for (const id of ids.filter(Boolean)) {
+    const row = get('SELECT name FROM users WHERE id = ?', id)
+    if (row) map[id] = row.name
+  }
+  return map
+}
+
+function openSuggestionCounts(ids) {
+  if (!ids.length) return {}
+  const marks = ids.map(() => '?').join(',')
+  const counts = {}
+  for (const row of all(
+    `SELECT requirement_id, COUNT(*) AS n FROM suggestions
+     WHERE status IN ('待处理','处理中','不采纳待确认') AND requirement_id IN (${marks})
+     GROUP BY requirement_id`,
+    ...ids,
+  )) counts[row.requirement_id] = row.n
+  return counts
+}
+
 export function iterationDetail(iterationId) {
   const row = getIteration(iterationId)
-  const requirements = all('SELECT * FROM requirements WHERE iteration_id = ? ORDER BY created_at ASC', iterationId)
-    .map((item) => ({
+  const today = dateText()
+  const raw = all('SELECT * FROM requirements WHERE iteration_id = ? ORDER BY created_at ASC', iterationId)
+  const roleRows = raw.map((item) => parseJson(item.roles_json, {}) || {})
+  const names = userNamesOf(raw.map((item) => item.owner_id).concat(roleRows.flatMap((roles) => Object.values(roles))))
+  const suggestions = openSuggestionCounts(raw.map((item) => item.id))
+  const analysisSet = new Set(all(
+    `SELECT DISTINCT requirement_id FROM requirement_versions WHERE requirement_id IN (${raw.map(() => '?').join(',') || 'NULL'})`,
+    ...raw.map((item) => item.id),
+  ).map((item) => item.requirement_id))
+  const prototypeSet = new Set(all(
+    `SELECT DISTINCT requirement_id FROM prototypes WHERE status = 'confirmed' AND requirement_id IN (${raw.map(() => '?').join(',') || 'NULL'})`,
+    ...raw.map((item) => item.id),
+  ).map((item) => item.requirement_id))
+
+  const requirements = raw.map((item, index) => {
+    const roles = roleRows[index]
+    const ms = normalizeMilestones(parseJson(item.milestones_json, {}))
+    return {
       id: item.id,
       code: item.code,
       title: item.title,
       status: item.status,
       statusIndex: STATUS_INDEX[item.status] ?? null,
       ownerId: item.owner_id,
-      estimateDays: (() => {
-        try {
-          return Number(JSON.parse(item.priority_json || '{}').estimateDays) || 0
-        } catch {
-          return 0
-        }
-      })(),
-    }))
+      ownerName: names[item.owner_id] || '',
+      productManager: names[roles.pm] || '',
+      estimateDays: Number(parseJson(item.priority_json, {}).estimateDays) || 0,
+      priorityGrade: parseJson(item.priority_json, {}).grade || '',
+      milestone: milestoneSummaryOf(ms, today),
+      coverage: { analysis: analysisSet.has(item.id), prototype: prototypeSet.has(item.id) },
+      openSuggestions: suggestions[item.id] || 0,
+    }
+  })
   const plannedDays = requirements.reduce((sum, item) => sum + item.estimateDays, 0)
   const capacityDays = Number(row.capacity_days) || 0
-  const blockers = requirements.filter((item) => EXCEPTION_STATES.includes(item.status))
+  const doneCount = requirements.filter((item) => SHIPPED.includes(item.status)).length
+  const totalDays = row.start_date && row.end_date ? Math.max(1, daysBetween(row.start_date, row.end_date) + 1) : 0
+  const usedDays = row.start_date
+    ? Math.min(totalDays || 0, Math.max(0, daysBetween(row.start_date, today) + 1))
+    : 0
+  const specPublished = get(
+    "SELECT id, version FROM iteration_specs WHERE iteration_id = ? AND status = 'published' AND stale = 0 ORDER BY version DESC LIMIT 1",
+    iterationId,
+  )
+  const analysisDone = requirements.filter((item) => item.coverage.analysis).length
+  const prototypeDone = requirements.filter((item) => item.coverage.prototype).length
+  const pct = (done, total) => (total ? Math.round((done / total) * 100) : 0)
+
+  const statusDistribution = [
+    ...STAGES.map((stage) => ({
+      status: stage.name,
+      index: stage.index,
+      count: requirements.filter((item) => item.status === stage.name).length,
+    })),
+    ...['挂起', '已关闭'].map((name) => ({
+      status: name,
+      index: null,
+      count: requirements.filter((item) => item.status === name).length,
+    })),
+  ].filter((item) => item.count > 0)
+
+  const milestones = []
+  for (const item of raw) {
+    const ms = normalizeMilestones(parseJson(item.milestones_json, {}))
+    for (const field of MILESTONE_FIELDS) {
+      const planDate = ms.plan[field.key] || ''
+      const actualDate = ms[field.key] || ''
+      if (!planDate && !actualDate) continue
+      milestones.push({
+        requirementId: item.id,
+        code: item.code,
+        title: item.title,
+        field: field.key,
+        label: field.short,
+        planDate,
+        actualDate,
+        state: actualDate ? 'done' : planDate < today ? 'overdue' : 'pending',
+      })
+    }
+  }
+  milestones.sort((a, b) => String(a.planDate || a.actualDate).localeCompare(String(b.planDate || b.actualDate)))
+
+  const blockerItems = []
+  if (row.status !== 'closed' && row.end_date && row.end_date < today) {
+    blockerItems.push({ type: 'iteration-overdue', level: 'high', code: row.code, title: `迭代已超过结束日期 ${row.end_date}`, requirementId: null, since: row.end_date })
+  }
+  for (const item of raw) {
+    const ms = normalizeMilestones(parseJson(item.milestones_json, {}))
+    if (item.status === '挂起') {
+      blockerItems.push({ type: 'suspended', level: 'high', code: item.code, title: item.title, detail: '需求处于挂起状态', requirementId: item.id, since: item.stall_since || '' })
+    } else if (!EXCEPTION_STATES.includes(item.status) && item.stall_since && daysBetween(item.stall_since, today) > 7) {
+      blockerItems.push({ type: 'stalled', level: 'high', code: item.code, title: item.title, detail: `停滞 ${daysBetween(item.stall_since, today)} 天`, requirementId: item.id, since: item.stall_since })
+    }
+    for (const field of MILESTONE_FIELDS) {
+      const planDate = ms.plan[field.key]
+      if (planDate && !ms[field.key] && planDate < today) {
+        blockerItems.push({ type: 'milestone', level: 'mid', code: item.code, title: item.title, detail: `${field.short}计划 ${planDate} 已逾期`, requirementId: item.id, since: planDate })
+      }
+    }
+  }
+  blockerItems.sort((a, b) => (a.level === b.level ? 0 : a.level === 'high' ? -1 : 1))
+
+  const blockersLegacy = requirements.filter((item) => EXCEPTION_STATES.includes(item.status))
   const specs = all('SELECT * FROM iteration_specs WHERE iteration_id = ? ORDER BY version DESC', iterationId)
     .map((spec) => ({
       id: spec.id,
@@ -186,15 +331,48 @@ export function iterationDetail(iterationId) {
       publishedAt: spec.published_at,
       createdAt: spec.created_at,
     }))
+  const qualityRows = requirements.map((item) => ({
+    id: item.id,
+    code: item.code,
+    title: item.title,
+    ...requirementQualitySummary(item.id),
+  }))
+  const quality = {
+    pass: qualityRows.filter((item) => item.status === 'pass').length,
+    blocked: qualityRows.filter((item) => item.status === 'blocked'),
+    unchecked: qualityRows.filter((item) => item.status === 'unchecked'),
+    unpublished: qualityRows.filter((item) => item.status === 'unpublished'),
+    ready: qualityRows.length > 0 && qualityRows.every((item) => item.status === 'pass'),
+  }
   return {
     iteration: iterationView(row),
     requirements,
+    quality,
     plannedDays,
     remainingDays: Math.max(0, capacityDays - plannedDays),
     overCapacity: plannedDays > capacityDays,
-    blockers: blockers.map((item) => ({ id: item.id, code: item.code, status: item.status })),
+    blockers: blockersLegacy.map((item) => ({ id: item.id, code: item.code, status: item.status })),
+    blockerItems: blockerItems.slice(0, 20),
+    metrics: {
+      capacityDays,
+      plannedDays,
+      utilization: capacityDays ? Math.round((plannedDays / capacityDays) * 100) : null,
+      totalDays,
+      usedDays,
+      progress: totalDays ? Math.min(100, Math.round((usedDays / totalDays) * 100)) : null,
+      total: requirements.length,
+      doneCount,
+      completionRate: pct(doneCount, requirements.length),
+    },
+    coverage: {
+      analysis: { done: analysisDone, total: requirements.length, pct: pct(analysisDone, requirements.length) },
+      prototype: { done: prototypeDone, total: requirements.length, pct: pct(prototypeDone, requirements.length) },
+      spec: { published: Boolean(specPublished), version: specPublished ? specPublished.version : null, total: requirements.length },
+    },
+    statusDistribution,
+    milestones: milestones.slice(0, 60),
     specs,
-    canRelease: row.status === 'planning' && requirements.length > 0 && plannedDays <= capacityDays && blockers.length === 0,
+    canRelease: row.status === 'planning' && requirements.length > 0 && plannedDays <= capacityDays && blockersLegacy.length === 0,
   }
 }
 
@@ -205,7 +383,7 @@ export function candidates(projectId, iterationId) {
     .filter((item) => {
       if (item.iteration_id) return false
       if (EXCEPTION_STATES.includes(item.status)) return false
-      if ((STATUS_INDEX[item.status] ?? -1) < ITERATION_ELIGIBLE_INDEX) return false
+      if (!isIterationEligible(item.status)) return false
       const open = get("SELECT id FROM suggestions WHERE requirement_id = ? AND status = '待处理' LIMIT 1", item.id)
       return !open
     })
@@ -230,8 +408,8 @@ export function assignRequirement(iterationId, requirementId, actor) {
   if (EXCEPTION_STATES.includes(requirement.status)) {
     throw fail(400, `需求处于「${requirement.status}」，不能排期`, 'REQUIREMENT_NOT_PLANNABLE')
   }
-  if ((STATUS_INDEX[requirement.status] ?? -1) < ITERATION_ELIGIBLE_INDEX) {
-    throw fail(400, '需求至少要进入「待开发」才能排期', 'REQUIREMENT_NOT_READY')
+  if (!isIterationEligible(requirement.status)) {
+    throw fail(400, '需求还在澄清环节，先完成澄清并进入需求分析才能排期', 'REQUIREMENT_NOT_READY')
   }
   if (get("SELECT id FROM suggestions WHERE requirement_id = ? AND status = '待处理' LIMIT 1", requirementId)) {
     throw fail(400, '需求还有未闭环的评审建议，不能排期', 'SUGGESTION_OPEN')
@@ -262,6 +440,46 @@ export function unassignRequirement(iterationId, requirementId, actor) {
     { iterationId }, { iterationId: null })
   markIterationSpecsStale(iterationId, '需求范围已变化，请重新生成迭代说明书')
   return iterationDetail(iterationId)
+}
+
+/** Batch progress maintenance: one milestone date for the selected requirements. */
+export function batchMilestones(iterationId, { requirementIds, field, date } = {}, actor) {
+  requireAction(actor?.role, 'milestone.edit')
+  const iteration = getIteration(iterationId)
+  if (iteration.status !== 'planning') throw fail(409, '已发布的迭代不能维护进展', 'ITERATION_LOCKED')
+  if (!MILESTONE_KEYS.includes(field)) throw fail(400, '里程碑字段不合法', 'MILESTONE_FIELD_INVALID', { fields: MILESTONE_KEYS })
+  const value = String(date || '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(value))) {
+    throw fail(400, '日期必须是 YYYY-MM-DD', 'MILESTONE_DATE_INVALID')
+  }
+  const ids = [...new Set(Array.isArray(requirementIds) ? requirementIds : [])]
+  if (!ids.length) throw fail(400, '先选择要维护的需求', 'MILESTONE_IDS_REQUIRED')
+  const results = []
+  for (const id of ids) {
+    const row = get('SELECT * FROM requirements WHERE id = ? AND iteration_id = ?', id, iterationId)
+    if (!row) {
+      results.push({ id, ok: false, error: '需求不在该迭代中' })
+      continue
+    }
+    const current = parseJson(row.milestones_json, {}) || {}
+    const applied = applyMilestones(current, { [field]: value }, { by: actor?.name })
+    if (!applied.ok) {
+      results.push({ id, code: row.code, ok: false, error: applied.issues.map((issue) => issue.message).join('；') })
+      continue
+    }
+    run('UPDATE requirements SET milestones_json = ?, updated_at = ? WHERE id = ?', JSON.stringify(applied.milestones), now(), id)
+    recordAudit({ user: actor, projectId: iteration.project_id }, 'requirement.milestones', 'requirement', id, current, applied.milestones)
+    results.push({ id, code: row.code, ok: true })
+  }
+  const succeeded = results.filter((item) => item.ok).length
+  logEvent({
+    projectId: iteration.project_id, requirementId: null, type: 'iteration-milestones',
+    message: `批量维护进展：成功 ${succeeded} 条，失败 ${results.length - succeeded} 条`,
+    payload: { iterationId, field, date: value, succeeded, failed: results.length - succeeded },
+    actorId: actor?.id || null,
+  })
+  markIterationSpecsStale(iterationId, '需求进展已变化，请重新生成迭代说明书')
+  return { succeeded, failed: results.length - succeeded, results }
 }
 
 export function closeIteration(iterationId, actor) {

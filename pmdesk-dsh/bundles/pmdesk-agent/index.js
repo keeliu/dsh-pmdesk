@@ -10,6 +10,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { SKILLS, SKILL_PACK } from './skills.mjs'
+import * as permission from './permission.mjs'
 
 const STAGE_LABELS = {
   clarify: '需求澄清',
@@ -37,20 +38,21 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
 5. 先用 pmdesk_query 读取需求现状与缺口，再决定下一步；一次只推进一个环节。
 6. 澄清一次最多问 4 个问题，每题 2–4 个选项；提出方需要企业、部门、姓名、级别四项齐全。
 7. 需要用户确认时明确说明「确认后才会写库」，不要用模糊措辞代替确认。
-8. 需求工作台就在本会话的「Pmdesk」视图里（左会话、右结构化预览）。**确认入口就是本会话**：用户回复「确认」后你调用 pmdesk_confirm_action，不要引导用户去页面点按钮；确认后无需重复提交。
+8. 需求工作台就在本会话的「Pmdesk」视图里（左会话、右结构化预览）。确认有两种等效入口：用户在页面卡片上点「确认」直接写库；用户在本会话回复「确认」时你调用 pmdesk_confirm_action，宿主会弹出审批，审批通过才写库。两者只做一次，不要重复提交。
 9. 当前会话已绑定项目与需求；pmdesk_query 可查 projects / project / requirements / iterations / iteration / deliverables / skills。
 10. 项目、迭代、交付物与技能绑定都是只读事实；要创建项目或迭代、分配迭代、导出交付物，仍用 pmdesk_propose_action 提交提案（create_project / create_iteration / assign_iteration / export_deliverable）。
 11. 绑定到当前项目的技能已经物化到项目目录，按 DSH 技能目录正常调用；不要自行读取数据库或文件系统绕过工具。
 12. 产物文档（Markdown）就在会话工作区的 outputs/ 下：用户在会话里确认过的内容，要用文件工具直接改写对应 .md（路径以 pmdesk_query kind=outputs 返回的 relPath 为准），改完用一句话说明改了哪几段；不要只复述结论，也不要声称已改而实际没写。
 13. 产物文件不是业务事实：改 .md 只影响文档，不会改澄清字段、状态或分析版本；这些仍然只能通过提案 + 确认。
-14. 用户在本会话里明确确认（「确认」「可以」「就这样」）时，调用 pmdesk_confirm_action 应用对应 pending 提案；用户没有明确确认时绝不调用，也不要替用户假设同意。
+14. 用户在本会话里明确确认（「确认」「可以」「就这样」）时，调用 pmdesk_confirm_action 应用对应 pending 提案；用户没有明确确认时绝不调用，也不要替用户假设同意。该工具会触发宿主审批；审批被拒绝或取消时提案仍是 pending，如实转告用户，不要重试。
 15. 待确认的澄清内容会实时显示在工作台右栏（标「待确认」）；确认后才写库，整份澄清确认入池后才分配需求编号，然后才进入需求分析。
 16. 提案载荷必须使用下列字段名（照抄，不要自创中文键）：
     - update_clarification：{"values":{"roles":"","goal":"","scope":"","boundary":"","acceptance":"","requester":{"enterprise":"","department":"","name":"","level":"high|middle|basic"},"involvedApps":["CRM"]}}；只填这一步谈到的字段即可。
     - confirm_requirement：{}
-    - generate_analysis：{"analysis":{"description":"","flows":[""],"functions":[{"name":"动词+名词"}],"rules":[""],"supportFunctions":[""],"integration":"","acceptance":""}}
+    - generate_analysis：{"analysis":{"description":"","flows":[""],"functions":[{"name":"动词+名词","acceptance":""}],"applicationDesigns":[{"name":"项目内应用名","summary":"","functions":[{"name":"","module":"","description":"","acceptance":"","fields":[{"name":"","type":"文本|数字|日期|枚举|金额|附件|布尔","required":true,"note":""}],"states":[{"name":"默认|校验失败|成功","description":""}],"interactions":[""]}],"rules":[""],"supportFunctions":[""]}],"integrationSystems":[{"system":"项目外系统名","direction":"入|出|双向","description":"","items":[{"name":"集成功能点","detail":""}]}],"rules":[""],"supportFunctions":[""],"integration":"","acceptance":[""],"diagramPlan":[{"type":"business|function|dataflow|architecture|sequence","title":"","scenario":"","refs":["functions:功能名"]}]}}；项目内应用写 applicationDesigns，清单外系统写 integrationSystems，范围以 pmdesk_query kind=applications 为准；fields/states/interactions 是原型与说明书的直接来源。
     - update_analysis：{"analysis":{…同上，只写要改的字段}}
-    - generate_prototype：{"pages":[{"name":"页面名","functions":["该页的功能说明"]}]}
+    - generate_flowchart：{"analysisVersion":1,"title":"图题","diagramType":"business|architecture|function|dataflow|sequence","basis":{"scenario":"这次生成所依据的业务场景（不少于10字）","refs":["flows:进入结算→查券","functions:查询可用优惠券"]},"steps":[{"name":"","kind":"start|step|decision|end|data|actor|system","note":"","lane":"角色或系统","branches":[{"label":"通过","steps":[{"name":"","kind":"step"}]}]}],"renderer":"prd-visuals|archify","html":"<可选：archify 产出的自包含 HTML，未产出则省略>"}
+    - generate_prototype：{"analysisVersion":1,"designSpec":{"applications":[{"name":"项目内应用名","sources":["应用目录/设计规范/设计规范.md"],"tokens":{"accent":"#2b6cff","text":"#1f2329","muted":"#646a73","background":"#f7f8fa","border":"#dee0e3","radius":"10px","fontFamily":"-apple-system","fontSize":"13px"}}]},"pages":[{"name":"页面名","app":"项目内应用名","module":"模块名（必填）","functions":["该页的功能说明"],"states":[{"name":"默认","description":""}],"interactions":[""]}]}；页面功能必须是当前分析中的功能名，说明/字段/状态/交互缺省时从分析继承。
     - revise_prototype：{"instruction":"改什么"}
     - start_review：{"reviewers":["姓名","姓名"]}（至少 2 人）
     - add_annotation：{"section":"","content":"","suggestion":{"title":"","detail":"","expected":""}}
@@ -58,10 +60,10 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
     - request_change：{"reason":"","content":""}
     - schedule：{"iterationId":"IT-..."}
     - link_related：{"ids":["R-..."]}
-17. 各环节用已注册技能推进，产物按技能定义的结构生成：澄清 prd-discovery（追问用 grill-me / grilling）；分析 prd-context → prd-analysis（设计规范补 prd-design-spec）；流程图 prd-visuals / archify；原型 prd-prototype；评审核对 prd-quality。流程图与原型产物是自包含 HTML，生成后同步到 outputs/ 便于预览。
+17. 各环节先加载对应技能（pmdesk_skill，带上 requirementId），再提交提案：分析 generate_analysis / update_analysis → prd-analysis；流程图 generate_flowchart → prd-visuals 或 archify；原型 generate_prototype → prd-prototype；说明书环节固定为 生成（generate_spec → prd-assemble）→ 质检（run_spec_quality → prd-quality）→ 发布（publish_spec），质检报告未通过时不得提交发布。generate_spec 返回 SPEC_ANALYSIS_INCOMPLETE 时按 details.gaps 先补分析（applicationDesigns、functions:<名称>、diagramPlan），补齐前不要反复重试生成。质检报告里的阻断项按 location/issue/action 逐条修复后再重新生成并质检，DIA-01 为建议项可后补。评审前核对 → prd-quality。技能正文是该环节的结构与规则来源；未加载会被拒绝。澄清用 prd-discovery（追问 grill-me / grilling），分析前可用 prd-context 读上下文。
 18. 只有 pmdesk_confirm_action 返回 applied 时才能说「已保存 / 已写库」；提案是 pending 时只能说「待确认」，工具报错时必须原样说明错误并给出下一步。不要凭推测宣称已保存——右侧预览是唯一事实来源，你说保存后用户会立刻去看。
-19. 流程图 / 架构图 / 集成关系图与界面原型必须由技能产出，不要自己临时拼 HTML：先按 prd-visuals（或 archify）给出 diagram_plan，再按 prd-prototype 的页面结构生成自包含 HTML（无脚本、无外链、样式内联），写入 outputs/ 对应目录。内核的确定性渲染器只是兜底，用户要求「用技能生成」时说明本次用了哪个技能。
-20. 产品基线与设计规范是项目工作区里的文件（产品基线/ 与 设计规范/ 目录）：查看先说「在设置 → 产品基线 / 设计规范」，更新时用文件工具写具体文件，并在回复里列出改了哪些文件、依据是什么（历史文档、截图、链接或刚完成的迭代）。
+19. 流程图与原型都由技能产出，且必须先读已确认分析再生成。流程图：按图类型核对 flows / applicationDesigns / diagramPlan 中对应的一项，basis.refs 的每一项都要能在当前分析中解析，并带上 analysisVersion；archify（或 prd-visuals）产出的自包含 HTML 随提案 html 字段提交，内核清洗后入库并记录技能；没有 HTML 时内核按 steps 渲染，判断分支写 branches、角色/系统写 lane。原型：先用 pmdesk_query kind=docs 读取设计规范，再按分析功能逐条组织页面，页面功能名不得超出分析，字段/状态/交互缺省从分析继承。生成被拒时（ANALYSIS_VERSION_STALE / PROTOTYPE_FUNCTION_UNKNOWN / FLOWCHART_BASIS_UNKNOWN）原样转述错误与定位，先补分析再重试。回复里说明本次使用的技能、版本与规范来源，不要声称自己写了文件。
+20. 项目记忆是 markdown：索引在 kernel（project_memory_docs），正文在 <工作区>/项目画像|产品基线|设计规范。项目画像只有项目级；产品基线、设计规范既有项目级兜底，也可按应用（应用/中心/平台）各自维护。整理时先 pmdesk_query kind=memory 读取现状与 stale 状态（应用级传 applicationId；resolvedFrom=project 表示当前读到的是项目兜底稿），按类型加载技能（画像 prd-analysis、基线 pmdesk-baseline、设计规范 prd-design-spec），生成正文后以 generate_memory_doc 提案提交 {projectId, kind, applicationId?, name?, content, basis[], skillVersion?}；应用级只允许 kind=baseline|design-spec，人工确认后内核才写文件，同一内容重复确认返回 MEMORY_UNCHANGED。需求分析、原型、说明书前先读记忆文档，应用相关任务优先读该应用自己的基线/设计规范。不要直接改这些文件。
 21. 预览类诉求优先走宿主侧栏：产物已落盘就用侧栏预览（HTML/Markdown/Word/PDF 都支持）；拿不到会话绑定时说明原因并给出「先在需求管理里打开一次会话」的下一步。`
 
 const REQUIREMENT_ID = { type: 'string', description: '需求 id（R-...）' }
@@ -71,10 +73,12 @@ const ACTIONS = [
   'confirm_requirement',
   'generate_analysis',
   'update_analysis',
+  'generate_flowchart',
   'generate_prototype',
   'revise_prototype',
   'confirm_prototype',
   'generate_spec',
+  'run_spec_quality',
   'publish_spec',
   'start_review',
   'add_annotation',
@@ -87,7 +91,77 @@ const ACTIONS = [
   'create_iteration',
   'assign_iteration',
   'export_deliverable',
+  'publish_baseline',
+  'generate_memory_doc',
 ]
+
+const PROJECT_SESSION_PREFIX = 'pmdesk-project-'
+
+/** Project sessions embed a workspace hash; the project id is the part before it. */
+function projectIdOfSession(sessionId) {
+  const id = String(sessionId || '')
+  if (!id.startsWith(PROJECT_SESSION_PREFIX)) return null
+  return id.slice(PROJECT_SESSION_PREFIX.length).replace(/-ws-[0-9a-f]{8}$/i, '')
+}
+
+/** Stages that refuse a proposal until the matching skill was loaded in-session. */
+const SKILL_GATES = {
+  generate_analysis: { any: ['prd-analysis'], label: '需求分析' },
+  update_analysis: { any: ['prd-analysis'], label: '需求分析' },
+  generate_flowchart: { any: ['prd-visuals', 'archify'], label: '流程图' },
+  generate_prototype: { any: ['prd-prototype'], label: '界面原型' },
+  generate_spec: { any: ['prd-assemble'], label: '说明书' },
+  run_spec_quality: { any: ['prd-quality'], label: '说明书质检' },
+  generate_memory_doc: { any: ['prd-analysis', 'pmdesk-baseline', 'prd-design-spec'], label: '项目记忆' },
+}
+
+/** Skills whose bundle SKILL.md is the single source written over the pack copy. */
+const ADAPTED_SKILLS = new Set(['prd-analysis', 'prd-visuals', 'prd-prototype', 'prd-quality', 'prd-assemble', 'pmdesk-baseline', 'prd-design-spec'])
+
+function skillMarkdown(skill) {
+  return [
+    '---',
+    `name: ${skill.name}`,
+    `description: ${JSON.stringify(skill.description)}`,
+    `whenToUse: ${JSON.stringify(skill.whenToUse)}`,
+    `pack: ${SKILL_PACK.name}@${SKILL_PACK.version}`,
+    '---',
+    '',
+    skill.content,
+    '',
+  ].join('\n')
+}
+
+/** Rewrite the materialized SKILL.md so the session reads the adapted rules. */
+function syncAdaptedSkills(root) {
+  let written = 0
+  for (const skill of SKILLS) {
+    if (!ADAPTED_SKILLS.has(skill.name)) continue
+    const file = path.join(root, '.dsh', 'skills', skill.name, 'SKILL.md')
+    if (!fs.existsSync(path.dirname(file))) continue
+    try {
+      fs.writeFileSync(file, skillMarkdown(skill), 'utf8')
+      written += 1
+    } catch {
+      /* a read-only workspace keeps the pack copy */
+    }
+  }
+  return written
+}
+
+const PROJECT_PROMPT_SECTION = `## pmdesk 知识库维护
+
+你在 pmdesk 项目知识库会话里工作：把项目内散落的材料汇总成一份与实际情况一致的产品基线。
+
+规则：
+1. 先用 pmdesk_query（kind=knowledge）读取知识库材料：全部上传文档（产品基线、设计规范、功能清单、操作手册，含所属应用）、已上线需求的文档（需求分析、说明书、原型）与既有产品基线。材料较多时优先读最近更新的文件。
+2. 产品基线只通过 pmdesk_propose_action（action=publish_baseline）提交：payload 必须包含 {"projectId":"<项目 id>","name":"产品基线-YYYY-MM-DD.md","content":"<Markdown 正文>","basis":["<依据文件的 relPath 或需求编号>"]}。清单外的动作会被拒绝。
+3. 提案在用户确认前不落盘。不要声称已写入，也不要用文件工具绕过提案直接改产品基线目录。
+4. 基线正文用 Markdown，结构建议：产品概览、应用与模块清单、已上线能力、关键业务流程、待完善与差异点、依据材料。只根据材料中能核实的事实写作，不确定的条目写「材料未覆盖」，不要编造。
+5. 用户在会话里明确确认后，调用 pmdesk_confirm_action 应用提案；未明确确认时不要调用。
+6. 需要补充材料时，告知用户应上传到设置 → 应用管理对应的文档类型，而不是自行推测。`
+
+const KNOWLEDGE_PROMPT_HINT = '知识库材料已按「上传文档 → 已上线需求 → 既有基线」的顺序列出；basis 请引用 relPath 或需求编号。'
 
 function textResult(text) {
   return [{ type: 'text', text }]
@@ -101,34 +175,181 @@ export function apply(ctx) {
 
   const ready = import('@pmdesk/kernel')
   const handles = new Map()
+  const composedAgents = new WeakSet()
+  // Skill loads are per conversation (requirement or project), process-lifetime.
+  const skillUsage = new Map()
+  // Sessions whose agent is created before the binding row exists. The scope is
+  // registered before create/resume so agent/created can compose in time.
+  const pendingScopes = new Map()
 
-  // --- prompt ---------------------------------------------------------------
-  ctx.effect(() =>
-    ctx.systemPrompt.section({
-      name: 'pmdesk:workbench',
-      order: 1200,
-      text: PROMPT_SECTION,
-    }),
-  )
-
-  // --- skills ---------------------------------------------------------------
-  for (const skill of SKILLS) {
-    ctx.effect(() =>
-      ctx.skills.register({
-        name: skill.name,
-        description: skill.description,
-        whenToUse: skill.whenToUse,
-        content: skill.content,
-        source: 'runtime',
-        invocation: { modelInvocable: true, userInvocable: true },
-        metadata: { pack: `${SKILL_PACK.name}@${SKILL_PACK.version}`, label: skill.label, stages: skill.stages },
-      }),
-    )
+  function scopeOfRequirement(requirement) {
+    if (!requirement) return null
+    return {
+      requirementId: requirement.id,
+      code: requirement.code || null,
+      title: requirement.title || '',
+      projectId: requirement.project_id || null,
+    }
   }
 
-  // --- tools ----------------------------------------------------------------
-  ctx.effect(() =>
-    ctx.tools.register({
+  function scopeText(scope) {
+    return `${scope.code || scope.requirementId}「${scope.title || '（无标题）'}」（${scope.requirementId}）`
+  }
+
+  function scopeMismatch(kernel, scope, targetId, verb, statusCode = 400) {
+    const target = targetId ? kernel.repo.getRequirement(targetId) : null
+    const targetText = target ? `${target.code || target.id}「${target.title}」` : (targetId || '其它需求')
+    const error = new Error(
+      `本会话绑定需求是 ${scopeText(scope)}，不能对 ${targetText} ${verb}。请到该需求的会话中操作。`,
+    )
+    error.statusCode = statusCode
+    error.code = 'REQUIREMENT_SCOPE_MISMATCH'
+    return error
+  }
+
+  function usageKey(requirementId, projectId) {
+    return requirementId ? `req:${requirementId}` : projectId ? `project:${projectId}` : ''
+  }
+
+  function traceFor(requirementId, projectId) {
+    const merged = new Map()
+    const projectMap = projectId ? skillUsage.get(usageKey(null, projectId)) : null
+    if (projectMap) for (const [name, entry] of projectMap) merged.set(name, entry)
+    const reqMap = requirementId ? skillUsage.get(usageKey(requirementId, null)) : null
+    if (reqMap) for (const [name, entry] of reqMap) merged.set(name, entry)
+    return [...merged.values()]
+  }
+
+  function requireSkills(action, requirementId, projectId) {
+    const gate = SKILL_GATES[action]
+    if (!gate) return traceFor(requirementId, projectId)
+    const trace = traceFor(requirementId, projectId)
+    if (trace.some((entry) => gate.any.includes(entry.slug))) return trace
+    const error = new Error(`「${gate.label}」需要先在会话中加载技能 ${gate.any.join(' 或 ')}；请调用 pmdesk_skill（name、requirementId）后再提交提案。`)
+    error.statusCode = 409
+    error.code = 'SKILL_NOT_LOADED'
+    throw error
+  }
+
+  // Permission presets (sandbox mode + approval policy) are a different service
+  // from agent presets (session composition); see permission.serviceOf.
+  function permissionService() {
+    return permission.serviceOf(ctx)
+  }
+
+  function permissionCatalog() {
+    return permission.catalog(permissionService())
+  }
+
+  function defaultPermissionPresetId() {
+    return permission.defaultPreset(permissionService())
+  }
+
+  function sessionObjectOf(handle) {
+    return handle && handle.agent && handle.agent.session ? handle.agent.session : null
+  }
+
+  function ownershipConflict(error) {
+    return /already owned by an active write handle/i.test(String((error && error.message) || ''))
+  }
+
+  // The session log allows one write handle per id. When the host conversation
+  // (or an earlier fiber) already drives this session, attach to its live agent
+  // instead of opening a second writer.
+  function liveAgentOf(sessionId) {
+    try {
+      const registry = typeof ctx.get === 'function' ? ctx.get('agents') : null
+      const agent = registry && typeof registry.get === 'function' ? registry.get(sessionId) : null
+      return agent || null
+    } catch {
+      return null
+    }
+  }
+
+  function currentPreset(handle) {
+    return permission.currentPreset(permissionService(), sessionObjectOf(handle))
+  }
+
+  async function selectPreset(handle, preset) {
+    return permission.applyPreset(permissionService(), sessionObjectOf(handle), preset)
+  }
+
+  // Permission writes need the live Session object. Prefer the owned handle,
+  // then the host session store, and only then reopen the requirement session.
+  async function sessionForPermission(sessionId, requirementId) {
+    const handle = handles.get(sessionId) || null
+    const owned = sessionObjectOf(handle)
+    if (owned) return { handle, session: owned }
+    try {
+      const candidate = ctx.sessions && typeof ctx.sessions.get === 'function' ? ctx.sessions.get(sessionId) : null
+      if (candidate && candidate.events) return { handle, session: candidate }
+    } catch {
+      /* fall through to reopening the requirement session */
+    }
+    if (requirementId) {
+      try {
+        const info = await openSession(requirementId)
+        const opened = handles.get(info.sessionId) || null
+        const session = sessionObjectOf(opened)
+        if (session) return { handle: opened, session }
+      } catch {
+        /* the caller reports PERMISSION_SESSION_MISSING */
+      }
+    }
+    return { handle, session: null }
+  }
+
+  // Prompt, skills and tools belong to the requirement's agent only: a plain
+  // host session must not see pmdesk tools. Registering them in setup makes
+  // every contribution unwind with the agent.
+  function composeAgent(agentCtx, agent, options = {}) {
+    if (agent) {
+      if (composedAgents.has(agent)) return
+      composedAgents.add(agent)
+    }
+    const projectMode = options.mode === 'project'
+    const scope = projectMode ? null : (options.requirement || null)
+    const boundRequirementId = scope ? scope.requirementId : null
+    const sessionId = agent && agent.id ? String(agent.id) : null
+    const defaultProjectId = options.projectId || (scope && scope.projectId) || null
+    // --- prompt -------------------------------------------------------------
+    const promptText = projectMode
+      ? PROJECT_PROMPT_SECTION
+      : scope
+        ? `${PROMPT_SECTION}\n\n## 本会话绑定需求\n\n- 需求：${scopeText(scope)}\n- 项目：${scope.projectId || '（未记录）'}\n- pmdesk_query / pmdesk_skill / pmdesk_propose_action / pmdesk_confirm_action 默认只对这条需求生效；指向其它需求的调用会被拒绝。\n- 需要处理其它需求时，提示用户回到需求管理打开那条需求的会话；不要在本会话里代做。\n- 需求现状（状态、缺口、字段）以 pmdesk_query kind=requirement 的结果为准。`
+        : PROMPT_SECTION
+    agentCtx.effect(() =>
+      agentCtx.systemPrompt.section({
+        name: projectMode ? 'pmdesk:knowledge' : 'pmdesk:workbench',
+        order: 1200,
+        text: promptText,
+      }),
+    )
+
+    // --- skills -------------------------------------------------------------
+    // The agent-loop context does not inject `skills`, so a direct
+    // `agentCtx.skills` access throws "cannot get property ... without inject".
+    // Mounting a consumer plugin that declares the dependency files the
+    // registrations into this agent's skill layer and unwinds with the agent.
+    agentCtx.inject(['skills'], (skillCtx) => {
+      for (const skill of SKILLS) {
+        skillCtx.effect(() =>
+          skillCtx.skills.register({
+            name: skill.name,
+            description: skill.description,
+            whenToUse: skill.whenToUse,
+            content: skill.content,
+            source: 'runtime',
+            invocation: { modelInvocable: true, userInvocable: true },
+            metadata: { pack: `${SKILL_PACK.name}@${SKILL_PACK.version}`, label: skill.label, stages: skill.stages },
+          }),
+        )
+      }
+    })
+
+    // --- tools --------------------------------------------------------------
+    agentCtx.effect(() =>
+      agentCtx.tools.register({
       name: 'pmdesk_propose_action',
       description: '提交一条 pmdesk 提案（待用户确认才写库）。动作必须在封闭清单内，参数按该动作的 schema 校验。',
       parameters: {
@@ -162,17 +383,36 @@ export function apply(ctx) {
         if (!kernel.proposals.ACTION_NAMES.includes(args.action)) {
           throw new Error(`动作不在封闭清单中：${args.action}`)
         }
-        const requirementId = args.requirementId || null
-        if (!requirementId && args.action !== 'create_project') {
+        const requirementId = args.requirementId || boundRequirementId || null
+        const projectOnly = args.action === 'create_project' ||
+          (args.action === 'publish_baseline' && Boolean(args.payload && args.payload.projectId))
+        if (!requirementId && !projectOnly) {
           throw new Error('该动作需要 requirementId')
+        }
+        if (scope && requirementId && requirementId !== boundRequirementId && !projectOnly) {
+          throw scopeMismatch(kernel, scope, requirementId, '提交提案')
+        }
+        const requirement = requirementId ? kernel.repo.getRequirement(requirementId) : null
+        const gateProjectId = requirement ? requirement.project_id : (defaultProjectId || (args.payload && args.payload.projectId) || null)
+        const trace = requireSkills(args.action, requirementId, gateProjectId)
+        // Tool-call arguments are frozen by the host; never assign back into
+        // `args`. Build the audited payload in a local variable instead.
+        let proposalPayload = args.payload || {}
+        if ((args.action === 'generate_prototype' || args.action === 'generate_flowchart') && trace.length) {
+          proposalPayload = { ...proposalPayload, skillTrace: trace }
+        } else if ((args.action === 'generate_analysis' || args.action === 'update_analysis') && trace.length) {
+          const analysis = proposalPayload.analysis && typeof proposalPayload.analysis === 'object' ? proposalPayload.analysis : {}
+          proposalPayload = { ...proposalPayload, analysis: { ...analysis, skillTrace: trace } }
         }
         const row = kernel.repo.createProposal({
           requirementId,
           action: args.action,
-          payload: args.payload || {},
+          payload: proposalPayload,
           summary: args.summary || '',
           actorId: actor.id,
-          sessionId: requirementId ? kernel.repo.sessionIdOf(requirementId) : null,
+          sessionId: requirementId
+            ? kernel.repo.sessionIdOf(requirementId)
+            : (defaultProjectId ? kernel.workspace.sessionIdForProject(defaultProjectId) : null),
           source: 'agent',
         })
         return {
@@ -186,11 +426,11 @@ export function apply(ctx) {
     }),
   )
 
-  ctx.effect(() =>
-    ctx.tools.register({
+  agentCtx.effect(() =>
+    agentCtx.tools.register({
       name: 'pmdesk_confirm_action',
       description:
-        '应用一条待确认的 pmdesk 提案（用户在本会话明确确认后才可调用）。只接受 pending 提案；会被内核的权限与门禁再次校验。',
+        '应用一条待确认的 pmdesk 提案（用户在本会话明确确认后才可调用）。只接受 pending 提案；调用会触发宿主审批，审批不通过不会写库；写库前还会被内核的权限与门禁再次校验。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -220,6 +460,9 @@ export function apply(ctx) {
         const row = kernel.repo.getProposal(args.proposalId)
         if (!row) throw new Error(`提案不存在：${args.proposalId}`)
         if (row.status !== 'pending') throw new Error(`提案已处理（当前状态：${row.status}），不能重复确认`)
+        if (scope && row.requirement_id && row.requirement_id !== boundRequirementId) {
+          throw scopeMismatch(kernel, scope, row.requirement_id, '确认提案', 409)
+        }
         const applied = kernel.proposals.applyProposal({
           proposalId: args.proposalId,
           user: actor,
@@ -236,8 +479,82 @@ export function apply(ctx) {
     }),
   )
 
-  ctx.effect(() =>
-    ctx.tools.register({
+  agentCtx.effect(() =>
+    agentCtx.tools.register({
+      name: 'pmdesk_skill',
+      description:
+        '加载 pmdesk 技能正文到本会话，并记入当前需求/项目的技能使用记录。写分析、流程图、原型、说明书前必须先加载对应技能；未加载的提案会被拒绝。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          name: { type: 'string', enum: SKILLS.map((skill) => skill.name), description: '技能名' },
+          requirementId: REQUIREMENT_ID,
+          projectId: { type: 'string', description: '项目 id；缺省取需求所属项目或当前项目' },
+        },
+        required: ['name'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            version: { type: 'string' },
+            content: { type: 'string' },
+          },
+        },
+        render(_args, value) {
+          return textResult(value.content)
+        },
+      },
+      async execute(args) {
+        const kernel = await ready
+        const skill = SKILLS.find((item) => item.name === args.name)
+        if (!skill) throw new Error(`未知技能：${args.name}`)
+        if (scope && args.requirementId && args.requirementId !== boundRequirementId) {
+          throw scopeMismatch(kernel, scope, args.requirementId, '加载技能')
+        }
+        const requirementId = args.requirementId || boundRequirementId || null
+        let projectId = args.projectId || defaultProjectId || null
+        if (requirementId) {
+          const requirement = kernel.repo.getRequirement(requirementId)
+          if (!requirement) throw Object.assign(new Error('需求不存在'), { statusCode: 404 })
+          projectId = requirement.project_id
+        } else if (!projectId) {
+          projectId = kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id || null
+        }
+        const key = usageKey(requirementId, projectId)
+        if (!key) throw new Error('需要 requirementId 或 projectId')
+        const entry = {
+          slug: skill.name,
+          pack: `${SKILL_PACK.name}@${SKILL_PACK.version}`,
+          version: SKILL_PACK.version,
+          at: new Date().toISOString(),
+          ...(sessionId ? { sessionId } : {}),
+        }
+        const map = skillUsage.get(key) || new Map()
+        map.set(skill.name, entry)
+        skillUsage.set(key, map)
+        try {
+          const actor = kernel.identity.resolveActor('pm')
+          kernel.db.logEvent({
+            projectId,
+            requirementId,
+            type: 'skill-loaded',
+            message: `加载技能 ${skill.name}`,
+            payload: entry,
+            actorId: actor.id,
+          })
+        } catch {
+          /* the event log is diagnostics, not a write precondition */
+        }
+        return { name: skill.name, version: SKILL_PACK.version, content: skill.content }
+      },
+    }),
+  )
+
+  agentCtx.effect(() =>
+    agentCtx.tools.register({
       name: 'pmdesk_query',
       description: '只读查询 pmdesk：项目、需求、迭代、交付物、技能、提案、事件。',
       parameters: {
@@ -246,11 +563,12 @@ export function apply(ctx) {
         properties: {
           kind: {
             type: 'string',
-            enum: ['projects', 'project', 'requirements', 'requirement', 'iterations', 'iteration', 'deliverables', 'skills', 'proposals', 'events', 'outputs', 'meta'],
+            enum: ['projects', 'project', 'requirements', 'requirement', 'iterations', 'iteration', 'deliverables', 'knowledge', 'memory', 'applications', 'skills', 'proposals', 'events', 'outputs', 'meta'],
           },
           projectId: { type: 'string', description: '项目 id' },
           requirementId: REQUIREMENT_ID,
           iterationId: { type: 'string', description: '迭代 id，kind=iteration 时使用' },
+          applicationId: { type: 'string', description: '应用 id，kind=memory 时读取该应用的产品基线与设计规范' },
           limit: { type: 'number', description: '返回条数上限，默认 20' },
         },
         required: ['kind'],
@@ -266,6 +584,7 @@ export function apply(ctx) {
         const kernel = await ready
         const actor = kernel.identity.resolveActor('pm')
         const limit = Math.min(Number(args.limit) || 20, 100)
+        const queryRequirementId = args.requirementId || boundRequirementId || null
         if (args.kind === 'projects') {
           return { projects: kernel.projects.listProjects({ id: actor.id, role: actor.role }) }
         }
@@ -273,7 +592,10 @@ export function apply(ctx) {
           const resp = await kernel.api.handleApi({ method: 'GET', pathname: '/meta', role: actor.role })
           return resp.body
         }
-        const fallbackProjectId = args.projectId || kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id
+        const requirementProjectId = queryRequirementId
+          ? kernel.repo.getRequirement(queryRequirementId)?.project_id
+          : null
+        const fallbackProjectId = args.projectId || defaultProjectId || requirementProjectId || kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id
         if (args.kind === 'project') {
           if (!fallbackProjectId) return { project: null }
           const resp = await kernel.api.handleApi({ method: 'GET', pathname: `/projects/${fallbackProjectId}`, role: actor.role })
@@ -281,8 +603,12 @@ export function apply(ctx) {
           return resp.body
         }
         if (args.kind === 'requirements') {
-          if (!fallbackProjectId) return { requirements: [] }
-          return { requirements: kernel.repo.listRequirements(fallbackProjectId, { limit }) }
+          if (!fallbackProjectId) return { requirementId: boundRequirementId, requirements: [] }
+          const requirements = kernel.repo.listRequirements(fallbackProjectId, { limit }).map((row) => ({
+            ...row,
+            current: Boolean(boundRequirementId) && row.id === boundRequirementId,
+          }))
+          return { requirementId: boundRequirementId, requirements }
         }
         if (args.kind === 'iterations') {
           if (!fallbackProjectId) return { iterations: [] }
@@ -306,6 +632,37 @@ export function apply(ctx) {
           if (resp.status !== 200) throw new Error(resp.body.error || '交付物查询失败')
           return resp.body
         }
+        if (args.kind === 'knowledge') {
+          const projectId = args.projectId || defaultProjectId || fallbackProjectId
+          if (!projectId) return { knowledge: null }
+          const resp = await kernel.api.handleApi({
+            method: 'GET', pathname: `/projects/${projectId}/knowledge`,
+            query: { text: '1', budget: '140000' }, role: actor.role,
+          })
+          if (resp.status !== 200) throw new Error(resp.body.error || '知识库查询失败')
+          return Object.assign({}, resp.body, { hint: KNOWLEDGE_PROMPT_HINT })
+        }
+        if (args.kind === 'memory') {
+          const projectId = args.projectId || defaultProjectId || fallbackProjectId
+          if (!projectId) return { memory: null }
+          const snapshot = kernel.memory.memorySnapshot(projectId, {
+            withContent: true,
+            applicationId: args.applicationId || null,
+          })
+          return Object.assign({}, snapshot, {
+            hint: '项目记忆：项目画像、产品基线、设计规范。应用级只有产品基线与设计规范，'
+              + '传 applicationId 读取；未单独生成时 resolvedFrom=project、fallback=true，表示当前读到的是项目级兜底稿。'
+              + '分析、原型、说明书都应先读它们；status=stale 表示依据已更新，可提示用户重新整理。',
+          })
+        }
+        if (args.kind === 'applications') {
+          if (!fallbackProjectId) return { applications: [], global: [] }
+          const resp = await kernel.api.handleApi({
+            method: 'GET', pathname: `/projects/${fallbackProjectId}/applications`, role: actor.role,
+          })
+          if (resp.status !== 200) throw new Error(resp.body.error || '应用清单查询失败')
+          return resp.body
+        }
         if (args.kind === 'skills') {
           const resp = await kernel.api.handleApi({
             method: 'GET', pathname: '/skills',
@@ -313,19 +670,19 @@ export function apply(ctx) {
           })
           return resp.body
         }
-        if (!args.requirementId) throw new Error('该查询需要 requirementId')
+        if (!queryRequirementId) throw new Error('该查询需要 requirementId')
         if (args.kind === 'outputs') {
           // Artifact files live in the session workspace; the model needs the
           // exact relPath before it can rewrite one.
           const files = await kernel.api.handleApi({
             method: 'GET',
-            pathname: `/requirements/${args.requirementId}/outputs`,
+            pathname: `/requirements/${queryRequirementId}/outputs`,
             role: actor.role,
           })
           if (files.status !== 200) throw new Error(files.body.error || '产物查询失败')
-          return { requirementId: args.requirementId, sessionId: files.body.sessionId, outputs: files.body.outputs }
+          return { requirementId: queryRequirementId, sessionId: files.body.sessionId, outputs: files.body.outputs }
         }
-        const resp = await kernel.api.handleApi({ method: 'GET', pathname: `/requirements/${args.requirementId}`, role: actor.role })
+        const resp = await kernel.api.handleApi({ method: 'GET', pathname: `/requirements/${queryRequirementId}`, role: actor.role })
         if (resp.status !== 200) throw new Error(resp.body.error || '需求查询失败')
         if (args.kind === 'requirement') return resp.body
         if (args.kind === 'proposals') return { proposals: resp.body.proposals, pending: resp.body.pending }
@@ -335,8 +692,8 @@ export function apply(ctx) {
     }),
   )
 
-  ctx.effect(() =>
-    ctx.tools.register({
+  agentCtx.effect(() =>
+    agentCtx.tools.register({
       name: 'pmdesk_intake',
       description: '把一段自然语言材料登记成 pmdesk 需求（进入待澄清箱，不分配编号）。',
       parameters: {
@@ -358,7 +715,9 @@ export function apply(ctx) {
       async execute(args) {
         const kernel = await ready
         const actor = kernel.identity.resolveActor('pm')
-        const projectId = args.projectId || kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id
+        const projectId = args.projectId ||
+          (boundRequirementId ? kernel.repo.getRequirement(boundRequirementId)?.project_id : null) ||
+          kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id
         if (!projectId) throw new Error('没有可用项目')
         const row = kernel.repo.createRequirement({
           projectId,
@@ -371,6 +730,59 @@ export function apply(ctx) {
       },
     }),
   )
+
+    // Confirming a proposal writes business data, so the call passes through
+    // the host approval prompt. A missing or rejecting answerer denies it,
+    // leaving the proposal pending.
+    agentCtx.on('tools/pre-execute', async (exec, next) => {
+      if (exec.name !== 'pmdesk_confirm_action') return next()
+      const proposalId = exec.arguments && exec.arguments.proposalId ? String(exec.arguments.proposalId) : ''
+      const reason = `确认提案 ${proposalId || '（未指定）'} 并写入业务数据`
+      return {
+        kind: 'ask',
+        reason,
+        displayReason: {
+          en: `Apply proposal ${proposalId || '(unspecified)'}? This writes business data.`,
+          zh: reason,
+          'zh-CN': reason,
+        },
+      }
+    })
+  }
+
+  // A bound session can be resumed by the host itself (page reload, app
+  // restart, "open in chat"); give that agent the same contributions even
+  // though its setup callback was not ours.
+  ctx.on('agent/created', async ({ agent }) => {
+    try {
+      const kernel = await ready
+      if (!agent) return
+      const id = String(agent.id)
+      const pending = pendingScopes.get(id)
+      if (pending) {
+        composeAgent(agent.ctx, agent, { requirement: pending })
+        return
+      }
+      const bound = kernel.repo.requirementOfSession(id)
+      if (bound) {
+        composeAgent(agent.ctx, agent, {
+          requirement: {
+            requirementId: bound.requirementId,
+            code: bound.code,
+            title: bound.title,
+            projectId: bound.projectId,
+          },
+        })
+        return
+      }
+      if (id.startsWith(PROJECT_SESSION_PREFIX)) {
+        const project = kernel.db.get('SELECT id FROM projects WHERE id = ?', projectIdOfSession(id))
+        if (project) composeAgent(agent.ctx, agent, { mode: 'project', projectId: project.id })
+      }
+    } catch {
+      /* an unbound session is an ordinary host session */
+    }
+  })
 
   // The host composes a default provider/model for sessions it creates; an
   // Agent made by this plugin must carry the same selection or every turn ends
@@ -404,17 +816,35 @@ export function apply(ctx) {
     const req = kernel.repo.getRequirement(requirementId)
     if (!req) throw Object.assign(new Error('需求不存在'), { statusCode: 404 })
     const actor = kernel.identity.resolveActor('pm')
+    const root = kernel.workspace.projectWorkspaceRoot(req.project_id)
+    const legacy = kernel.workspace.legacyWorkspaceRoot(req.project_id)
+    const moved = root !== legacy
     const bound = kernel.repo.sessionIdOf(requirementId)
-    const sessionId = bound || `pmdesk-${requirementId}`
+    const boundRow = bound
+      ? kernel.db.get('SELECT cwd FROM requirement_sessions WHERE requirement_id = ?', requirementId)
+      : null
+    const staleBinding = Boolean(bound) && moved && (!boundRow || !boundRow.cwd || boundRow.cwd !== root)
+    const sessionId = bound && !staleBinding
+      ? bound
+      : kernel.workspace.sessionIdForRequirement(req.project_id, requirementId)
+    const scope = scopeOfRequirement(req)
+    const setupWithScope = (agentCtx, agent) => composeAgent(agentCtx, agent, { requirement: scope })
     let materialized = null
     try {
       materialized = kernel.skills.materializeProject(req.project_id)
     } catch (error) {
       materialized = { error: error.message, skills: [] }
     }
-    const cwd = kernel.skills.projectRoot(req.project_id)
+    const adaptedRewritten = syncAdaptedSkills(root)
+    const cwd = root
     fs.mkdirSync(path.join(cwd, 'requirements', requirementId), { recursive: true })
     let handle = handles.get(sessionId)
+    // A disposed agent leaves the handle map stale; the session store is the
+    // source of truth for whether the handle still has a live session.
+    if (handle && !ctx.sessions.get(sessionId)) {
+      handles.delete(sessionId)
+      handle = null
+    }
     let modelOverride = null
     try {
       const row = kernel.db.get('SELECT model_override FROM requirement_sessions WHERE requirement_id = ?', requirementId)
@@ -422,39 +852,227 @@ export function apply(ctx) {
     } catch {
       modelOverride = null
     }
+    let existed = Boolean(handle) || Boolean(ctx.sessions.get(sessionId))
+    const permissionPreset = defaultPermissionPresetId()
     const agentOptions = agentOptionsFor(modelOverride)
-    if (!handle) {
-      if (ctx.sessions.get(sessionId)) {
-        handle = await ctx.agentLoop.resume(ctx, { resumeSessionId: sessionId, agentOptions })
-      } else {
+    // agent/created can fire before the binding row is written; register the
+    // scope first so the created agent is composed with it.
+    pendingScopes.set(sessionId, scope)
+    try {
+      if (!handle) {
         try {
-          handle = await ctx.agentLoop.createAgent(ctx, {
-            sessionId,
-            meta: { cwd },
-            agentOptions,
-          })
-        } catch (error) {
-          // A session written to the profile store can outlive the plugin fiber:
-          // resume it instead of failing the whole workbench.
-          if (/already exists/i.test(String((error && error.message) || ''))) {
-            handle = await ctx.agentLoop.resume(ctx, { resumeSessionId: sessionId, agentOptions })
+          if (ctx.sessions.get(sessionId)) {
+            handle = await ctx.agentLoop.resume(ctx, { resumeSessionId: sessionId, agentOptions, setup: setupWithScope })
           } else {
-            throw error
+            try {
+              handle = await ctx.agentLoop.createAgent(ctx, {
+                sessionId,
+                meta: { cwd },
+                agentOptions,
+                setup: setupWithScope,
+              })
+            } catch (error) {
+              // A session written to the profile store can outlive the plugin fiber:
+              // resume it instead of failing the whole workbench.
+              if (/already exists/i.test(String((error && error.message) || ''))) {
+                handle = await ctx.agentLoop.resume(ctx, { resumeSessionId: sessionId, agentOptions, setup: setupWithScope })
+              } else {
+                throw error
+              }
+            }
           }
+        } catch (error) {
+          if (!ownershipConflict(error)) throw error
+          // The host conversation already drives this session. Sharing its live
+          // agent keeps one writer and keeps the composer usable.
+          const live = liveAgentOf(sessionId)
+          if (!live) {
+            throw Object.assign(
+              new Error('该需求会话已在另一处打开（' + String((error && error.message) || error) + '）。请先关闭正在使用它的窗口，或点「换绑」重新绑定会话。'),
+              { statusCode: 409, code: 'SESSION_OWNED_ELSEWHERE' },
+            )
+          }
+          // The live agent may predate this plugin build; composing is idempotent.
+          if (live.ctx) composeAgent(live.ctx, live, { requirement: scope })
+          handle = { agent: live, adopted: true }
+          existed = true
         }
+        handles.set(sessionId, handle)
       }
-      handles.set(sessionId, handle)
+    } catch (error) {
+      pendingScopes.delete(sessionId)
+      throw error
     }
-    if (!bound) kernel.repo.bindSession(requirementId, sessionId, actor.id)
+    if (!existed && permissionPreset) {
+      try {
+        await selectPreset(handle, permissionPreset)
+      } catch {
+        /* the session still opens with the host default */
+      }
+    }
+    if (handle && modelOverride && handle.agent && handle.agent.model) {
+      try {
+        const current = handle.agent.model.current()
+        if (!current || current.provider !== modelOverride.provider || current.model !== modelOverride.model) {
+          handle.agent.model.select(modelOverride)
+        }
+      } catch {
+        /* selection is best-effort; the next turn reports routing errors */
+      }
+    }
+    try {
+      if (!bound) kernel.repo.bindSession(requirementId, sessionId, actor.id, root)
+      else if (staleBinding) kernel.repo.rebindSession(requirementId, sessionId, actor.id, root)
+    } catch (error) {
+      pendingScopes.delete(sessionId)
+      throw error
+    }
+    pendingScopes.delete(sessionId)
     return {
       sessionId,
-      reused: Boolean(bound),
+      reused: existed,
       requirementId,
       projectId: req.project_id,
       cwd,
+      rebind: staleBinding,
+      skillCount: Array.isArray(materialized?.materialized) ? materialized.materialized.length : 0,
+      adaptedSkills: adaptedRewritten,
+      materializeError: materialized?.error || null,
+      permission: currentPreset(handle) || permissionPreset,
+      presetError: permissionPreset ? null : '宿主未提供权限档位，本次沿用宿主默认权限',
+    }
+  }
+
+  // --- project <-> session ---------------------------------------------------
+  // The knowledge base (产品基线) needs an assistant session that is not tied to
+  // one requirement and can read every upload of the project at once.
+  async function openProjectSession(projectId) {
+    const kernel = await ready
+    const project = kernel.db.get('SELECT id FROM projects WHERE id = ?', projectId)
+    if (!project) throw Object.assign(new Error('项目不存在'), { statusCode: 404 })
+    const sessionId = kernel.workspace.sessionIdForProject(project.id)
+    let materialized = null
+    try {
+      materialized = kernel.skills.materializeProject(project.id)
+    } catch (error) {
+      materialized = { error: error.message, materialized: [] }
+    }
+    const cwd = kernel.skills.projectRoot(project.id)
+    syncAdaptedSkills(cwd)
+    const agentOptions = agentOptionsFor(null)
+    const permissionPreset = defaultPermissionPresetId()
+    const setup = (agentCtx, agent) => composeAgent(agentCtx, agent, { mode: 'project', projectId: project.id })
+    let handle = handles.get(sessionId)
+    if (handle && !ctx.sessions.get(sessionId)) {
+      handles.delete(sessionId)
+      handle = null
+    }
+    let existed = Boolean(handle) || Boolean(ctx.sessions.get(sessionId))
+    if (!handle) {
+      try {
+        if (ctx.sessions.get(sessionId)) {
+          handle = await ctx.agentLoop.resume(ctx, { resumeSessionId: sessionId, agentOptions, setup })
+        } else {
+          try {
+            handle = await ctx.agentLoop.createAgent(ctx, {
+              sessionId,
+              meta: { cwd },
+              agentOptions,
+              setup,
+            })
+          } catch (error) {
+            if (/already exists/i.test(String((error && error.message) || ''))) {
+              handle = await ctx.agentLoop.resume(ctx, { resumeSessionId: sessionId, agentOptions, setup })
+            } else {
+              throw error
+            }
+          }
+        }
+      } catch (error) {
+        if (!ownershipConflict(error)) throw error
+        const live = liveAgentOf(sessionId)
+        if (!live) {
+          throw Object.assign(
+            new Error('该知识库会话已在另一处打开（' + String((error && error.message) || error) + '）。请先关闭正在使用它的窗口。'),
+            { statusCode: 409, code: 'SESSION_OWNED_ELSEWHERE' },
+          )
+        }
+        handle = { agent: live, adopted: true }
+        existed = true
+      }
+      handles.set(sessionId, handle)
+    }
+    if (!existed && permissionPreset) {
+      try {
+        await selectPreset(handle, permissionPreset)
+      } catch {
+        /* the project session still opens with the host default */
+      }
+    }
+    return {
+      sessionId,
+      reused: existed,
+      projectId: project.id,
+      cwd,
       skillCount: Array.isArray(materialized?.materialized) ? materialized.materialized.length : 0,
       materializeError: materialized?.error || null,
+      permission: currentPreset(handle) || permissionPreset,
+      presetError: permissionPreset ? null : '宿主未提供权限档位，本次沿用宿主默认权限',
     }
+  }
+
+  // --- daily memory upkeep ---------------------------------------------------
+  // At most once per 24h: only projects whose confirmed memory went stale get a
+  // project session turn that asks for proposals. Failures are not retried.
+  async function runDailyMemoryCheck() {
+    const kernel = await ready
+    const last = kernel.db.get("SELECT value FROM settings WHERE key = 'memory.lastDailyRun'")
+    const lastAt = last ? Date.parse(last.value) : NaN
+    if (Number.isFinite(lastAt) && Date.now() - lastAt < 24 * 60 * 60 * 1000) return { skipped: true }
+    let prompted = 0
+    for (const row of kernel.db.all('SELECT id FROM projects')) {
+      const stale = kernel.memory.listMemory(row.id).filter((item) => item.status === 'stale')
+      const appStale = kernel.db.all('SELECT id, name FROM applications WHERE project_id = ?', row.id)
+        .map((app) => ({
+          app,
+          docs: kernel.memory.listMemory(row.id, { applicationId: app.id })
+            .filter((item) => !item.fallback && item.status === 'stale'),
+        }))
+        .filter((entry) => entry.docs.length)
+      if (!stale.length && !appStale.length) continue
+      try {
+        const info = await openProjectSession(row.id)
+        const handle = handles.get(info.sessionId)
+        if (!handle || !handle.agent || typeof handle.agent.followup !== 'function') continue
+        if (stale.length) {
+          const refresh = kernel.memory.memoryRefreshPrompt(row.id)
+          handle.agent.followup({
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: '【项目记忆每日整理】' + refresh.prompt }],
+            source: { kind: 'system' },
+          })
+          prompted += 1
+        }
+        for (const entry of appStale) {
+          const refresh = kernel.memory.memoryRefreshPrompt(row.id, { applicationId: entry.app.id })
+          handle.agent.followup({
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: `【应用记忆每日整理 · ${entry.app.name}】` + refresh.prompt }],
+            source: { kind: 'system' },
+          })
+          prompted += 1
+        }
+      } catch {
+        /* a failed project waits for the next manual refresh */
+      }
+    }
+    kernel.db.run(
+      "INSERT INTO settings (key, value) VALUES ('memory.lastDailyRun', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      new Date().toISOString(),
+    )
+    return { prompted }
   }
 
   function send(res, status, payload) {
@@ -540,6 +1158,106 @@ export function apply(ctx) {
             })
             return
           }
+          if (req.method === 'GET' && op === 'permission') {
+            const kernel = await ready
+            const requirementId = url.searchParams.get('requirementId')
+            const sessionId = url.searchParams.get('sessionId')
+              || (requirementId ? kernel.repo.sessionIdOf(requirementId) || `pmdesk-${requirementId}` : '')
+            if (!sessionId) {
+              send(res, 400, { error: '缺少 sessionId 或 requirementId' })
+              return
+            }
+            const service = permissionService()
+            const target = await sessionForPermission(sessionId, null)
+            send(res, 200, {
+              sessionId,
+              supported: Boolean(service && typeof service.set === 'function'),
+              presets: permissionCatalog(),
+              current: target.session ? permission.currentPreset(service, target.session) : null,
+              defaultPreset: defaultPermissionPresetId(),
+            })
+            return
+          }
+          if (req.method === 'POST' && op === 'permission') {
+            const kernel = await ready
+            let raw = ''
+            for await (const chunk of req) raw += chunk
+            const body = raw ? JSON.parse(raw) : {}
+            const requirementId = body.requirementId ? String(body.requirementId) : null
+            const sessionId = body.sessionId
+              ? String(body.sessionId)
+              : requirementId
+                ? kernel.repo.sessionIdOf(requirementId) || `pmdesk-${requirementId}`
+                : ''
+            if (!sessionId) {
+              send(res, 400, { error: '缺少 sessionId 或 requirementId' })
+              return
+            }
+            const presetId = String(body.preset || body.name || '').trim()
+            const preset = permissionCatalog().find((item) => item.id === presetId)
+            if (!preset) {
+              send(res, 400, { error: `未知权限档位：${presetId}` })
+              return
+            }
+            if (preset.confirm && !body.ackRisk) {
+              send(res, 409, { error: '该权限需要二次确认', code: 'PERMISSION_RISK_UNCONFIRMED', preset: preset.id })
+              return
+            }
+            const service = permissionService()
+            const target = await sessionForPermission(sessionId, requirementId)
+            if (!target.session) {
+              send(res, 409, {
+                error: '会话尚未建立，无法切换权限；请先打开该需求的会话',
+                code: 'PERMISSION_SESSION_MISSING',
+                sessionId,
+              })
+              return
+            }
+            const before = permission.currentPreset(service, target.session)
+            if (before === preset.id) {
+              send(res, 200, { sessionId, preset: preset.id, current: before, unchanged: true })
+              return
+            }
+            try {
+              await permission.applyPreset(service, target.session, preset.id)
+            } catch (error) {
+              send(res, error.statusCode || 500, {
+                error: error.message,
+                code: error.code || 'PERMISSION_SET_FAILED',
+                detail: error.detail || null,
+                sessionId,
+              })
+              return
+            }
+            try {
+              const requirement = requirementId ? kernel.repo.getRequirement(requirementId) : null
+              const actor = kernel.identity.resolveActor('pm')
+              kernel.db.logEvent({
+                projectId: requirement ? requirement.project_id : null,
+                requirementId,
+                type: 'session-permission',
+                message: `切换权限：${preset.label}`,
+                payload: { sessionId, preset: preset.id },
+                actorId: actor.id,
+              })
+              kernel.db.audit({
+                projectId: requirement ? requirement.project_id : null,
+                userId: actor.id,
+                action: 'session.permission',
+                objectType: 'session',
+                objectId: sessionId,
+                after: { preset: preset.id },
+              })
+            } catch {
+              /* audit is best-effort */
+            }
+            send(res, 200, {
+              sessionId,
+              preset: preset.id,
+              current: permission.currentPreset(service, target.session) || preset.id,
+            })
+            return
+          }
           if (req.method === 'POST' && (op === 'open' || op === '')) {
             let raw = ''
             for await (const chunk of req) raw += chunk
@@ -588,6 +1306,43 @@ export function apply(ctx) {
               accepted: true,
               status: handle.agent.status,
             })
+            return
+          }
+          if (req.method === 'POST' && (op === 'project/open' || op === 'project/say')) {
+            let raw = ''
+            for await (const chunk of req) raw += chunk
+            const body = raw ? JSON.parse(raw) : {}
+            if (!body.projectId) {
+              send(res, 400, { error: '缺少 projectId' })
+              return
+            }
+            const info = await openProjectSession(body.projectId)
+            if (op === 'project/open') {
+              send(res, 200, info)
+              return
+            }
+            const text = String(body.text || '').trim()
+            if (!text) {
+              send(res, 400, { error: '消息不能为空' })
+              return
+            }
+            const handle = handles.get(info.sessionId)
+            if (!handle || !handle.agent || typeof handle.agent.followup !== 'function') {
+              send(res, 500, { error: '会话尚未就绪，请稍后重试' })
+              return
+            }
+            try {
+              handle.agent.followup({
+                id: randomUUID(),
+                role: 'user',
+                content: [{ type: 'text', text }],
+                source: { kind: 'user' },
+              })
+            } catch (error) {
+              send(res, 500, { error: String((error && error.message) || error) })
+              return
+            }
+            send(res, 200, { sessionId: info.sessionId, accepted: true, status: handle.agent.status })
             return
           }
           if (req.method === 'GET' && op === 'messages') {
@@ -641,6 +1396,39 @@ export function apply(ctx) {
             })
             return
           }
+          if (req.method === 'GET' && op === 'models') {
+            const llm = ctx.get ? ctx.get('llm') : ctx.llm
+            const providers = []
+            try {
+              for (const info of llm && typeof llm.listProviders === 'function' ? llm.listProviders() : []) {
+                let models = []
+                try {
+                  models = await llm.listModels(info.id)
+                } catch {
+                  models = []
+                }
+                providers.push({
+                  provider: info.id,
+                  name: info.name || info.id,
+                  models: models.map((model) => ({
+                    id: model.id,
+                    name: model.name || model.id,
+                    description: model.description || '',
+                  })),
+                })
+              }
+            } catch {
+              /* a catalog failure must not break the model picker */
+            }
+            let selection = null
+            try {
+              selection = ctx.agentDefaultModel?.currentSelection?.() || null
+            } catch {
+              selection = null
+            }
+            send(res, 200, { providers, default: selection })
+            return
+          }
           send(res, 404, { error: '接口不存在' })
         } catch (error) {
           send(res, error.statusCode || 500, { error: error.message || '内部错误' })
@@ -652,5 +1440,16 @@ export function apply(ctx) {
   ctx.effect(() => () => {
     for (const handle of handles.values()) handle.dispose?.()
     handles.clear()
+  })
+
+  ctx.effect(() => {
+    const boot = setTimeout(() => { runDailyMemoryCheck().catch(() => {}) }, 30 * 1000)
+    boot.unref?.()
+    const timer = setInterval(() => { runDailyMemoryCheck().catch(() => {}) }, 6 * 60 * 60 * 1000)
+    timer.unref?.()
+    return () => {
+      clearTimeout(boot)
+      clearInterval(timer)
+    }
   })
 }

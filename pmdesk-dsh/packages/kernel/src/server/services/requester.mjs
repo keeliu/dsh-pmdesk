@@ -119,3 +119,47 @@ export function requesterSnapshot(requester) {
     external: Boolean(requester.external)
   }
 }
+
+/**
+ * `requester_json` is the truth; the four `submit_*` columns are its projection.
+ * Old rows that never had the JSON fall back to the columns so both directions
+ * stay readable.
+ */
+export function projectRequester(req = {}) {
+  const raw = parseJson(req.requester_json, null)
+  const json = raw && typeof raw === 'object' ? raw : {}
+  const columns = {
+    enterprise: req.submit_enterprise || '',
+    department: req.submit_department || '',
+    name: req.submitter_name || '',
+    position: req.submitter_position || '',
+  }
+  const value = (key) => {
+    const fromJson = json[key]
+    if (fromJson !== undefined && fromJson !== null && String(fromJson).trim() !== '') return String(fromJson).trim()
+    return String(columns[key] || '').trim()
+  }
+  const level = normalizeLevel(json.level)
+  return {
+    enterprise: value('enterprise'),
+    department: value('department'),
+    name: value('name'),
+    position: value('position'),
+    level,
+    levelText: levelLabel(level),
+    contact: String(json.contact || '').trim(),
+    external: Boolean(json.external),
+    submittedAt: req.submitted_at || null,
+    stakeholderId: req.submitter_stakeholder_id || null,
+  }
+}
+
+/** The four column values a normalized requester projects onto. */
+export function submitProjection(value = {}) {
+  return {
+    enterprise: String(value.enterprise || '').trim(),
+    department: String(value.department || '').trim(),
+    name: String(value.name || '').trim(),
+    position: String(value.position || '').trim(),
+  }
+}

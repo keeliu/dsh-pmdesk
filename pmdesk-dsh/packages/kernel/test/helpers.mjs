@@ -86,3 +86,6 @@ export function eventsOf(requirementId) {
 export const identity = await import('../src/server/identity.mjs')
 export const views = await import('../src/server/views.mjs')
 export const api = await import('../src/server/api.mjs')
+export const docs = await import('../src/server/services/project-docs.mjs')
+export const deliverables = await import('../src/server/services/deliverables.mjs')
+export const workspace = await import('../src/server/services/workspace.mjs')

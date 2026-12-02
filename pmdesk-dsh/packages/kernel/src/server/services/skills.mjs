@@ -13,6 +13,7 @@ import { all, get, run, now, uid, audit, logEvent, dataRoot } from '../db.mjs'
 import { requireAction } from '../core.mjs'
 import { readZip, safeRelativePath } from './zip.mjs'
 import { parseSkillMarkdown } from './frontmatter.mjs'
+import { legacyWorkspaceRoot, projectWorkspaceRoot } from './workspace.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const STAGE_KEYS = ['clarify', 'analysis', 'prototype', 'review', 'spec']
@@ -30,29 +31,137 @@ export const DEFAULT_STAGE_BINDINGS = {
   'grill-me': ['clarify'],
   'grilling': ['clarify'],
   'prd-context': ['analysis'],
+  'pmdesk-baseline': ['analysis'],
   'prd-analysis': ['analysis'],
   'prd-visuals': ['analysis'],
+  'archify': ['analysis', 'prototype'],
   'prd-design-spec': ['analysis', 'prototype'],
   'prd-prototype': ['prototype'],
   'prd-quality': ['review'],
   'prd-assemble': ['spec'],
 }
-export const SEED_PACK_FILE = 'qoder-prd-skill-pack-v1.3.1.zip'
+const SEED_DIR_NAME = 'seed'
+const SEED_PACK_RE = /^qoder-prd-skill-pack-v(\d+(?:\.\d+)*)\.zip$/i
+const SEED_PACK_DEFAULT_NAME = 'qoder-prd-skill-pack'
 
-export function seedZipPath() {
-  if (process.env.PMDESK_SEED_ZIP) return process.env.PMDESK_SEED_ZIP
-  // The seed pack ships next to the kernel checkout. Walk up until a `seed`
-  // directory is found so the path still resolves when the package is linked
-  // into a profile (pnpm copies the package into node_modules).
+/** Numeric segment comparison: 1.4.0 > 1.3.1, 1.3.10 > 1.3.9. */
+export function compareVersions(a, b) {
+  const left = String(a || '').split('.').map((part) => Number.parseInt(part, 10) || 0)
+  const right = String(b || '').split('.').map((part) => Number.parseInt(part, 10) || 0)
+  const length = Math.max(left.length, right.length)
+  for (let index = 0; index < length; index += 1) {
+    const diff = (left[index] || 0) - (right[index] || 0)
+    if (diff) return diff
+  }
+  return 0
+}
+
+function seedDirs() {
+  const dirs = []
   let cursor = __dirname
+  // Walk up so the path still resolves when the package is linked into a profile
+  // (pnpm copies the package into node_modules).
   for (let depth = 0; depth < 8; depth += 1) {
-    const candidate = path.join(cursor, 'seed', SEED_PACK_FILE)
-    if (fs.existsSync(candidate)) return candidate
+    const candidate = path.join(cursor, SEED_DIR_NAME)
+    if (fs.existsSync(candidate)) dirs.push(candidate)
     const parent = path.dirname(cursor)
     if (parent === cursor) break
     cursor = parent
   }
-  return path.resolve(__dirname, '../../../../../seed', SEED_PACK_FILE)
+  const fallback = path.resolve(__dirname, '../../../../../seed')
+  if (fs.existsSync(fallback) && !dirs.includes(fallback)) dirs.push(fallback)
+  return dirs
+}
+
+function versionFromName(name) {
+  const match = SEED_PACK_RE.exec(String(name || ''))
+  return match ? match[1] : null
+}
+
+function seedCandidates() {
+  if (process.env.PMDESK_SEED_ZIP) {
+    const file = process.env.PMDESK_SEED_ZIP
+    return fs.existsSync(file) ? [{ path: file, version: versionFromName(path.basename(file)) }] : []
+  }
+  const found = new Map()
+  for (const dir of seedDirs()) {
+    for (const name of fs.readdirSync(dir)) {
+      const match = SEED_PACK_RE.exec(name)
+      if (!match) continue
+      const file = path.join(dir, name)
+      if (fs.existsSync(file)) found.set(file, match[1])
+    }
+  }
+  return [...found.entries()]
+    .map(([file, version]) => ({ path: file, version }))
+    .sort((a, b) => compareVersions(b.version, a.version))
+}
+
+/** Highest-versioned seed pack, or the conventional path when none exists. */
+export function seedZipPath() {
+  const [best] = seedCandidates()
+  return best ? best.path : path.resolve(__dirname, '../../../../../seed', `${SEED_PACK_DEFAULT_NAME}-v1.4.0.zip`)
+}
+
+let seedManifestCache = null
+
+/** Pack name/version/skill list from the seed zip manifest (cached by file signature). */
+export function readSeedManifest(file) {
+  const stat = fs.statSync(file)
+  const key = `${file}:${stat.size}:${Math.round(stat.mtimeMs)}`
+  if (seedManifestCache && seedManifestCache.key === key) return seedManifestCache.value
+  const files = readZip(fs.readFileSync(file)).filter((entry) => !entry.directory)
+  const roots = new Set(files.map((entry) => String(entry.name).split('/')[0]))
+  const rootPrefix = roots.size === 1 && files.every((entry) => String(entry.name).includes('/'))
+    ? `${[...roots][0]}/`
+    : ''
+  const entry = files.find((item) => /^manifest\.json$/i.test(
+    item.name.startsWith(rootPrefix) ? item.name.slice(rootPrefix.length) : item.name,
+  ))
+  let manifest = null
+  if (entry) {
+    try {
+      manifest = JSON.parse(entry.data.toString('utf8'))
+    } catch {
+      manifest = null
+    }
+  }
+  const value = {
+    file,
+    name: String(manifest?.name || SEED_PACK_DEFAULT_NAME),
+    version: String(manifest?.version || versionFromName(path.basename(file)) || '0.0.0'),
+    skillSlugs: Array.isArray(manifest?.skills)
+      ? manifest.skills.map((item) => String(item.name || '').toLowerCase()).filter(Boolean)
+      : [],
+  }
+  seedManifestCache = { key, value }
+  return value
+}
+
+export function seedPackInfo() {
+  const [best] = seedCandidates()
+  if (!best) return null
+  try {
+    return readSeedManifest(best.path)
+  } catch {
+    return { file: best.path, name: SEED_PACK_DEFAULT_NAME, version: best.version, skillSlugs: [] }
+  }
+}
+
+/** Pack versions for Settings: library max vs seed manifest. */
+export function skillPackSummary() {
+  const info = seedPackInfo()
+  const name = info ? info.name : SEED_PACK_DEFAULT_NAME
+  const rows = all('SELECT version FROM skills WHERE pack = ? AND is_builtin = 0', name)
+  const current = rows.map((row) => row.version).sort(compareVersions).pop() || null
+  const seedVersion = info ? info.version : null
+  return {
+    name,
+    version: current,
+    seedVersion,
+    seedFile: info ? info.file : null,
+    stale: Boolean(seedVersion && (!current || compareVersions(current, seedVersion) < 0)),
+  }
 }
 
 function fail(status, message, code) {
@@ -64,7 +173,13 @@ function fail(status, message, code) {
 
 export function projectRoot(projectId) {
   if (!/^[A-Za-z0-9_-]+$/.test(String(projectId || ''))) throw fail(400, '项目编号不合法', 'PROJECT_ID_INVALID')
-  return path.join(dataRoot, 'projects', projectId)
+  return projectWorkspaceRoot(projectId)
+}
+
+/** Where sessions ran before the workspace switch; kept for migration only. */
+export function legacyProjectRoot(projectId) {
+  if (!/^[A-Za-z0-9_-]+$/.test(String(projectId || ''))) throw fail(400, '项目编号不合法', 'PROJECT_ID_INVALID')
+  return legacyWorkspaceRoot(projectId)
 }
 
 export function projectSkillDir(projectId, slug) {
@@ -162,7 +277,12 @@ export function projectBindings(projectId) {
   return all('SELECT * FROM project_skills WHERE project_id = ?', projectId)
 }
 
-export function importSkillPack(buffer, { fileName = 'skills.zip', actor } = {}) {
+/**
+ * Import a skill pack. `mode: 'upgrade'` only overwrites seed-pack skills below
+ * the incoming version; builtin rows, other packs and equal/newer versions are
+ * left untouched so a seed upgrade can never downgrade manual imports.
+ */
+export function importSkillPack(buffer, { fileName = 'skills.zip', actor, mode = 'install' } = {}) {
   const entries = readZip(buffer)
   // Skill packs are often zipped with a single top-level folder. Strip it so a
   // pack works the same whether it was built by hand or by `zip -r`.
@@ -204,8 +324,13 @@ export function importSkillPack(buffer, { fileName = 'skills.zip', actor } = {})
   if (skillFiles.size > 200) throw fail(400, '单个技能包最多 200 个技能', 'SKILL_PACK_TOO_LARGE')
 
   const root = packRoot(packName, packVersion)
-  fs.rmSync(root, { recursive: true, force: true })
-  fs.mkdirSync(root, { recursive: true })
+  let rootReady = false
+  const prepareRoot = () => {
+    if (rootReady) return
+    fs.rmSync(root, { recursive: true, force: true })
+    fs.mkdirSync(root, { recursive: true })
+    rootReady = true
+  }
 
   const manifestSkills = new Map(
     Array.isArray(manifest?.skills)
@@ -213,13 +338,24 @@ export function importSkillPack(buffer, { fileName = 'skills.zip', actor } = {})
       : [],
   )
   const imported = []
-  for (const [slug, files] of skillFiles) {
-    const skillMarkdown = files.find((file) => file.relative === 'SKILL.md')
+  const skipped = []
+  for (const [slug, skillFilesOfSlug] of skillFiles) {
+    const existing = get('SELECT * FROM skills WHERE slug = ? ORDER BY created_at DESC LIMIT 1', slug)
+    if (mode === 'upgrade' && existing) {
+      const samePack = (existing.pack || '') === packName
+      const notOlder = compareVersions(existing.version, packVersion) >= 0
+      if (existing.is_builtin || !samePack || notOlder) {
+        skipped.push(slug)
+        continue
+      }
+    }
+    const skillMarkdown = skillFilesOfSlug.find((file) => file.relative === 'SKILL.md')
     if (!skillMarkdown) {
       throw fail(400, `技能 ${slug} 缺少 SKILL.md`, 'SKILL_MARKDOWN_MISSING')
     }
+    prepareRoot()
     const destination = path.join(root, 'skills', slug)
-    for (const file of files) {
+    for (const file of skillFilesOfSlug) {
       const target = path.resolve(destination, file.relative)
       if (!target.startsWith(path.resolve(destination) + path.sep)) {
         throw fail(400, `技能路径越界：${file.name}`, 'ZIP_PATH_UNSAFE')
@@ -241,17 +377,21 @@ export function importSkillPack(buffer, { fileName = 'skills.zip', actor } = {})
       resourceDir: destination,
       metadata: {
         manifestStage: manifestSkill?.stage || '',
-        fileCount: files.length,
+        fileCount: skillFilesOfSlug.length,
         whenToUse: parsed.attributes.whenToUse || '',
       },
     })
     imported.push(skillView(row))
   }
 
+  if (imported.length === 0) {
+    return { pack: { name: packName, version: packVersion }, skills: [], skipped, mode, root: null }
+  }
+
   run(
     'INSERT INTO skill_imports (id, pack_name, pack_version, file_name, file_size, skill_count, detail_json, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
     uid('IMP-'), packName, packVersion, fileName, buffer.length || 0, imported.length,
-    JSON.stringify({ skills: imported.map((item) => item.slug) }), actor?.id || '', now(),
+    JSON.stringify({ mode, skills: imported.map((item) => item.slug), skipped }), actor?.id || '', now(),
   )
   if (actor) {
     audit({
@@ -261,23 +401,133 @@ export function importSkillPack(buffer, { fileName = 'skills.zip', actor } = {})
       objectType: 'skill_pack',
       objectId: `${packName}@${packVersion}`,
       before: null,
-      after: { packName, packVersion, skills: imported.map((item) => item.slug) },
+      after: { packName, packVersion, mode, skills: imported.map((item) => item.slug), skipped },
     })
   }
-  return { pack: { name: packName, version: packVersion }, skills: imported, root }
+  return { pack: { name: packName, version: packVersion }, skills: imported, skipped, mode, root }
 }
 
+/** Re-copy every bound skill into its project so .dsh/skills matches the library. */
+export function materializeBoundProjects() {
+  const ids = all('SELECT DISTINCT project_id FROM project_skills').map((row) => row.project_id)
+  const projects = []
+  const failed = []
+  for (const projectId of ids) {
+    try {
+      materializeProject(projectId)
+      projects.push(projectId)
+    } catch (error) {
+      failed.push({ projectId, error: error && error.message ? error.message : String(error) })
+    }
+  }
+  return { projects, failed }
+}
+
+function cleanupOldPackDirs(packName, targetVersion) {
+  const base = path.join(dataRoot, 'skill-packs')
+  if (!fs.existsSync(base)) return []
+  const safeName = String(packName || '').replace(/[^A-Za-z0-9._-]/g, '-').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = new RegExp(`^${safeName}@(.+)$`)
+  const removed = []
+  for (const name of fs.readdirSync(base)) {
+    const match = pattern.exec(name)
+    if (!match) continue
+    if (compareVersions(match[1], targetVersion) >= 0) continue
+    const dir = path.join(base, name)
+    // A row still pointing here means the directory is in use; keep it.
+    if (get('SELECT id FROM skills WHERE resource_dir LIKE ? LIMIT 1', `${dir}%`)) continue
+    try {
+      fs.rmSync(dir, { recursive: true, force: true })
+      removed.push(name)
+    } catch {
+      /* best effort */
+    }
+  }
+  return removed
+}
+
+/**
+ * Skills the kernel owns directly (not shipped in the seed zip). They are
+ * inserted once, so re-importing a pack or editing bindings never duplicates
+ * them. Pack 1.4.0 added `pmdesk-baseline`; existing installs pick it up on the
+ * next boot without a data migration.
+ */
+export const BUILTIN_SKILL_VERSION = '1.4.0'
+const BUILTIN_PACK_NAME = 'qoder-prd-skill-pack'
+
+export const BUILTIN_SKILLS = [
+  {
+    slug: 'pmdesk-baseline',
+    name: '产品基线梳理',
+    description: '从已登记的历史文档、功能清单、操作手册与源代码梳理应用已实现功能，逐条记录来源，草稿确认后才成为正式基线。',
+    stages: ['analysis'],
+    content: [
+      '只记录已实现的功能；规划、待办与宣传口径不得写入正式基线。',
+      '每条功能必须带来源：文件与章节、代码路径或截图区域；无来源只能列为「待核实」。',
+      '产出永远是草稿，人工确认后才成为正式基线；未确认草稿不参与需求引用。',
+      '重新梳理生成新版本，不覆盖历史版本；确认时仍为「待核实」的条目不得进入正式基线。',
+    ].join('\n'),
+  },
+]
+
+export function ensureBuiltinSkills() {
+  let added = 0
+  for (const skill of BUILTIN_SKILLS) {
+    if (get('SELECT id FROM skills WHERE slug = ?', skill.slug)) continue
+    run(
+      `INSERT INTO skills (id, slug, name, version, description, stage, stages_json, content, pack, pack_version,
+        resource_dir, metadata_json, source, enabled, is_builtin, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)`,
+      uid('SKL-'), skill.slug, skill.name, BUILTIN_SKILL_VERSION, skill.description, skill.stages[0] || '',
+      JSON.stringify(skill.stages), skill.content, BUILTIN_PACK_NAME, BUILTIN_SKILL_VERSION, '',
+      JSON.stringify({ whenToUse: '' }), 'builtin', now(), now(),
+    )
+    added += 1
+  }
+  return added
+}
+
+/**
+ * Seed the library and keep it at the shipped pack version. Only rows that came
+ * from the same seed pack and are below its manifest version are upgraded; the
+ * upgrade re-materializes every bound project and removes stale pack folders.
+ */
 export function ensureSeedSkills() {
   if (process.env.PMDESK_SKIP_SEED === '1') return { imported: false, count: 0, skipped: true }
-  const count = get('SELECT COUNT(*) AS c FROM skills')
-  if (count && count.c > 0) return { imported: false, count: count.c }
-  const zip = seedZipPath()
-  if (!fs.existsSync(zip)) return { imported: false, count: 0, missing: zip }
+  const builtinAdded = ensureBuiltinSkills()
+  const info = seedPackInfo()
+  if (!info) return { imported: false, count: 0, missing: seedCandidates().length ? null : seedZipPath(), builtinAdded }
+  const rows = all('SELECT slug, version FROM skills WHERE pack = ? AND is_builtin = 0', info.name)
+  const bySlug = new Map(rows.map((row) => [row.slug, row.version]))
+  const outdated = info.skillSlugs.length
+    ? info.skillSlugs.filter((slug) => !bySlug.has(slug) || compareVersions(bySlug.get(slug), info.version) < 0)
+    : rows.filter((row) => compareVersions(row.version, info.version) < 0).map((row) => row.slug)
+  if (!outdated.length && rows.length) {
+    return { imported: false, stale: false, count: rows.length, builtinAdded }
+  }
+  let buffer
   try {
-    const result = importSkillPack(fs.readFileSync(zip), { fileName: path.basename(zip), actor: null })
-    return { imported: true, count: result.skills.length }
+    buffer = fs.readFileSync(info.file)
   } catch (error) {
-    return { imported: false, count: 0, error: error.message }
+    return { imported: false, count: rows.length, error: error && error.message ? error.message : String(error), builtinAdded }
+  }
+  try {
+    const result = importSkillPack(buffer, { fileName: path.basename(info.file), mode: 'upgrade' })
+    const materialize = result.skills.length ? materializeBoundProjects() : { projects: [], failed: [] }
+    const cleaned = result.skills.length ? cleanupOldPackDirs(info.name, info.version) : []
+    return {
+      imported: result.skills.length > 0,
+      upgraded: result.skills.length > 0,
+      count: result.skills.length,
+      upgradedSlugs: result.skills.map((item) => item.slug),
+      skipped: result.skipped,
+      materialize,
+      cleaned,
+      pack: { name: info.name, version: info.version },
+      builtinAdded,
+    }
+  } catch (error) {
+    return { imported: false, count: rows.length, error: error && error.message ? error.message : String(error), builtinAdded }
   }
 }
 

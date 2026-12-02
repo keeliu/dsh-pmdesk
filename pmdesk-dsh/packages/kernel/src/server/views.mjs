@@ -4,12 +4,16 @@
  * Everything here is deterministic: counts, gates, similarity and priority are
  * computed in code. Nothing in this module invokes a model.
  */
-import { get, all, run, now, uid, parseJson, logEvent } from './db.mjs'
-import { STAGES, EXCEPTION_STATES, TRANSITIONS, statusLabel, can, requireAction, recordAudit } from './core.mjs'
+import path from 'node:path'
+import { get, all, run, now, uid, parseJson, logEvent, dataRoot } from './db.mjs'
+import { STAGES, EXCEPTION_STATES, TRANSITIONS, statusLabel, can, requireAction, recordAudit, assertFresh } from './core.mjs'
 import { listRequirements, requirementBundle } from './repo.mjs'
 import { transitionRequirement, gateIssues, nextStatuses } from './services/status.mjs'
 import { milestoneView, applyMilestones, normalizeMilestones, MILESTONE_FIELDS } from './services/milestones.mjs'
 import { buildPriority, comparePriority, DIMENSIONS, LEVEL_LABEL, PRIORITY_MODEL } from './services/priority.mjs'
+import { createApplication } from './services/applications.mjs'
+import { projectRequester } from './services/requester.mjs'
+import { PROJECT_TYPES } from './services/projects.mjs'
 
 export class ViewError extends Error {
   constructor(message, statusCode = 400, code = null, details = null) {
@@ -27,6 +31,106 @@ function countByStatus(projectId) {
   return Object.fromEntries(rows.map((row) => [row.status, row.c]))
 }
 
+function todayText() {
+  const date = new Date()
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+function dayDistance(from, to) {
+  return Math.round((Date.parse(to) - Date.parse(from)) / (24 * 3600 * 1000))
+}
+
+function activeIterationView(projectId) {
+  const rows = all(
+    "SELECT * FROM iterations WHERE project_id = ? AND status <> 'closed' ORDER BY COALESCE(end_date, '') DESC, created_at DESC",
+    projectId,
+  )
+  const today = todayText()
+  const current = rows.find((row) => row.start_date && row.end_date && row.start_date <= today && today <= row.end_date)
+    || rows.find((row) => row.status === 'active')
+    || rows[0]
+  if (!current) return null
+  const requirements = all(
+    "SELECT priority_json FROM requirements WHERE iteration_id = ? AND status NOT IN ('已关闭','已丢弃')",
+    current.id,
+  )
+  const plannedDays = requirements.reduce((sum, row) => sum + (Number((parseJson(row.priority_json, {}) || {}).estimateDays) || 0), 0)
+  const capacityDays = Number(current.capacity_days) || 0
+  const totalDays = current.start_date && current.end_date ? Math.max(1, dayDistance(current.start_date, current.end_date) + 1) : 0
+  const usedDays = current.start_date && current.end_date
+    ? Math.min(totalDays, Math.max(0, dayDistance(current.start_date, today) + 1))
+    : 0
+  return {
+    id: current.id,
+    name: current.name,
+    goal: current.goal || '',
+    status: current.status,
+    startDate: current.start_date || '',
+    endDate: current.end_date || '',
+    totalDays,
+    usedDays,
+    requirementCount: requirements.length,
+    capacityDays,
+    plannedDays: Math.round(plannedDays * 10) / 10,
+    over: capacityDays > 0 && plannedDays > capacityDays,
+  }
+}
+
+function riskBoard(projectId, stalledRows, iteration) {
+  const today = todayText()
+  const risks = []
+  for (const row of stalledRows) {
+    risks.push({
+      level: 'high', type: 'stalled', code: row.code || '', title: row.title,
+      detail: `停滞 ${Math.floor((Date.now() - Date.parse(row.stall_since)) / (24 * 3600 * 1000))} 天`, requirementId: row.id,
+    })
+  }
+  const planned = all(
+    "SELECT id, code, title, status, milestones_json FROM requirements WHERE project_id = ? AND status NOT IN ('已关闭','已丢弃') AND milestones_json IS NOT NULL",
+    projectId,
+  )
+  for (const row of planned) {
+    const ms = normalizeMilestones(parseJson(row.milestones_json, {}))
+    const overdue = MILESTONE_FIELDS.find((field) => ms.plan[field.key] && !ms[field.key] && ms.plan[field.key] < today)
+    if (overdue) {
+      risks.push({
+        level: 'mid', type: 'milestone', code: row.code || '', title: row.title,
+        detail: `${overdue.short}计划 ${ms.plan[overdue.key]} 已逾期`, requirementId: row.id,
+      })
+    }
+  }
+  if (iteration && iteration.endDate && iteration.endDate < today) {
+    risks.push({ level: 'high', type: 'iteration', code: '', title: iteration.name, detail: `迭代计划结束于 ${iteration.endDate}，仍未关闭` })
+  }
+  if (iteration && iteration.over) {
+    risks.push({
+      level: 'high', type: 'capacity', code: '', title: iteration.name,
+      detail: `计划 ${iteration.plannedDays} 人天，超出容量 ${iteration.capacityDays} 人天`,
+    })
+  }
+  const order = { high: 0, mid: 1 }
+  return risks.sort((a, b) => order[a.level] - order[b.level]).slice(0, 10)
+}
+
+function recentEventItems(projectId) {
+  const rows = all(
+    `SELECT e.*, r.code AS requirement_code FROM events e
+     LEFT JOIN requirements r ON r.id = e.requirement_id
+     WHERE e.project_id = ? ORDER BY e.created_at DESC LIMIT 12`,
+    projectId,
+  )
+  const names = userNames(rows.map((row) => row.actor_id))
+  return rows.map((row) => ({
+    id: row.id,
+    type: row.type,
+    message: row.message || '',
+    at: row.created_at,
+    requirementId: row.requirement_id || null,
+    requirementCode: row.requirement_code || '',
+    actorName: names[row.actor_id] || '',
+  }))
+}
+
 export function overview(projectId) {
   const counts = countByStatus(projectId)
   const total = Object.values(counts).reduce((sum, value) => sum + value, 0)
@@ -42,6 +146,26 @@ export function overview(projectId) {
     "SELECT id, code, title, status FROM requirements WHERE project_id = ? AND status IN ('需求评审中','待开发','开发中') ORDER BY updated_at DESC LIMIT 5",
     projectId,
   )
+  const activeIteration = activeIterationView(projectId)
+  const risks = riskBoard(projectId, stalled, activeIteration)
+  const openSuggestionTotal = get(
+    `SELECT COUNT(*) AS n FROM suggestions s JOIN requirements r ON r.id = s.requirement_id
+     WHERE r.project_id = ? AND s.status IN (${OPEN_SUGGESTION_STATUSES.map(() => '?').join(',')})`,
+    projectId, ...OPEN_SUGGESTION_STATUSES,
+  )?.n || 0
+  const knowledgeTotal = ['prototypes', 'specs', 'flowcharts'].reduce((sum, table) => sum + (get(
+    `SELECT COUNT(*) AS n FROM ${table} t JOIN requirements r ON r.id = t.requirement_id WHERE r.project_id = ?`,
+    projectId,
+  )?.n || 0), 0)
+  const pendingClarify = (counts['需求调研中'] || 0) + (counts['待需求分析'] || 0)
+  const highRisks = risks.filter((item) => item.level === 'high').length
+  const lines = [
+    `共 ${total} 条需求，参与统计 ${participating} 条，完成率 ${completion}%。`,
+    activeIteration
+      ? `当前迭代「${activeIteration.name}」进行 ${activeIteration.usedDays}/${activeIteration.totalDays} 天，纳入 ${activeIteration.requirementCount} 条需求${activeIteration.over ? '，计划人天已超出容量' : ''}。`
+      : '当前没有进行中的迭代。',
+    risks.length ? `风险与待办 ${risks.length} 项，其中高风险 ${highRisks} 项；未闭环建议 ${openSuggestionTotal} 条。` : '暂无风险与待办。',
+  ]
   return {
     total,
     participating,
@@ -53,6 +177,17 @@ export function overview(projectId) {
     upcoming,
     weekly: weeklyReport(projectId),
     dimensions: dimensions(projectId),
+    totals: {
+      total,
+      pendingClarify,
+      pool: participating,
+      knowledge: knowledgeTotal,
+      openSuggestions: openSuggestionTotal,
+    },
+    activeIteration,
+    risks,
+    recentEvents: recentEventItems(projectId),
+    summary: { lines, updatedAt: now() },
   }
 }
 
@@ -242,6 +377,31 @@ export function knowledge(projectId) {
   }
 }
 
+/**
+ * Early projects were stored with the wizard's keys (enterprise/apps/
+ * departments). Read them through the current shape so settings can display
+ * and edit every field; the first save persists the normalized keys.
+ */
+function legacySystemScope(value) {
+  const scope = value && typeof value === 'object' ? { ...value } : {}
+  const platforms = scopeNames(scope.platforms)
+  if (!platforms.length) {
+    const legacy = scope.enterprise
+    platforms.push(...(typeof legacy === 'string' ? [legacy.trim()] : scopeNames(legacy)))
+  }
+  const applications = scopeNames(scope.applications).length ? scopeNames(scope.applications) : scopeNames(scope.apps)
+  delete scope.enterprise
+  delete scope.apps
+  return { ...scope, platforms, applications }
+}
+
+function legacyEnterpriseScope(value) {
+  const scope = value && typeof value === 'object' ? { ...value } : {}
+  const province = scopeNames(scope.provinceCompanies).length ? scopeNames(scope.provinceCompanies) : scopeNames(scope.departments)
+  delete scope.departments
+  return { ...scope, provinceCompanies: province }
+}
+
 export function projectProfile(projectId) {
   const project = get('SELECT * FROM projects WHERE id = ?', projectId)
   if (!project) throw new ViewError('项目不存在', 404, 'PROJECT_NOT_FOUND')
@@ -249,15 +409,74 @@ export function projectProfile(projectId) {
     projectId: project.id,
     code: project.code,
     name: project.name,
+    type: project.type || '',
     description: project.description || '',
     background: project.background || '',
     goals: parseJson(project.goals_json, []) || [],
     ownerOrg: project.owner_org || '',
-    systemScope: parseJson(project.system_scope_json, {}) || {},
-    enterpriseScope: parseJson(project.enterprise_scope_json, {}) || {},
+    systemScope: normalizeSystemScope(legacySystemScope(parseJson(project.system_scope_json, {}) || {})),
+    enterpriseScope: normalizeEnterpriseScope(legacyEnterpriseScope(parseJson(project.enterprise_scope_json, {}) || {})),
     conventions: parseJson(project.conventions_json, {}) || {},
+    workspacePath: project.workspace_path || '',
     updatedAt: project.updated_at,
   }
+}
+
+const SCOPE_LIST_FIELDS = ['platforms', 'applications', 'modules', 'excluded']
+
+function scopeNames(value) {
+  if (!Array.isArray(value)) return []
+  return value
+    .map((item) => (typeof item === 'string' ? item : String(item?.name || '')))
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+function normalizeSystemScope(value) {
+  const scope = value && typeof value === 'object' ? { ...value } : {}
+  for (const key of SCOPE_LIST_FIELDS) scope[key] = scopeNames(scope[key])
+  scope.notes = String(scope.notes || '')
+  return scope
+}
+
+function normalizeEnterpriseScope(value) {
+  const scope = value && typeof value === 'object' ? { ...value } : {}
+  scope.mode = scope.mode === 'personalized' ? 'personalized' : 'unified'
+  scope.total = Number(scope.total) || 0
+  scope.specialCompanies = scopeNames(scope.specialCompanies)
+  scope.provinceCompanies = scopeNames(scope.provinceCompanies)
+  scope.notes = String(scope.notes || '')
+  return scope
+}
+
+/** New platforms and applications in the profile become rows in 应用管理. */
+export function syncApplicationsFromScope(projectId, scope, actor) {
+  const project = get('SELECT workspace_path FROM projects WHERE id = ?', projectId)
+  if (!project) return []
+  if (!project.workspace_path) {
+    run('UPDATE projects SET workspace_path = ? WHERE id = ?', path.join(dataRoot, 'projects', projectId), projectId)
+  }
+  const existing = new Set(all('SELECT name FROM applications WHERE project_id = ?', projectId).map((row) => row.name))
+  const jobs = (scope.platforms || []).map((name) => ({ name }))
+    .concat((scope.applications || []).map((name) => ({ name })))
+  const created = []
+  for (const job of jobs) {
+    if (existing.has(job.name)) continue
+    try {
+      const detail = createApplication(projectId, { name: job.name }, actor)
+      existing.add(job.name)
+      created.push({ id: detail.application.id, code: detail.application.code, name: job.name })
+    } catch (error) {
+      if (error.code !== 'APPLICATION_NAME_TAKEN' && error.code !== 'APPLICATION_CODE_TAKEN') throw error
+    }
+  }
+  if (created.length) {
+    logEvent({
+      projectId, type: 'application-sync', message: `从系统范围同步 ${created.length} 个应用`,
+      payload: { created }, actorId: actor?.id || null,
+    })
+  }
+  return created
 }
 
 export function updateProjectProfile(projectId, patch = {}, actor) {
@@ -265,17 +484,23 @@ export function updateProjectProfile(projectId, patch = {}, actor) {
   const project = get('SELECT * FROM projects WHERE id = ?', projectId)
   if (!project) throw new ViewError('项目不存在', 404, 'PROJECT_NOT_FOUND')
   const before = projectProfile(projectId)
+  const type = patch.type === undefined ? (project.type || 'product') : String(patch.type || '')
+  if (!PROJECT_TYPES.some((item) => item.value === type)) {
+    throw new ViewError('项目类型不合法', 400, 'PROJECT_TYPE_INVALID')
+  }
   const next = {
+    type,
     description: patch.description ?? project.description ?? '',
     background: patch.background ?? project.background ?? '',
     goals: patch.goals ?? before.goals,
     ownerOrg: patch.ownerOrg ?? project.owner_org ?? '',
-    systemScope: patch.systemScope ?? before.systemScope,
-    enterpriseScope: patch.enterpriseScope ?? before.enterpriseScope,
+    systemScope: patch.systemScope === undefined ? before.systemScope : normalizeSystemScope(patch.systemScope),
+    enterpriseScope: patch.enterpriseScope === undefined ? before.enterpriseScope : normalizeEnterpriseScope(patch.enterpriseScope),
     conventions: patch.conventions ?? before.conventions,
   }
   run(
-    'UPDATE projects SET description=?, background=?, goals_json=?, owner_org=?, system_scope_json=?, enterprise_scope_json=?, conventions_json=?, updated_at=? WHERE id=?',
+    'UPDATE projects SET type=?, description=?, background=?, goals_json=?, owner_org=?, system_scope_json=?, enterprise_scope_json=?, conventions_json=?, updated_at=? WHERE id=?',
+    next.type,
     next.description,
     next.background,
     JSON.stringify(next.goals || []),
@@ -287,8 +512,9 @@ export function updateProjectProfile(projectId, patch = {}, actor) {
     projectId,
   )
   logEvent({ projectId, type: 'profile-update', message: '更新项目画像', actorId: actor.id, payload: { fields: Object.keys(patch) } })
+  const synced = patch.systemScope === undefined ? [] : syncApplicationsFromScope(projectId, next.systemScope, actor)
   recordAudit({ projectId, user: actor }, 'project.profile.update', 'project', projectId, before, projectProfile(projectId))
-  return projectProfile(projectId)
+  return { ...projectProfile(projectId), synced }
 }
 
 export function requirementProfile(requirementId) {
@@ -313,6 +539,7 @@ export function updateRequirementProfile(requirementId, patch = {}, actor) {
   if (!bundle) throw new ViewError('需求不存在', 404, 'REQUIREMENT_NOT_FOUND')
   requireAction(actor.role, 'requirement.clarify')
   const { requirement } = bundle
+  assertFresh(requirement, patch.baseUpdatedAt)
   const before = requirementProfile(requirementId)
   const leads = { ...before.leads, ...(patch.leads || {}) }
   const apps = Array.isArray(patch.involvedApps)
@@ -588,14 +815,42 @@ function userNames(ids) {
   return map
 }
 
+const OPEN_SUGGESTION_STATUSES = ['待处理', '处理中', '不采纳待确认']
+
+function openSuggestionCounts(ids) {
+  if (!ids.length) return {}
+  const marks = ids.map(() => '?').join(',')
+  const counts = {}
+  for (const row of all(
+    `SELECT requirement_id, COUNT(*) AS n FROM suggestions
+     WHERE status IN (${OPEN_SUGGESTION_STATUSES.map(() => '?').join(',')}) AND requirement_id IN (${marks})
+     GROUP BY requirement_id`,
+    ...OPEN_SUGGESTION_STATUSES, ...ids,
+  )) {
+    counts[row.requirement_id] = row.n
+  }
+  return counts
+}
+
+function milestoneSummary(ms) {
+  const todayDate = new Date()
+  const today = `${todayDate.getFullYear()}-${String(todayDate.getMonth() + 1).padStart(2, '0')}-${String(todayDate.getDate()).padStart(2, '0')}`
+  const overdue = MILESTONE_FIELDS.find((field) => ms.plan[field.key] && !ms[field.key] && ms.plan[field.key] < today)
+  if (overdue) return { state: 'overdue', label: `${overdue.short}逾期`, at: ms.plan[overdue.key] }
+  const done = [...MILESTONE_FIELDS].reverse().find((field) => ms[field.key])
+  if (done) return { state: 'done', label: done.short, at: ms[done.key] }
+  return { state: 'none', label: '', at: '' }
+}
+
 /** The requirement table: filters, paging and the columns the list actually shows. */
-export function requirementRows(projectId, { keyword, status, iterationId, level, ownerId, limit = 200, offset = 0 } = {}) {
+export function requirementRows(projectId, { keyword, status, iterationId, level, ownerId, app, limit = 200, offset = 0 } = {}) {
   const where = ['r.project_id = ?']
   const args = [projectId]
   if (status) { where.push('r.status = ?'); args.push(status) }
   if (iterationId) { where.push('r.iteration_id = ?'); args.push(iterationId) }
   if (level) { where.push('r.level = ?'); args.push(level) }
   if (ownerId) { where.push('r.owner_id = ?'); args.push(ownerId) }
+  if (app) { where.push('r.involved_apps_json LIKE ?'); args.push('%' + JSON.stringify(String(app)) + '%') }
   if (keyword) {
     where.push('(r.title LIKE ? OR r.code LIKE ?)')
     args.push('%' + keyword + '%', '%' + keyword + '%')
@@ -612,8 +867,19 @@ export function requirementRows(projectId, { keyword, status, iterationId, level
   )
   const roles = rows.map((row) => parseJson(row.roles_json, {}) || {})
   const names = userNames(roles.flatMap((item) => Object.values(item)))
+  const apps = all('SELECT id, code, name FROM applications WHERE project_id = ? ORDER BY created_at ASC', projectId)
+  const appKeys = new Set(apps.flatMap((item) => [item.id, item.code, item.name]))
+  const suggestionCounts = openSuggestionCounts(rows.map((row) => row.id))
   const requirements = rows.map((row, index) => {
     const ms = normalizeMilestones(parseJson(row.milestones_json, {}))
+    const involvedApps = (parseJson(row.involved_apps_json, []) || [])
+      .map((entry) => {
+        const raw = typeof entry === 'string' ? { name: entry } : (entry || {})
+        const name = String(raw.name || raw.code || '').trim()
+        const known = [raw.id, raw.code, raw.name].filter(Boolean).some((value) => appKeys.has(value))
+        return { id: raw.id || '', code: raw.code || '', name, external: !known }
+      })
+      .filter((item) => item.name)
     return {
       id: row.id,
       code: row.code,
@@ -627,12 +893,22 @@ export function requirementRows(projectId, { keyword, status, iterationId, level
       ownerName: row.owner_name || '',
       roles: ROW_ROLE_KEYS.reduce((acc, key) => ({ ...acc, [key]: roles[index][key] || null }), {}),
       roleNames: ROW_ROLE_KEYS.reduce((acc, key) => ({ ...acc, [key]: names[roles[index][key]] || '' }), {}),
-      submitter: {
-        enterprise: row.submit_enterprise || '',
-        department: row.submit_department || '',
-        name: row.submitter_name || '',
-        position: row.submitter_position || '',
-      },
+      productManager: names[roles[index].pm] || '',
+      involvedApps,
+      openSuggestions: suggestionCounts[row.id] || 0,
+      milestone: milestoneSummary(ms),
+      updatedAt: row.updated_at,
+      submitter: (() => {
+        const who = projectRequester(row)
+        return {
+          enterprise: who.enterprise,
+          department: who.department,
+          name: who.name,
+          position: who.position,
+          level: who.level,
+          levelText: who.levelText,
+        }
+      })(),
       submittedAt: row.submitted_at || '',
       createdAt: row.created_at,
       priority: parseJson(row.priority_json, null),
@@ -647,12 +923,19 @@ export function requirementRows(projectId, { keyword, status, iterationId, level
       stalled: Boolean(row.stall_since),
     }
   })
-  return { total, limit: size, offset: Math.max(Number(offset) || 0, 0), requirements }
+  return {
+    total,
+    limit: size,
+    offset: Math.max(Number(offset) || 0, 0),
+    requirements,
+    apps: apps.map((item) => ({ id: item.id, code: item.code, name: item.name })),
+  }
 }
 
 /** Owner and the four role slots, editable straight from the list. */
 export function setRequirementPeople(req, patch = {}, actor) {
   requireAction(actor.role, 'requirement.clarify')
+  assertFresh(req, patch.baseUpdatedAt)
   const before = { ownerId: req.owner_id || null, roles: parseJson(req.roles_json, {}) || {} }
   const roles = { ...before.roles }
   for (const key of ROW_ROLE_KEYS) {
@@ -676,7 +959,8 @@ export function setRequirementPeople(req, patch = {}, actor) {
 
 /** Milestone dates, with the same monotonic rules the detail page uses. */
 export function setRequirementMilestones(req, values = {}, actor) {
-  requireAction(actor.role, 'requirement.advance')
+  requireAction(actor.role, 'milestone.edit')
+  assertFresh(req, values.baseUpdatedAt)
   const current = parseJson(req.milestones_json, {}) || {}
   const result = applyMilestones(current, values, { by: actor.name })
   if (!result.ok) throw new ViewError('里程碑时间不合法：' + result.issues.map((item) => item.message).join('；'), 400, 'MILESTONE_INVALID', { issues: result.issues })

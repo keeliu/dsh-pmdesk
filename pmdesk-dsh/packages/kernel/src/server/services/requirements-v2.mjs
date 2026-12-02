@@ -3,10 +3,11 @@
  * owners, function points and the function ↔ document links.
  */
 import { get, all, run, now, uid, nextCounter, logEvent, tx } from '../db.mjs'
-import { requirementView, recordAudit } from '../core.mjs'
+import { requirementView, recordAudit, requireAction, assertFresh } from '../core.mjs'
 import { audit } from '../db.mjs'
 import { createRequirement } from '../repo.mjs'
 import { rememberPerson } from './stakeholders.mjs'
+import { normalizeRequester, submitProjection } from './requester.mjs'
 
 export const LEVELS = ['epic', 'story']
 export const ROLE_KEYS = ['pm', 'tech', 'test', 'implement']
@@ -56,6 +57,7 @@ export function assertArtifactCapable(req) {
 }
 
 export function saveSubmitInfo(req, input = {}, actor) {
+  assertFresh(req, input.baseUpdatedAt)
   const projectId = req.project_id
   const person = {
     name: clean(input.name || input.submitterName, 40),
@@ -67,12 +69,23 @@ export function saveSubmitInfo(req, input = {}, actor) {
     ? rememberPerson(projectId, { ...person, affiliation: 'business', company: person.enterprise }, 'requirement_submitter')
     : null
   const timestamp = now()
+  // Keep the single truth in sync: only the fields this request actually set
+  // override requester_json; level / contact / external survive untouched.
+  const existing = (() => {
+    try { return JSON.parse(req.requester_json || '{}') || {} } catch { return {} }
+  })()
+  const provided = {}
+  for (const key of ['name', 'position', 'enterprise', 'department']) {
+    if (person[key]) provided[key] = person[key]
+  }
+  const project = get('SELECT * FROM projects WHERE id = ?', projectId) || {}
+  const requester = normalizeRequester(provided, project, existing)
+  const submit = submitProjection(requester)
   run(
     `UPDATE requirements SET submit_enterprise = ?, submit_department = ?, submitter_name = ?,
-      submitter_position = ?, submitted_at = ?, submitter_stakeholder_id = ?, updated_at = ? WHERE id = ?`,
-    clean(input.enterprise || input.submitEnterprise, 120),
-    clean(input.department || input.submitDepartment, 120),
-    person.name, person.position, timestamp, stakeholderId, timestamp, req.id,
+      submitter_position = ?, submitted_at = ?, submitter_stakeholder_id = ?, requester_json = ?, updated_at = ? WHERE id = ?`,
+    submit.enterprise, submit.department, submit.name, submit.position,
+    timestamp, stakeholderId, JSON.stringify(requester), timestamp, req.id,
   )
   logEvent({
     projectId, requirementId: req.id, type: 'requirement-submit-info',
@@ -82,6 +95,7 @@ export function saveSubmitInfo(req, input = {}, actor) {
 }
 
 export function saveRoles(req, roles = {}, actor) {
+  assertFresh(req, roles.baseUpdatedAt)
   const next = {}
   for (const key of ROLE_KEYS) {
     const value = roles[key]
@@ -93,6 +107,38 @@ export function saveRoles(req, roles = {}, actor) {
   run('UPDATE requirements SET roles_json = ?, updated_at = ? WHERE id = ?', JSON.stringify(next), now(), req.id)
   if (actor) recordAudit({ projectId: req.project_id, user: actor }, 'requirement.roles', 'requirement', req.id, null, next)
   return next
+}
+
+/** Field-level edit from the detail page: name and description only. */
+export function patchRequirement(req, patch = {}, actor) {
+  requireAction(actor && actor.role, 'requirement.clarify')
+  assertFresh(req, patch.baseUpdatedAt)
+  const next = {}
+  if (patch.title !== undefined) {
+    const title = clean(patch.title, 200)
+    if (!title) fail(400, '需求名称不能为空', 'REQUIREMENT_TITLE_REQUIRED', { field: 'title' })
+    next.title = title
+  }
+  if (patch.description !== undefined) next.description = clean(patch.description, 8000)
+  if (!Object.keys(next).length) fail(400, '没有可更新的字段', 'REQUIREMENT_PATCH_EMPTY')
+  const at = now()
+  if (next.title !== undefined && next.description !== undefined) {
+    run('UPDATE requirements SET title = ?, description = ?, updated_at = ? WHERE id = ?', next.title, next.description, at, req.id)
+  } else if (next.title !== undefined) {
+    run('UPDATE requirements SET title = ?, updated_at = ? WHERE id = ?', next.title, at, req.id)
+  } else {
+    run('UPDATE requirements SET description = ?, updated_at = ? WHERE id = ?', next.description, at, req.id)
+  }
+  logEvent({
+    projectId: req.project_id, requirementId: req.id, type: 'requirement-patch',
+    message: '更新需求基本信息', payload: { fields: Object.keys(next) }, actorId: actor?.id || null,
+  })
+  if (actor) {
+    recordAudit({ projectId: req.project_id, user: actor }, 'requirement.edit', 'requirement', req.id,
+      { title: req.title, description: req.description || '' },
+      { title: next.title ?? req.title, description: next.description ?? (req.description || '') })
+  }
+  return get('SELECT * FROM requirements WHERE id = ?', req.id)
 }
 
 export function decomposeEpic(req, items = [], actor) {

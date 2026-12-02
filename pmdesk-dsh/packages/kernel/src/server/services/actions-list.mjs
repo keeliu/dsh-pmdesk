@@ -9,10 +9,12 @@ export const ACTION_NAMES = [
   'confirm_requirement',
   'generate_analysis',
   'update_analysis',
+  'generate_flowchart',
   'generate_prototype',
   'revise_prototype',
   'confirm_prototype',
   'generate_spec',
+  'run_spec_quality',
   'publish_spec',
   'start_review',
   'add_annotation',
@@ -25,4 +27,13 @@ export const ACTION_NAMES = [
   'create_iteration',
   'assign_iteration',
   'export_deliverable',
+  'publish_baseline',
+  'generate_memory_doc',
 ]
+
+/** Project memory kinds and the skill whose evidence unlocks them. */
+export const MEMORY_SKILLS = {
+  profile: ['prd-analysis'],
+  baseline: ['pmdesk-baseline'],
+  'design-spec': ['prd-design-spec'],
+}

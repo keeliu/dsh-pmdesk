@@ -100,10 +100,13 @@ export function readZip(input) {
     const fileType = (externalAttributes >>> 16) & 0o170000
     if (fileType === 0o120000) fail(`ZIP 中不允许符号链接：${name}`, 'ZIP_SYMLINK')
 
+    // Archives built on Windows store `\` separators; normalize before the
+    // directory check or `skills\` slips through as a file entry.
+    const normalizedName = name.replace(/\\/g, '/')
     entries.push({
-      name: name.replace(/\\/g, '/'),
+      name: normalizedName,
       data,
-      directory: name.endsWith('/'),
+      directory: normalizedName.endsWith('/'),
       mode: (externalAttributes >>> 16) & 0o777,
     })
     cursor += 46 + nameLength + extraLength + commentLength

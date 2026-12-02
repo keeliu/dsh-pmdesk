@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { get, all, run, now, uid, parseJson, audit, logEvent, notify } from './db.mjs'
-import { levelLabel } from './services/requester.mjs'
+import { levelLabel, projectRequester } from './services/requester.mjs'
 import { normalizeMilestones } from './services/milestones.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -102,12 +102,17 @@ export const STATUS_TONE = {
 
 export const STATUS_FILTERS = [...STATES]
 
-// The workbench lets a requirement enter an iteration once it is ready for
-// development. The PRD says "开发中及之后"; the approved design relaxes this to
-// "待开发" (index 4) so planning can happen before development starts.
-export const ITERATION_ELIGIBLE_INDEX = STATUS_INDEX['待开发']
+// A requirement becomes plannable as soon as clarification is done and it has
+// entered requirement analysis (待需求分析 and later); planning no longer waits
+// for 待开发, so an iteration can be scoped while the analysis is still moving.
+export const ITERATION_ELIGIBLE_INDEX = STATUS_INDEX['待需求分析']
 export const ITERATION_ELIGIBLE_STATUSES = STAGES.filter(s => s.index >= ITERATION_ELIGIBLE_INDEX).map(s => s.name)
 export const NON_PLANNABLE_STATES = EXCEPTION_STATES
+
+export function isIterationEligible(status) {
+  const index = STATUS_INDEX[status]
+  return index !== undefined && index >= ITERATION_ELIGIBLE_INDEX
+}
 
 
 export function canTransition(from, to) {
@@ -150,6 +155,21 @@ export function requireAction(role, action) {
   if (!can(role, action)) {
     const err = new Error(`当前角色无权执行：${action}`)
     err.statusCode = 403
+    throw err
+  }
+}
+
+/**
+ * Optimistic concurrency for field-level edits: the client sends the
+ * `updatedAt` it rendered, the write is refused when the row moved on.
+ */
+export function assertFresh(row, baseUpdatedAt) {
+  if (!baseUpdatedAt || !row) return
+  if (String(baseUpdatedAt) !== String(row.updated_at)) {
+    const err = new Error('这条记录已被更新，请先载入最新内容再保存')
+    err.statusCode = 409
+    err.code = 'REQUIREMENT_CONFLICT'
+    err.details = { updatedAt: row.updated_at }
     throw err
   }
 }
@@ -312,14 +332,7 @@ export function requirementView(r) {
     roles: parseJson(r.roles_json, {}),
     analysisFields: parseJson(r.analysis_fields_json, {}),
     functions: parseJson(r.analysis_fields_json, {}).functions || [],
-    submitter: {
-      enterprise: r.submit_enterprise || '',
-      department: r.submit_department || '',
-      name: r.submitter_name || '',
-      position: r.submitter_position || '',
-      submittedAt: r.submitted_at || null,
-      stakeholderId: r.submitter_stakeholder_id || null,
-    },
+    submitter: projectRequester(r),
   }
 }
 

@@ -8,12 +8,13 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { all, dataRoot, get, now, run, uid } from '../db.mjs'
+import { all, get, now, run, uid } from '../db.mjs'
 import { renderPrototypePage } from './prototype-html.mjs'
+import { projectWorkspaceRoot } from './workspace.mjs'
 
 /** The workspace root this project's Sessions run in; outputs/ lives under it. */
 export function projectWorkspace(projectId) {
-  return path.join(dataRoot, 'projects', String(projectId))
+  return projectWorkspaceRoot(projectId)
 }
 
 /** Filesystem-safe single path segment. */
@@ -51,7 +52,7 @@ export function writeOutput({ projectId, requirementId, kind, refId, version, la
   if (existing && existing.content_hash === hash && diskHash === hash) {
     run('UPDATE output_files SET label = ?, version = ?, requirement_id = ? WHERE id = ?',
       label || '', version == null ? null : Number(version), requirementId || null, existing.id)
-    return { id: existing.id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version), skipped: true }
+    return { id: existing.id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version), skipped: true, sessionId: sessionIdOfRequirement(requirementId) }
   }
   if (existing && existing.edited_at) {
     const historyDir = path.join(root, '.history')
@@ -70,7 +71,7 @@ export function writeOutput({ projectId, requirementId, kind, refId, version, la
       content_hash = ?, generated_from = ?, function_id = COALESCE(?, function_id) WHERE id = ?`,
     at, absPath, label || '', version == null ? null : Number(version), requirementId || null,
     hash, generatedFrom || null, functionId || null, existing.id)
-    return { id: existing.id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version) }
+    return { id: existing.id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version), sessionId: sessionIdOfRequirement(requirementId) }
   }
   const id = uid('OUT-')
   run('INSERT INTO output_files (id, project_id, requirement_id, kind, ref_id, version, label, rel_path, abs_path, session_id, created_at, updated_at, content_hash, generated_from, function_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -191,9 +192,11 @@ export function saveOutput(id, content, actor, options = {}) {
 /** Everything recorded for one project, newest first (Knowledge / 输出物 views). */
 export function listProjectOutputs(projectId) {
   return all(
-    `SELECT o.*, r.code AS req_code, r.title AS req_title, s.session_id AS bound_session
+    `SELECT o.*, r.code AS req_code, r.title AS req_title, r.iteration_id AS iteration_id, i.name AS iteration_name,
+            s.session_id AS bound_session
        FROM output_files o
        LEFT JOIN requirements r ON r.id = o.requirement_id
+       LEFT JOIN iterations i ON i.id = r.iteration_id
        LEFT JOIN requirement_sessions s ON s.requirement_id = o.requirement_id
       WHERE o.project_id = ?
       ORDER BY o.updated_at DESC
@@ -204,13 +207,23 @@ export function listProjectOutputs(projectId) {
     requirementId: row.requirement_id,
     code: row.req_code || null,
     title: row.req_title || null,
+    iterationId: row.iteration_id || null,
+    iterationName: row.iteration_name || null,
     kind: row.kind,
+    refId: row.ref_id || null,
     label: row.label,
     relPath: row.rel_path,
     absPath: row.abs_path,
     version: row.version,
     sessionId: row.bound_session || null,
     updatedAt: row.updated_at,
+    missing: !(() => {
+      try {
+        return fs.existsSync(row.abs_path)
+      } catch {
+        return false
+      }
+    })(),
   }))
 }
 
@@ -221,6 +234,8 @@ function bullet(value) {
 /** A readable Markdown rendering of one analysis version (the PRD text the chat produced). */
 export function analysisMarkdown(requirement, version, analysis) {
   const data = analysis && typeof analysis === 'object' ? analysis : {}
+  const designs = Array.isArray(data.applicationDesigns) ? data.applicationDesigns : []
+  const systems = Array.isArray(data.integrationSystems) ? data.integrationSystems : []
   const lines = []
   lines.push('# ' + (requirement.code ? requirement.code + ' ' : '') + (requirement.title || '未命名需求'))
   lines.push('')
@@ -242,6 +257,47 @@ export function analysisMarkdown(requirement, version, analysis) {
     lines.push('')
     for (const line of content) lines.push(line)
     lines.push('')
+  }
+  if (designs.length) {
+    lines.push('## 应用功能设计')
+    lines.push('')
+    for (const design of designs) {
+      lines.push('### ' + (design.name || '未命名应用'))
+      lines.push('')
+      if (design.summary) { lines.push(design.summary); lines.push('') }
+      for (const fn of design.functions || []) {
+        const name = typeof fn === 'string' ? fn : fn.name || fn.title || ''
+        const detail = typeof fn === 'string' ? '' : [fn.description, fn.acceptance ? `验收：${fn.acceptance}` : ''].filter(Boolean).join('；')
+        lines.push('- ' + name + (detail ? '：' + detail : ''))
+      }
+      if ((design.rules || []).length) {
+        lines.push('')
+        lines.push('业务规则：')
+        for (const rule of design.rules) lines.push('- ' + (typeof rule === 'string' ? rule : rule.name || rule.rule || ''))
+      }
+      if ((design.supportFunctions || []).length) {
+        lines.push('')
+        lines.push('支撑功能：')
+        for (const item of design.supportFunctions) lines.push('- ' + (typeof item === 'string' ? item : item.name || ''))
+      }
+      lines.push('')
+    }
+  }
+  if (systems.length) {
+    lines.push('## 应用集成')
+    lines.push('')
+    for (const system of systems) {
+      lines.push('### ' + (system.system || '未命名系统'))
+      lines.push('')
+      if (system.direction) { lines.push('方向：' + system.direction); lines.push('') }
+      if (system.description) { lines.push(system.description); lines.push('') }
+      for (const point of system.items || []) {
+        const name = typeof point === 'string' ? point : point.name || ''
+        const detail = typeof point === 'string' ? '' : point.detail || ''
+        lines.push('- ' + name + (detail ? '：' + detail : ''))
+      }
+      lines.push('')
+    }
   }
   return lines.join('\n')
 }

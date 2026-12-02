@@ -33,13 +33,13 @@
 | --- | --- | --- |
 | 交付形态 | DSH 插件（Cordis bundle） | `pmdesk-kernel` / `pmdesk-agent` / `pmdesk-workbench` 三个 bundle，装入桌面 profile |
 | 宿主入口 | `sidebar.panellist`、`main`、`conversation.view`、`settings.section`、`tool.call.toolview` | 左侧插件入口 + 主工作台 + 需求视图 + 技能设置 + 提案卡片 |
-| 前端 | DSH Client 插件（单文件 React） | 只可 `require('react')`，沿用 `--dsw-alias-*` 主题 token，不引第三方 UI 库 |
+| 前端 | DSH Client 插件（单文件 React） | 只可 `require('react')`，沿用 `--dsw-alias-*` 主题 token，不引第三方 UI 库；产物预览经 `pmdeskPreview` 注册表交给宿主右侧栏 |
 | 后端 | Node.js 24 ESM（Host 插件） | 状态机、门禁、权限、编号、容量、导出均在服务端执行 |
-| 数据 | `node:sqlite`（`DatabaseSync`） | 需求、产物、版本、提案、事件、技能、导出 |
-| 文件 | 本地文件系统 | `~/.dsh/pmdesk/`：数据库、技能包、项目工作区、导出文件 |
-| 会话与模型 | DSH `agentLoop` / `sessions` / `tools` / `skills` | 一会话一需求；模型只出提案；MCP 由 DSH 会话直接调用 |
+| 数据 | `node:sqlite`（`DatabaseSync`） | 需求、产物、版本、提案、事件、技能、应用、基线与导出 |
+| 文件 | 本地文件系统 | `~/.dsh/pmdesk/`：数据库、技能包、导出文件；项目工作区含 `应用管理/<应用编号>/产品基线` 与 `设计规范` |
+| 会话与模型 | DSH `agentLoop` / `sessions` / `tools` / `skills` | 一会话一需求；四个工具、提示词与技能包只注册在需求 Agent 作用域内，宿主上下文不注册；模型只出提案；MCP 由 DSH 会话直接调用 |
 | 技能 | 技能包 zip + 项目目录物化 | 导入到 `skill-packs/`，按项目复制到 `<项目根>/.dsh/skills/`，由 DSH filesystem provider 发现 |
-| 导出 | 服务端确定性渲染 | HTML / Markdown / JSON；Word/Excel/PDF 见后续变更 |
+| 导出 | 服务端确定性渲染 | HTML / Markdown / Word / PDF；PDF 依赖无头浏览器，不可用时降级为三种格式并记录原因 |
 
 ## 架构约束
 
@@ -51,8 +51,10 @@
 6. 分享与导出均需经过权限校验并写入审计日志。
 7. 所有写操作只有一个服务层闸门；Agent 工具只能创建提案，不能直接写业务表。
 8. 技能资源以项目目录物化为准；数据库中的技能元数据为权威，外部手改文件不回写。
-9. 客户端不使用 iframe 预览产物；HTML 预览在新标签页打开，并带 `default-src 'none'` CSP。
-10. 不引入新的运行时依赖：ZIP 解析用 `node:zlib`，数据库用 `node:sqlite`，界面只依赖宿主 React。
+9. 产物预览统一走侧栏桥接：内核把产物物化到 `previews/` 并返回会话内相对路径，客户端经 `pmdeskPreview` 注册表调用宿主右侧栏 `openResource`；侧栏能力缺失时降级为下载或新标签页，不在工作台内嵌入 iframe。
+10. Agent 能力按需求会话隔离：四个工具、`pmdesk:workbench` 提示词与技能包只在 `composeAgent` 中注册到需求 Agent；`pmdesk_confirm_action` 经宿主审批后执行，审批拒绝时提案保持待确认、不写业务表。
+11. 应用文档两级解析：应用专属目录优先，回落项目全局目录；只有已确认的产品基线版本可被引用，草稿与「待核实」功能不进入分析输入。
+12. 不引入新的运行时依赖：ZIP 解析用 `node:zlib`，数据库用 `node:sqlite`，界面只依赖宿主 React。
 
 ## 领域术语
 
@@ -70,6 +72,9 @@
 | 改进建议 | 评审意见归并后的可闭环条目，带编号、严重程度、责任人与状态 |
 | 技能包 | 提示词模板 + 输入契约 + 输出结构 + 产物模板 + 校验规则的集合 |
 | 物化 | 把项目绑定的技能目录复制到 `<项目根>/.dsh/skills/`，供 DSH 发现 |
+| 应用 | 项目内登记的业务应用，带应用编号与工作区目录，是产品基线与设计规范的作用域 |
+| 产品基线 | 应用已实现功能的来源化清单；按版本确认，只有确认版本可被分析引用 |
+| 设计规范 | 界面与交互约束文档，含截图素材；应用专属目录优先，回落项目全局目录 |
 | 提案 | 模型生成的待确认变更，确认后才写入数据库 |
 
 ## 开发约定

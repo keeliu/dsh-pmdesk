@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { store, repo, identity, api } from './helpers.mjs'
+import { store, repo, identity, api, workspace } from './helpers.mjs'
 
 function projectId() {
   identity.ensureBootstrap()
@@ -77,4 +77,29 @@ test('the kernel session/open fallback binds an idempotent session', async () =>
 
   const missing = await call('POST', '/session/open', { requirementId: 'R-nope' })
   assert.equal(missing.status, 404)
+})
+
+test('a custom workspace hashes into the session id and the bound cwd', async () => {
+  const project = projectId()
+  const requirement = await call('POST', `/projects/${project}/requirements`, { title: '工作区后缀会话' })
+  const requirementId = requirement.body.requirement.id
+  const beforeProjectId = workspace.sessionIdForProject(project)
+  const beforeRequirementId = workspace.sessionIdForRequirement(project, requirementId)
+  const custom = store.dataRoot + '/custom-workspace-session'
+  store.run('UPDATE projects SET workspace_path = ? WHERE id = ?', custom, project)
+  try {
+    const projectSession = workspace.sessionIdForProject(project)
+    const requirementSession = workspace.sessionIdForRequirement(project, requirementId)
+    assert.notEqual(projectSession, beforeProjectId)
+    assert.notEqual(requirementSession, beforeRequirementId)
+    assert.match(projectSession, /-ws-[0-9a-f]{8}$/)
+    assert.match(requirementSession, /-ws-[0-9a-f]{8}$/)
+
+    const opened = await call('POST', '/session/open', { requirementId })
+    assert.equal(opened.status, 200)
+    assert.equal(opened.body.sessionId, requirementSession)
+    assert.equal(String(opened.body.cwd).replace(/\\/g, '/'), custom.replace(/\\/g, '/'))
+  } finally {
+    store.run('UPDATE projects SET workspace_path = NULL WHERE id = ?', project)
+  }
 })

@@ -1,4 +1,8 @@
 {
+  "meta": {
+    "title": "Pmdesk 需求工作台",
+    "description": "需求工作台页面、侧栏入口与提案卡片：一个需求对应一个会话，会话旁展示结构化预览。"
+  },
   "workbench.title": "Pmdesk",
   "workbench.empty": "从左侧选择一个需求，或先登记一条。",
   "panel.label": "Pmdesk"

@@ -18,7 +18,8 @@ test('health bootstraps the local operator and one demo project', async () => {
 test('meta exposes the fourteen stages and the closed action list', async () => {
   const res = await call('GET', '/meta')
   assert.equal(res.body.stages.length, 14)
-  assert.equal(res.body.actions.length, 20)
+  assert.equal(res.body.actions.length, 24)
+  assert.ok(res.body.actions.includes('generate_flowchart'))
   assert.ok(res.body.migratedActions.includes('update_clarification'))
   assert.equal(res.body.transitions['需求调研中']['待需求分析'], 'confirm')
 })
@@ -65,7 +66,9 @@ test('an unknown action is refused instead of being written', async () => {
 test('every action in the closed list reports as migrated', async () => {
   const meta = await call('GET', '/meta')
   assert.deepEqual(meta.body.actions.slice().sort(), meta.body.migratedActions.slice().sort())
-  assert.equal(meta.body.migratedActions.length, 20)
+  assert.equal(meta.body.migratedActions.length, 24)
+  assert.ok(meta.body.actions.includes('publish_baseline'))
+  assert.ok(meta.body.actions.includes('generate_memory_doc'))
 })
 
 test('confirmation still enforces the role even on the local operator', async () => {
@@ -182,9 +185,52 @@ test('the dossier exposes one requirement end to end', async () => {
   assert.ok(Array.isArray(res.body.events))
   assert.ok(res.body.events.some((event) => event.type === 'intake'))
   assert.deepEqual(res.body.prototypes, [])
+  assert.ok(res.body.gaps.includes('goal'))
+  assert.ok(res.body.gapLabels.length > 0)
+  assert.ok(res.body.transitions.some((item) => item.to === '待需求分析' && item.allowed))
+  assert.equal(res.body.iteration, null)
 
   const missing = await call('GET', '/requirements/R-missing/dossier')
   assert.equal(missing.status, 404)
+})
+
+test('the dossier reports the scheduled iteration and its latest spec', async () => {
+  const created = await call('POST', '/projects/P-DEMO/requirements', { title: '迭代档案' })
+  const id = created.body.requirement.id
+  const iteration = await call('POST', '/projects/P-DEMO/iterations', { name: '2026 第 11 迭代' })
+  await call('POST', `/requirements/${id}/actions`, {
+    action: 'schedule',
+    payload: { iterationId: iteration.body.iteration.id },
+  })
+
+  const unspecced = await call('GET', `/requirements/${id}/dossier`)
+  assert.equal(unspecced.status, 200)
+  assert.equal(unspecced.body.iteration.id, iteration.body.iteration.id)
+  assert.equal(unspecced.body.iteration.name, '2026 第 11 迭代')
+  assert.equal(unspecced.body.iteration.spec, null)
+
+  db.run(
+    `INSERT INTO iteration_specs
+      (id, project_id, iteration_id, version, mode, status, requirement_count, stale, created_by, created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    'ISPEC-DOSSIER-1',
+    'P-DEMO',
+    iteration.body.iteration.id,
+    1,
+    'draft',
+    'draft',
+    1,
+    0,
+    identity.LOCAL_USER_ID,
+    db.now(),
+  )
+
+  const specced = await call('GET', `/requirements/${id}/dossier`)
+  assert.equal(specced.status, 200)
+  assert.equal(specced.body.iteration.spec.id, 'ISPEC-DOSSIER-1')
+  assert.equal(specced.body.iteration.spec.version, 1)
+  assert.equal(specced.body.iteration.spec.stale, false)
+  assert.ok(specced.body.iteration.spec.createdAt)
 })
 
 test('a pending clarification never breaks the detail bundle', async () => {
@@ -201,3 +247,46 @@ test('a pending clarification never breaks the detail bundle', async () => {
   assert.ok(detail.body.pendingClarify.proposalId.startsWith('PROP-'))
   assert.deepEqual(detail.body.pendingClarify.fields, ['goal'])
 })
+
+test('the unified preview route renders markdown outputs and explains missing artifacts', async () => {
+  const out = await import('../src/server/services/outputs.mjs')
+  const { seedProject, seedRequirement } = await import('./helpers.mjs')
+  seedUserOnce()
+  const project = seedProject({ code: 'PVW' })
+  const req = seedRequirement(project)
+  const written = out.writeOutput({
+    projectId: project.id,
+    requirementId: req.id,
+    kind: 'analysis',
+    refId: 'v1',
+    version: 1,
+    label: '分析 v1',
+    relPath: '04-analysis/x-需求分析-v1.md',
+    content: '# 分析\n\n- 目标',
+  })
+  const rendered = await call('GET', `/previews/output/${written.id}`)
+  assert.equal(rendered.status, 200)
+  assert.match(rendered.raw, /text\/html/)
+  assert.match(rendered.headers['content-security-policy'] || '', /default-src 'none'/)
+  assert.match(Buffer.from(rendered.body).toString('utf8'), /<h1>分析<\/h1>/)
+
+  const missing = await call('GET', '/previews/output/NOPE')
+  assert.equal(missing.status, 404)
+
+  const unsupported = await call('GET', '/previews/artifact/unknown/XYZ')
+  assert.equal(unsupported.status, 400)
+  assert.equal(unsupported.body.code, 'PREVIEW_UNSUPPORTED')
+
+  const noProject = await call('GET', '/previews/doc', {}, 'pm', { path: 'a.md' })
+  assert.equal(noProject.status, 400)
+
+  const escape = await call('GET', '/previews/doc', {}, 'pm', { projectId: project.id, path: '../../outside.md' })
+  assert.equal(escape.status, 400)
+  assert.equal(escape.body.code, 'PREVIEW_PATH_INVALID')
+})
+
+function seedUserOnce() {
+  if (!db.get('SELECT id FROM users WHERE id = ?', 'U-PM')) {
+    db.run('INSERT INTO users (id, name, title, role) VALUES (?,?,?,?)', 'U-PM', '林产品', '产品经理', 'pm')
+  }
+}

@@ -9,9 +9,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { all, get, run, now, uid, dataRoot, logEvent } from '../db.mjs'
+import { all, get, run, now, uid, dataRoot, logEvent, parseJson } from '../db.mjs'
 import { requireAction, recordAudit, STATUS_INDEX } from '../core.mjs'
 import { projectRoot } from './skills.mjs'
+import { listUploadedDocs } from './project-docs.mjs'
+import { exportIterationSpec, renderDocx } from './spec-export.mjs'
 
 export const DELIVERABLE_KINDS = [
   { kind: 'clarification', label: '澄清纪要' },
@@ -22,6 +24,29 @@ export const DELIVERABLE_KINDS = [
   { kind: 'iteration-spec', label: '迭代说明书' },
   { kind: 'export', label: '导出文件' },
 ]
+
+export const DELIVERABLE_CATEGORIES = [
+  { key: 'all', label: '全部' },
+  { key: 'flowchart', label: '流程图' },
+  { key: 'prototype', label: '原型' },
+  { key: 'spec', label: '需求规格说明书' },
+  { key: 'feature-list', label: '功能清单' },
+  { key: 'manual', label: '操作手册' },
+  { key: 'other', label: '其它' },
+]
+
+const CATEGORY_KINDS = {
+  flowchart: ['flowchart'],
+  prototype: ['prototype'],
+  spec: ['spec', 'iteration-spec'],
+  'feature-list': ['feature-list'],
+  manual: ['manual'],
+  other: ['clarification', 'analysis', 'export'],
+}
+
+const KIND_CATEGORY = Object.fromEntries(
+  Object.entries(CATEGORY_KINDS).flatMap(([category, kinds]) => kinds.map((kind) => [kind, category])),
+)
 
 const KIND_LABELS = Object.fromEntries(DELIVERABLE_KINDS.map((item) => [item.kind, item.label]))
 
@@ -76,13 +101,77 @@ function baseItem(kind, row, cache) {
   }
 }
 
-export function listDeliverables(projectId, { kind, keyword = '', requirementId, iterationId, limit = 20, offset = 0 } = {}) {
+function requirementProductManagers(requirementIds) {
+  const map = new Map()
+  const users = new Map()
+  for (const id of new Set(requirementIds.filter(Boolean))) {
+    const row = get('SELECT roles_json FROM requirements WHERE id = ?', id)
+    const pmId = row ? (parseJson(row.roles_json, {}) || {}).pm : null
+    if (!pmId) continue
+    if (!users.has(pmId)) {
+      const user = get('SELECT name FROM users WHERE id = ?', pmId)
+      users.set(pmId, user ? user.name : '')
+    }
+    map.set(id, users.get(pmId))
+  }
+  return map
+}
+
+const DOC_KIND = {
+  baseline: 'feature-list',
+  functions: 'feature-list',
+  manual: 'manual',
+  design: 'other',
+}
+
+function docDeliverable(row) {
+  const kind = DOC_KIND[row.section] || 'other'
+  return {
+    id: 'doc:' + row.relPath,
+    kind,
+    kindLabel: row.sectionLabel,
+    title: row.name.replace(/\.[^.]+$/, ''),
+    requirementId: null,
+    requirementCode: null,
+    requirementTitle: null,
+    projectId: null,
+    iterationId: null,
+    iterationCode: null,
+    iterationName: null,
+    version: null,
+    status: '已上传',
+    stale: false,
+    staleReason: null,
+    format: row.ext.replace('.', ''),
+    size: row.bytes,
+    sha256: null,
+    createdAt: row.updatedAt,
+    updatedAt: row.updatedAt,
+    productManager: '',
+    doc: {
+      applicationId: row.applicationId,
+      applicationName: row.applicationName,
+      relPath: row.relPath,
+      section: row.section,
+      sectionLabel: row.sectionLabel,
+      previewable: row.previewable,
+    },
+  }
+}
+
+export function listDeliverables(projectId, {
+  kind, category = 'all', keyword = '', pm = '', from = '', to = '', requirementId, iterationId, limit = 20, offset = 0,
+} = {}) {
   const cache = new Map()
   const items = []
+  // The category tab must not shrink the other tabs' counters: collect every
+  // kind, count on the full set, and only then filter the visible page.
+  const wanted = kind ? [kind] : null
+  const wants = (value) => !wanted || wanted.includes(value)
   const requirementClause = requirementId ? ' AND requirement_id = ?' : ''
   const requirementArgs = requirementId ? [requirementId] : []
 
-  if (!kind || kind === 'clarification') {
+  if (wants('clarification')) {
     const rows = all(
       `SELECT * FROM requirements WHERE project_id = ? AND clarification_json IS NOT NULL AND clarification_json <> '{}' ${requirementId ? ' AND id = ?' : ''} ORDER BY updated_at DESC LIMIT 200`,
       projectId, ...requirementArgs,
@@ -94,35 +183,35 @@ export function listDeliverables(projectId, { kind, keyword = '', requirementId,
       }, cache))
     }
   }
-  if (!kind || kind === 'analysis') {
+  if (wants('analysis')) {
     const rows = all(
       `SELECT rv.*, r.project_id, r.title FROM requirement_versions rv JOIN requirements r ON r.id = rv.requirement_id
        WHERE r.project_id = ?${requirementClause} ORDER BY rv.created_at DESC LIMIT 200`, projectId, ...requirementArgs,
     )
     for (const row of rows) items.push(baseItem('analysis', { ...row, title: `${row.title} · 分析 v${row.version}` }, cache))
   }
-  if (!kind || kind === 'prototype') {
+  if (wants('prototype')) {
     const rows = all(
       `SELECT p.*, r.project_id, r.title FROM prototypes p JOIN requirements r ON r.id = p.requirement_id
        WHERE r.project_id = ?${requirementClause} ORDER BY p.created_at DESC LIMIT 200`, projectId, ...requirementArgs,
     )
     for (const row of rows) items.push(baseItem('prototype', { ...row, title: `${row.title} · 原型 v${row.version}`, format: 'json' }, cache))
   }
-  if (!kind || kind === 'spec') {
+  if (wants('spec')) {
     const rows = all(
       `SELECT s.*, r.project_id, r.title FROM specs s JOIN requirements r ON r.id = s.requirement_id
        WHERE r.project_id = ?${requirementClause} ORDER BY s.created_at DESC LIMIT 200`, projectId, ...requirementArgs,
     )
     for (const row of rows) items.push(baseItem('spec', { ...row, title: `${row.title} · 说明书 v${row.version}` }, cache))
   }
-  if (!kind || kind === 'flowchart') {
+  if (wants('flowchart')) {
     const rows = all(
       `SELECT f.*, r.project_id, r.title FROM flowcharts f JOIN requirements r ON r.id = f.requirement_id
        WHERE r.project_id = ?${requirementClause} ORDER BY f.created_at DESC LIMIT 200`, projectId, ...requirementArgs,
     )
     for (const row of rows) items.push(baseItem('flowchart', { ...row, title: `${row.title} · 流程图`, format: 'html' }, cache))
   }
-  if (!kind || kind === 'iteration-spec') {
+  if (wants('iteration-spec')) {
     const iterationClause = iterationId ? ' AND iteration_id = ?' : ''
     const iterationArgs = iterationId ? [iterationId] : []
     const rows = all(`SELECT * FROM iteration_specs WHERE project_id = ?${iterationClause} ORDER BY created_at DESC LIMIT 200`, projectId, ...iterationArgs)
@@ -133,7 +222,7 @@ export function listDeliverables(projectId, { kind, keyword = '', requirementId,
       }, cache))
     }
   }
-  if (!kind || kind === 'export') {
+  if (wants('export')) {
     const rows = all(`SELECT * FROM exports WHERE project_id = ? ORDER BY created_at DESC LIMIT 200`, projectId)
     for (const row of rows) {
       items.push(baseItem('export', {
@@ -142,18 +231,58 @@ export function listDeliverables(projectId, { kind, keyword = '', requirementId,
       }, cache))
     }
   }
+  if (wants('feature-list') || wants('manual') || wants('other')) {
+    for (const row of listUploadedDocs(projectId)) {
+      const docKind = DOC_KIND[row.section] || 'other'
+      if (wants(docKind)) items.push(docDeliverable(row))
+    }
+  }
+
+  const pmMap = requirementProductManagers(items.map((item) => item.requirementId))
+  for (const item of items) {
+    if (item.kind !== 'feature-list' && item.kind !== 'manual') {
+      item.productManager = pmMap.get(item.requirementId) || ''
+    }
+    item.category = KIND_CATEGORY[item.kind] || 'other'
+    item.categoryLabel = (DELIVERABLE_CATEGORIES.find((entry) => entry.key === item.category) || {}).label || item.kindLabel
+  }
 
   let filtered = items
   if (keyword) {
     const needle = String(keyword).toLowerCase()
-    filtered = filtered.filter((item) => [item.title, item.requirementCode, item.requirementTitle, item.iterationName, item.kindLabel]
+    filtered = filtered.filter((item) => [item.title, item.requirementCode, item.requirementTitle, item.iterationName, item.kindLabel, item.productManager]
       .filter(Boolean).some((value) => String(value).toLowerCase().includes(needle)))
   }
+  if (pm) filtered = filtered.filter((item) => item.productManager === pm)
+  if (from) filtered = filtered.filter((item) => String(item.updatedAt || item.createdAt || '').slice(0, 10) >= from)
+  if (to) filtered = filtered.filter((item) => String(item.updatedAt || item.createdAt || '').slice(0, 10) <= to)
+
+  const counts = Object.fromEntries(DELIVERABLE_CATEGORIES.map(({ key }) => [key, 0]))
+  for (const item of filtered) counts[item.category] = (counts[item.category] || 0) + 1
+  counts.all = filtered.length
+
+  if (!kind && category && category !== 'all') filtered = filtered.filter((item) => item.category === category)
+
   filtered.sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)))
   const total = filtered.length
   const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100)
   const safeOffset = Math.max(Number(offset) || 0, 0)
-  return { total, limit: safeLimit, offset: safeOffset, items: filtered.slice(safeOffset, safeOffset + safeLimit), kinds: DELIVERABLE_KINDS }
+  const iterations = all('SELECT id, code, name FROM iterations WHERE project_id = ? ORDER BY created_at DESC', projectId)
+  const productManagers = [...new Set(items.map((item) => item.productManager).filter(Boolean))]
+    .sort((a, b) => String(a).localeCompare(String(b), 'zh-CN'))
+  return {
+    total,
+    limit: safeLimit,
+    offset: safeOffset,
+    items: filtered.slice(safeOffset, safeOffset + safeLimit),
+    kinds: DELIVERABLE_KINDS,
+    categories: DELIVERABLE_CATEGORIES,
+    counts,
+    options: {
+      iterations,
+      productManagers,
+    },
+  }
 }
 
 export function deliverablesSummary(projectId) {
@@ -349,6 +478,26 @@ export function exportDeliverable(projectId, kind, id, { format = 'markdown' } =
       downloadUrl: `/exports/${idValue}/download`,
     },
   }
+}
+
+/** Word download for specs; iteration specs reuse their frozen export when present. */
+export async function deliverableWord(projectId, kind, id) {
+  const detail = deliverableDetail(projectId, kind, id)
+  if (kind === 'iteration-spec') {
+    const exported = await exportIterationSpec(id, 'docx')
+    return { fileName: exported.fileName, contentType: exported.contentType, body: exported.body }
+  }
+  if (kind === 'spec') {
+    const row = get('SELECT markdown, version FROM specs WHERE id = ?', id)
+    const body = await renderDocx(row?.markdown || '', detail.item.title)
+    const base = `${detail.item.requirementCode || 'spec'}-说明书-v${row?.version || 1}`
+    return {
+      fileName: base + '.docx',
+      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      body,
+    }
+  }
+  throw fail(400, '该交付物不支持 Word 导出', 'DELIVERABLE_WORD_UNSUPPORTED')
 }
 
 export function downloadExport(exportId, projectId) {

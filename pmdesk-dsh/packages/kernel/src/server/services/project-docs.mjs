@@ -1,31 +1,49 @@
 /**
- * Product baseline and design spec documents.
- *
- * Both live as plain files inside the project workspace, so a session can write
- * them with its file tools while the settings page lists and previews them.
+ * Product baseline and design spec documents, at two levels: an application's
+ * own folder first, then the project-level folder. Files stay plain files in
+ * the workspace so a session can write them with its file tools.
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { get } from '../db.mjs'
+import { all, get } from '../db.mjs'
+import { APPLICATIONS_DIR } from './applications.mjs'
+import { projectWorkspaceRoot } from './workspace.mjs'
 
 export const DOC_SECTIONS = {
   baseline: '产品基线',
   design: '设计规范',
 }
 
+/** Uploaded reference documents: display-only, never fed to requirement analysis. */
+export const UPLOAD_SECTIONS = {
+  functions: '功能清单',
+  manual: '操作手册',
+}
+
+const ALL_DOC_SECTIONS = { ...DOC_SECTIONS, ...UPLOAD_SECTIONS }
+
+const PREFERRED_FILES = {
+  baseline: ['产品基线.md'],
+  design: ['设计规范.md'],
+}
+
 const TEXT_EXT = new Set(['.md', '.markdown', '.txt', '.html', '.htm', '.json', '.csv'])
 
-function fail(status, message, code) {
+/** Raster images only: a top-level SVG can run scripts, so it is never accepted. */
+const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp'])
+
+function fail(status, message, code, details) {
   const error = new Error(message)
   error.statusCode = status
   error.code = code
+  error.details = details || null
   throw error
 }
 
 export function workspaceOf(projectId) {
-  const row = get('SELECT workspace_path FROM projects WHERE id = ?', projectId)
+  const row = get('SELECT id FROM projects WHERE id = ?', projectId)
   if (!row) fail(404, '项目不存在', 'PROJECT_NOT_FOUND')
-  return row.workspace_path
+  return projectWorkspaceRoot(projectId)
 }
 
 function walk(dir, base, out, depth = 0) {
@@ -44,43 +62,371 @@ function walk(dir, base, out, depth = 0) {
       continue
     }
     const relPath = path.relative(base, absolute).split(path.sep).join('/')
+    const ext = path.extname(entry.name).toLowerCase()
     out.push({
       name: entry.name,
       relPath,
-      ext: path.extname(entry.name).toLowerCase(),
+      ext,
       bytes: stat.size,
       updatedAt: stat.mtime.toISOString(),
-      previewable: TEXT_EXT.has(path.extname(entry.name).toLowerCase()),
+      previewable: TEXT_EXT.has(ext) || IMAGE_EXT.has(ext),
+      readable: TEXT_EXT.has(ext),
     })
   }
 }
 
-export function listProjectDocs(projectId) {
-  const workspace = workspaceOf(projectId)
-  const result = {}
-  for (const [key, folder] of Object.entries(DOC_SECTIONS)) {
-    const base = path.join(workspace, folder)
-    const items = []
-    walk(base, workspace, items)
-    items.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
-    result[key] = { folder, path: base, exists: fs.existsSync(base), items }
-  }
-  return { workspace, sections: result }
+function sectionItems(workspace, base) {
+  const items = []
+  walk(base, workspace, items)
+  items.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
+  return items.filter((item) => !item.relPath.includes('/assets/'))
 }
 
-export function readProjectDoc(projectId, relPath) {
-  if (!relPath || typeof relPath !== 'string') fail(400, '缺少文件路径', 'DOC_PATH_REQUIRED')
+/** Directories for one scope: an application, or the project-level global scope. */
+export function docDirs(projectId, applicationId) {
   const workspace = workspaceOf(projectId)
-  const absolute = path.resolve(workspace, relPath)
-  const relative = path.relative(workspace, absolute)
+  if (!applicationId) {
+    return {
+      workspace,
+      scope: 'global',
+      application: null,
+      base: workspace,
+      dirs: {
+        baseline: path.join(workspace, DOC_SECTIONS.baseline),
+        design: path.join(workspace, DOC_SECTIONS.design),
+        functions: path.join(workspace, UPLOAD_SECTIONS.functions),
+        manual: path.join(workspace, UPLOAD_SECTIONS.manual),
+      },
+    }
+  }
+  const app = get('SELECT * FROM applications WHERE id = ? AND project_id = ?', applicationId, projectId)
+  if (!app) fail(404, '应用不存在', 'APPLICATION_NOT_FOUND')
+  const base = path.join(workspace, APPLICATIONS_DIR, app.code)
+  return {
+    workspace,
+    scope: 'application',
+    application: { id: app.id, code: app.code, name: app.name },
+    base,
+    dirs: {
+      baseline: path.join(base, DOC_SECTIONS.baseline),
+      design: path.join(base, DOC_SECTIONS.design),
+      functions: path.join(base, UPLOAD_SECTIONS.functions),
+      manual: path.join(base, UPLOAD_SECTIONS.manual),
+    },
+  }
+}
+
+export function listProjectDocs(projectId, { applicationId } = {}) {
+  const resolved = docDirs(projectId, applicationId)
+  const sections = {}
+  for (const [key, folder] of Object.entries(ALL_DOC_SECTIONS)) {
+    const base = resolved.dirs[key]
+    sections[key] = {
+      folder,
+      path: base,
+      exists: fs.existsSync(base),
+      items: sectionItems(resolved.workspace, base),
+    }
+  }
+  return {
+    workspace: resolved.workspace,
+    scope: resolved.scope,
+    application: resolved.application,
+    sections,
+  }
+}
+
+function resolveDocPath(projectId, relPath, { applicationId } = {}) {
+  if (!relPath || typeof relPath !== 'string') fail(400, '缺少文件路径', 'DOC_PATH_REQUIRED')
+  const resolved = docDirs(projectId, applicationId)
+  const absolute = path.resolve(resolved.workspace, relPath)
+  const relative = path.relative(resolved.workspace, absolute)
   if (relative.startsWith('..') || path.isAbsolute(relative)) fail(400, '文件路径超出项目工作区', 'DOC_PATH_UNSAFE')
-  const allowed = Object.values(DOC_SECTIONS).some((folder) => relative === folder || relative.startsWith(folder + path.sep))
-  if (!allowed) fail(400, '只允许读取产品基线或设计规范目录下的文件', 'DOC_PATH_NOT_ALLOWED')
+  const allowed = Object.values(resolved.dirs).map((dir) => path.relative(resolved.workspace, dir).split(path.sep).join('/'))
+  const normalized = relative.split(path.sep).join('/')
+  const inside = allowed.some((dir) => normalized === dir || normalized.startsWith(dir + '/'))
+  if (!inside) fail(400, '只允许读取当前范围的产品基线或设计规范目录下的文件', 'DOC_PATH_NOT_ALLOWED')
   if (!fs.existsSync(absolute)) fail(404, '文件不存在', 'DOC_MISSING')
-  const ext = path.extname(absolute).toLowerCase()
+  return { absolute, normalized, ext: path.extname(absolute).toLowerCase() }
+}
+
+export function readProjectDoc(projectId, relPath, options = {}) {
+  const { absolute, normalized, ext } = resolveDocPath(projectId, relPath, options)
   if (!TEXT_EXT.has(ext)) {
-    return { relPath: relative.split(path.sep).join('/'), ext, previewable: false, content: '' }
+    return { relPath: normalized, ext, previewable: false, content: '' }
   }
   const content = fs.readFileSync(absolute, 'utf8')
-  return { relPath: relative.split(path.sep).join('/'), ext, previewable: true, content: content.slice(0, 400000) }
+  return { relPath: normalized, ext, previewable: true, content: content.slice(0, 400000) }
+}
+
+const FILE_MIME = {
+  '.md': 'text/markdown; charset=utf-8',
+  '.markdown': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+}
+
+/** Raw file for the sidebar/download path: Word and PDF cannot be read as text. */
+export function readProjectDocFile(projectId, relPath, options = {}) {
+  const { absolute, normalized, ext } = resolveDocPath(projectId, relPath, options)
+  return {
+    relPath: normalized,
+    name: path.basename(absolute),
+    mime: FILE_MIME[ext] || 'application/octet-stream',
+    body: fs.readFileSync(absolute),
+  }
+}
+
+function pickDoc(workspace, base, kind) {
+  for (const name of PREFERRED_FILES[kind] || []) {
+    const candidate = path.join(base, name)
+    if (fs.existsSync(candidate)) {
+      const stat = fs.statSync(candidate)
+      return {
+        relPath: path.relative(workspace, candidate).split(path.sep).join('/'),
+        title: name.replace(/\.[^.]+$/, ''),
+        updatedAt: stat.mtime.toISOString(),
+      }
+    }
+  }
+  const items = sectionItems(workspace, base).filter((item) => item.readable)
+  return items[0] ? { relPath: items[0].relPath, title: items[0].name, updatedAt: items[0].updatedAt } : null
+}
+
+function readContent(workspace, relPath, max = 200000) {
+  const absolute = path.join(workspace, relPath)
+  if (!fs.existsSync(absolute)) return null
+  return fs.readFileSync(absolute, 'utf8').slice(0, max)
+}
+
+function appDoc(projectId, app, kind) {
+  const workspace = workspaceOf(projectId)
+  if (kind === 'baseline') {
+    const versions = all('SELECT * FROM application_baselines WHERE application_id = ?', app.id)
+    // Once an application has versioned baselines, only a confirmed version is
+    // referenceable; a draft must not leak in through its raw file.
+    if (versions.length) {
+      const row = versions
+        .filter((item) => item.status === 'confirmed')
+        .sort((a, b) => b.version - a.version)[0]
+      if (!row) return null
+      const content = readContent(workspace, row.content_path)
+      if (content === null) return null
+      return {
+        scope: 'application', kind, applicationId: app.id, applicationName: app.name, applicationCode: app.code,
+        relPath: row.content_path, version: row.version, title: `产品基线 V${row.version}`, content,
+      }
+    }
+  }
+  const base = path.join(workspace, APPLICATIONS_DIR, app.code, DOC_SECTIONS[kind])
+  const found = pickDoc(workspace, base, kind)
+  if (!found) return null
+  const content = readContent(workspace, found.relPath)
+  if (content === null) return null
+  return {
+    scope: 'application', kind, applicationId: app.id, applicationName: app.name, applicationCode: app.code,
+    relPath: found.relPath, version: null, title: found.title, updatedAt: found.updatedAt, content,
+  }
+}
+
+function globalDoc(projectId, kind) {
+  const workspace = workspaceOf(projectId)
+  const base = path.join(workspace, DOC_SECTIONS[kind])
+  const found = pickDoc(workspace, base, kind)
+  if (!found) return null
+  const content = readContent(workspace, found.relPath)
+  if (content === null) return null
+  return {
+    scope: 'global', kind, applicationId: null, applicationName: '', applicationCode: '',
+    relPath: found.relPath, version: null, title: found.title, updatedAt: found.updatedAt, content,
+  }
+}
+
+/**
+ * Application-specific document → project-level document → missing. The caller
+ * sees which level answered, so analysis can record the hit instead of guessing.
+ */
+export function resolveProjectDoc(projectId, applicationId, kind) {
+  if (!DOC_SECTIONS[kind]) fail(400, `未知文档类型：${kind}`, 'DOC_KIND_INVALID', { kinds: Object.keys(DOC_SECTIONS) })
+  const project = get('SELECT workspace_path FROM projects WHERE id = ?', projectId)
+  if (!project) fail(404, '项目不存在', 'PROJECT_NOT_FOUND')
+  if (!project.workspace_path) {
+    return {
+      scope: 'missing', kind, applicationId: applicationId || null, applicationName: '', applicationCode: '',
+      relPath: null, version: null, title: '', content: null,
+    }
+  }
+  if (applicationId) {
+    const app = get('SELECT * FROM applications WHERE id = ? AND project_id = ?', applicationId, projectId)
+    if (app) {
+      const hit = appDoc(projectId, app, kind)
+      if (hit) return hit
+    }
+  }
+  const fallback = globalDoc(projectId, kind)
+  if (fallback) return fallback
+  return {
+    scope: 'missing', kind, applicationId: applicationId || null, applicationName: '', applicationCode: '',
+    relPath: null, version: null, title: '', content: null,
+  }
+}
+
+/**
+ * A prototype may cite only files inside the design-spec folder: the app's own
+ * folder or the project-level fallback the resolution already uses.
+ */
+export function resolveDesignSpecSource(projectId, applicationId, relPath) {
+  if (!relPath || typeof relPath !== 'string') fail(400, '缺少设计规范来源路径', 'PROTOTYPE_DESIGN_SPEC_PATH')
+  const resolved = docDirs(projectId, applicationId)
+  const base = resolved.workspace
+  const absolute = path.resolve(base, relPath)
+  const relative = path.relative(base, absolute)
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    fail(400, '设计规范来源超出项目工作区', 'PROTOTYPE_DESIGN_SPEC_PATH')
+  }
+  const normalized = relative.split(path.sep).join('/')
+  const dirs = [resolved.dirs.design, path.join(base, DOC_SECTIONS.design)]
+  const inside = dirs.some((dir) => {
+    const folder = path.relative(base, dir).split(path.sep).join('/')
+    return normalized === folder || normalized.startsWith(folder + '/')
+  })
+  if (!inside) fail(400, '设计规范来源必须位于设计规范目录', 'PROTOTYPE_DESIGN_SPEC_PATH')
+  if (!fs.existsSync(absolute)) fail(404, '设计规范文件不存在', 'PROTOTYPE_DESIGN_SPEC_PATH')
+  return normalized
+}
+
+/** Files registered under 应用管理, across every application and the global scope. */
+export function listUploadedDocs(projectId) {
+  const workspace = workspaceOf(projectId)
+  const apps = all('SELECT id, code, name FROM applications WHERE project_id = ? ORDER BY created_at ASC', projectId)
+  const scopes = apps
+    .map((app) => ({ app, base: path.join(workspace, APPLICATIONS_DIR, app.code) }))
+    .concat([{ app: null, base: workspace }])
+  const out = []
+  for (const { app, base } of scopes) {
+    for (const [section, folder] of Object.entries(ALL_DOC_SECTIONS)) {
+      const items = []
+      walk(path.join(base, folder), workspace, items)
+      for (const item of items.filter((entry) => !entry.relPath.includes('/assets/'))) {
+        out.push({
+          ...item,
+          section,
+          sectionLabel: folder,
+          applicationId: app ? app.id : null,
+          applicationName: app ? app.name : '',
+        })
+      }
+    }
+  }
+  return out
+}
+
+const UPLOAD_EXT = new Set(['.md', '.markdown', '.txt', '.html', '.htm', '.json', '.csv', '.docx', '.xlsx',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp'])
+export const DOC_UPLOAD_LIMIT = 50 * 1024 * 1024
+
+function safeDocName(value) {
+  const raw = String(value || '').split(/[\\/]/).pop() || ''
+  const cleaned = raw.replace(/[\u0000-\u001f<>:"|?*]/g, '').trim()
+  return cleaned.slice(0, 120) || ''
+}
+
+/** Store an uploaded file in one section; an older file with the same name is kept under .history. */
+export function saveProjectDoc(projectId, { section, applicationId, name, contentBase64 } = {}) {
+  if (!ALL_DOC_SECTIONS[section]) fail(400, `未知文档区：${section}`, 'DOC_SECTION_INVALID', { sections: Object.keys(ALL_DOC_SECTIONS) })
+  const resolved = docDirs(projectId, applicationId)
+  const fileName = safeDocName(name)
+  if (!fileName) fail(400, '文件名为空', 'DOC_NAME_REQUIRED')
+  const ext = path.extname(fileName).toLowerCase()
+  if (!UPLOAD_EXT.has(ext)) fail(400, `不支持的文件类型：${ext || '(无扩展名)'}`, 'DOC_TYPE_UNSUPPORTED', { extensions: [...UPLOAD_EXT] })
+  let body
+  try {
+    body = Buffer.from(String(contentBase64 || ''), 'base64')
+  } catch {
+    fail(400, '文件内容不是合法的 Base64', 'DOC_CONTENT_INVALID')
+  }
+  if (!body.length) fail(400, '文件内容为空', 'DOC_CONTENT_EMPTY')
+  if (body.length > DOC_UPLOAD_LIMIT) fail(400, '文件超过 50 MB 上限', 'DOC_TOO_LARGE', { limit: DOC_UPLOAD_LIMIT, bytes: body.length })
+  const dir = resolved.dirs[section]
+  fs.mkdirSync(dir, { recursive: true })
+  const target = path.join(dir, fileName)
+  let backup = null
+  if (fs.existsSync(target)) {
+    const history = path.join(dir, '.history')
+    fs.mkdirSync(history, { recursive: true })
+    backup = path.join(history, `${new Date().toISOString().replace(/[:.]/g, '-')}-${fileName}`)
+    fs.copyFileSync(target, backup)
+  }
+  fs.writeFileSync(target, body)
+  const relPath = path.relative(resolved.workspace, target).split(path.sep).join('/')
+  return {
+    relPath,
+    name: fileName,
+    section,
+    applicationId: resolved.application ? resolved.application.id : null,
+    applicationName: resolved.application ? resolved.application.name : '',
+    bytes: body.length,
+    backup: backup ? path.relative(resolved.workspace, backup).split(path.sep).join('/') : null,
+  }
+}
+
+/** Matched application rows for a requirement's involved apps (by id, code or name). */
+export function applicationsOfRequirement(projectId, involvedApps = []) {
+  const rows = []
+  const seen = new Set()
+  for (const entry of involvedApps) {
+    if (!entry) continue
+    const name = typeof entry === 'string' ? entry : entry.name
+    const code = typeof entry === 'string' ? null : entry.code
+    const id = typeof entry === 'string' ? null : entry.id
+    const row = all(
+      'SELECT * FROM applications WHERE project_id = ? AND (id = ? OR code = ? OR name = ?) ORDER BY (id = ?) DESC LIMIT 1',
+      projectId, id || '', code || '', name || '', id || '',
+    )[0]
+    if (row && !seen.has(row.id)) {
+      seen.add(row.id)
+      rows.push(row)
+    }
+  }
+  return rows
+}
+
+/** Doc resolution for a requirement: every matched app, then the global fallback. */
+export function resolveRequirementDocs(projectId, involvedApps = []) {
+  const apps = applicationsOfRequirement(projectId, involvedApps)
+  const targets = apps.length ? apps : [null]
+  const docs = []
+  const gaps = []
+  for (const app of targets) {
+    for (const kind of Object.keys(DOC_SECTIONS)) {
+      const hit = resolveProjectDoc(projectId, app ? app.id : null, kind)
+      const record = {
+        kind,
+        scope: hit.scope,
+        applicationId: hit.applicationId,
+        applicationName: hit.applicationName,
+        relPath: hit.relPath,
+        version: hit.version,
+        title: hit.title,
+      }
+      docs.push(record)
+      if (hit.scope === 'missing') {
+        gaps.push(`${app ? `${app.name} ` : ''}缺少${DOC_SECTIONS[kind]}`)
+      }
+    }
+  }
+  return { docs, gaps, matchedApplications: apps.map((app) => ({ id: app.id, code: app.code, name: app.name })) }
 }
