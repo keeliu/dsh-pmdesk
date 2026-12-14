@@ -30,11 +30,41 @@ test('a stage may not jump over the transition table', () => {
   assert.equal(store.get('SELECT status FROM requirements WHERE id = ?', req.id).status, '需求调研中')
 })
 
-test('entering review-ready blocks on an unconfirmed prototype and unpublished spec', () => {
+test('entering review blocks on an unconfirmed prototype and unscheduled requirement', () => {
   const { req } = baseScenario({ status: '需求分析中' })
   const result = statusService.transitionRequirement({ req, to: '需求评审中' })
   assert.equal(result.ok, false)
-  assert.deepEqual(result.issues, ['原型未确认，无法进入需求评审', '说明书未发布，无法进入需求评审'])
+  assert.deepEqual(result.issues, ['原型未确认，无法进入需求评审', '需求未排入迭代，无法进入需求评审'])
+})
+
+test('entering review blocks when the iteration has no spec yet', () => {
+  const { req } = baseScenario({ status: '需求分析中' })
+  run(
+    'INSERT INTO prototypes (id, requirement_id, version, pages_json, status, created_at) VALUES (?,?,?,?,?,?)',
+    uid('PT-'), req.id, 1, JSON.stringify([{ name: '结算页' }]), 'confirmed', now(),
+  )
+  run('UPDATE requirements SET iteration_id = ? WHERE id = ?', 'IT-GATE-1', req.id)
+  const fresh = store.get('SELECT * FROM requirements WHERE id = ?', req.id)
+  const result = statusService.transitionRequirement({ req: fresh, to: '需求评审中' })
+  assert.equal(result.ok, false)
+  assert.deepEqual(result.issues, ['迭代说明书未生成，无法进入需求评审'])
+})
+
+test('entering review is allowed once the iteration has a draft spec', () => {
+  const { req } = baseScenario({ status: '需求分析中' })
+  run(
+    'INSERT INTO prototypes (id, requirement_id, version, pages_json, status, created_at) VALUES (?,?,?,?,?,?)',
+    uid('PT-'), req.id, 1, JSON.stringify([{ name: '结算页' }]), 'confirmed', now(),
+  )
+  run('UPDATE requirements SET iteration_id = ? WHERE id = ?', 'IT-GATE-2', req.id)
+  run(
+    'INSERT INTO iteration_specs (id, project_id, iteration_id, version, mode, status, requirement_count, stale, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+    uid('ISP-'), req.project_id, 'IT-GATE-2', 1, 'draft', 'draft', 1, 0, now(),
+  )
+  const fresh = store.get('SELECT * FROM requirements WHERE id = ?', req.id)
+  const result = statusService.transitionRequirement({ req: fresh, to: '需求评审中' })
+  assert.equal(result.ok, true, result.reason)
+  assert.equal(store.get('SELECT status FROM requirements WHERE id = ?', req.id).status, '需求评审中')
 })
 
 test('entering development requires the review to pass with every suggestion closed', () => {

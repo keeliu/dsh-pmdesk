@@ -97,10 +97,27 @@ import { listOutputs, listProjectOutputs, syncRequirementOutputs, readOutput, sa
 import './services/actions.mjs'
 import { nextStatuses, gateIssues } from './services/status.mjs'
 import { milestoneView } from './services/milestones.mjs'
-import { listProjectDocs, readProjectDoc, readProjectDocFile, registerDocLink, resolveRequirementDocs, saveProjectDoc } from './services/project-docs.mjs'
-import { knowledgeSnapshot } from './services/knowledge.mjs'
+import { listProjectDocs, readProjectDoc, readProjectDocFile, registerDocLink, resolveRequirementDocs, saveProjectDoc, listDocProducts, replaceDocProducts } from './services/project-docs.mjs'
+import { knowledgeSnapshot, readDocContent } from './services/knowledge.mjs'
+import {
+  listKnowledgeSources, rescanKnowledgeSources, searchKnowledge, listWikiPages, getWikiPage,
+  wikiThemeTree, wikiPageDiff, saveWikiDraft, publishWikiPage, archiveWikiPage, rollbackWikiPage,
+  createWikiJob, listWikiJobs, getWikiJob, startWikiJob, retryWikiJob, cancelWikiJob, publishWikiJobPages,
+  askKnowledge, qaFeedback, listQaHistory, listGaps, createGapJob, knowledgeGraph, knowledgeCoverage,
+  listAskConversations, getAskConversation, listOntology,
+  shareWikiPage, listPageShares, decidePageShare,
+} from './services/knowledge-base.mjs'
+import { API_VERSION } from './api-version.mjs'
 import { listMemory, readMemory, memoryRefreshPrompt, memorySnapshot } from './services/memory.mjs'
-import { versionInfo } from './services/version.mjs'
+import { listMemoryProposals, decideMemoryProposals } from './services/memory-proposals.mjs'
+import {
+  proposeFacts, listFacts, decideFacts, listConflicts, supersedeFact,
+  factDocStatus, importExternalFactsDoc, importManualFactsDoc, factHistory, checkFactIndexConsistency,
+  listUserFacts, deleteUserFact, exportUserFacts, FACT_SCOPES, FACT_TYPES, FACT_KINDS,
+} from './services/memory-facts.mjs'
+import { generateLaunchWriteback, listWritebacks, decideWriteback } from './services/memory-writeback.mjs'
+import { publishOrgFacts, listOrgPublishes, listOrgFacts, decideOrgPublish, withdrawOrgPublishes, orgPublishSuggestions } from './services/memory-org.mjs'
+import { remoteVersionInfo, versionInfo } from './services/version.mjs'
 import { resolveActor, ensureBootstrap, ROLES, ROLE_LABELS, normalizeRole } from './identity.mjs'
 import {
   overview,
@@ -151,10 +168,21 @@ function htmlCsp(query) {
   return `default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors ${embed ? "'self'" : "'none'"}`
 }
 
+/**
+ * Prototype pages run inline scripts, so their CSP additionally allows
+ * script-src 'unsafe-inline'; every external request stays blocked and the
+ * page always opens top-level (never framed).
+ */
+function prototypeCsp() {
+  return `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'`
+}
+
 /** One response shape for every unified preview page. */
 function previewResponse(rendered, query) {
   const headers = { 'cache-control': 'no-store' }
-  if (/^text\/html/i.test(rendered.mime)) headers['content-security-policy'] = htmlCsp(query || {})
+  if (/^text\/html/i.test(rendered.mime)) {
+    headers['content-security-policy'] = rendered.csp === 'prototype' ? prototypeCsp() : htmlCsp(query || {})
+  }
   return { status: 200, raw: rendered.mime, headers, body: rendered.body }
 }
 
@@ -190,7 +218,7 @@ function artifactPreviewPage(kind, id, query) {
     if (!rendered || rendered.status !== 200 || !rendered.body) {
       throw Object.assign(new Error('原型页面不存在或渲染失败'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
     }
-    return { mime: 'text/html; charset=utf-8', body: rendered.body }
+    return { mime: 'text/html; charset=utf-8', body: rendered.body, csp: 'prototype' }
   }
   if (kind === 'analysis') {
     const row = get(
@@ -475,7 +503,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
     if (method === 'GET' && parts[0] === 'health') {
       ensureBootstrap()
       return ok({
-        ok: true, version: 1, user: actor, roles: ROLES, roleLabels: ROLE_LABELS,
+        ok: true, version: 1, apiVersion: API_VERSION, user: actor, roles: ROLES, roleLabels: ROLE_LABELS,
         dataDir: dataRoot,
         skillCount: get('SELECT COUNT(*) AS n FROM skills')?.n || 0,
         exportCount: get('SELECT COUNT(*) AS n FROM exports')?.n || 0,
@@ -483,7 +511,9 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
     }
 
     if (method === 'GET' && parts[0] === 'version') {
-      return ok(versionInfo())
+      const info = versionInfo()
+      if (query.checkRemote === '1') return ok({ ...info, remote: await remoteVersionInfo({ force: true }) })
+      return ok({ ...info, remote: await remoteVersionInfo() })
     }
 
     if (method === 'GET' && parts[0] === 'meta') {
@@ -497,6 +527,94 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         roles: ROLES,
         roleLabels: ROLE_LABELS,
       })
+    }
+
+    if (parts[0] === 'memory' && parts[1] === 'user') {
+      // User-scope memory belongs to the current user alone; project data must
+      // never leak into it, and no one else (not even admins) reads it.
+      if (method === 'GET' && parts.length === 2) {
+        return ok({
+          facts: listUserFacts(actor.id, {
+            status: query.status ? String(query.status) : 'active',
+            limit: query.limit, offset: query.offset,
+          }),
+        })
+      }
+      if (method === 'GET' && parts.length === 3 && parts[2] === 'export') {
+        return ok(exportUserFacts(actor.id, String(query.format || 'json') === 'md' ? 'md' : 'json'))
+      }
+      if (method === 'POST' && parts.length === 2) {
+        try {
+          const result = proposeFacts(null, actor.id, actor.role, body.facts || body.items || [])
+          return { status: 201, body: result }
+        } catch (error) {
+          return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+        }
+      }
+      if (method === 'POST' && parts.length === 3 && parts[2] === 'decide') {
+        try {
+          return ok(decideFacts(null, actor, body))
+        } catch (error) {
+          return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+        }
+      }
+      if (method === 'DELETE' && parts.length === 3) {
+        try {
+          return ok(deleteUserFact(actor.id, parts[2]))
+        } catch (error) {
+          return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+        }
+      }
+      if (method === 'GET' && parts.length === 4 && parts[3] === 'history') {
+        try {
+          return ok(factHistory(null, actor.id, parts[2]))
+        } catch (error) {
+          return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+        }
+      }
+    }
+
+    if (parts[0] === 'memory' && parts[1] === 'org') {
+      // Org memory is explicitly published with dual approval (pm proposes,
+      // admin approves); only authorized members see approved facts.
+      if (method === 'GET' && parts.length === 2) {
+        if (role !== 'admin' && role !== 'pm') return fail(403, '组织记忆仅对授权成员可见', { code: 'FORBIDDEN' })
+        return ok({ facts: listOrgFacts() })
+      }
+      if (method === 'GET' && parts.length === 3 && parts[2] === 'publishes') {
+        if (role !== 'admin' && role !== 'pm') return fail(403, '组织记忆发布记录仅对授权成员可见', { code: 'FORBIDDEN' })
+        return ok(listOrgPublishes({
+          status: query.status ? String(query.status) : '',
+          limit: query.limit, offset: query.offset,
+        }))
+      }
+      if (method === 'GET' && parts.length === 3 && parts[2] === 'suggestions') {
+        return ok({ suggestions: orgPublishSuggestions(actor.id) })
+      }
+      if (method === 'POST' && parts.length === 3 && parts[2] === 'publish') {
+        if (role !== 'admin' && role !== 'pm') return fail(403, '只有产品经理或管理员可以发起组织记忆发布', { code: 'FORBIDDEN' })
+        try {
+          return ok(publishOrgFacts(actor, body))
+        } catch (error) {
+          return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+        }
+      }
+      if (method === 'POST' && parts.length === 5 && parts[2] === 'publishes' && parts[4] === 'decide') {
+        if (role !== 'admin') return fail(403, '组织记忆审批仅限组织管理员', { code: 'FORBIDDEN' })
+        try {
+          return ok(decideOrgPublish(actor, parts[3], body))
+        } catch (error) {
+          return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+        }
+      }
+      if (method === 'POST' && parts.length === 3 && parts[2] === 'withdraw') {
+        if (role !== 'admin') return fail(403, '组织记忆撤回仅限组织管理员', { code: 'FORBIDDEN' })
+        try {
+          return ok(withdrawOrgPublishes(actor, body))
+        } catch (error) {
+          return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+        }
+      }
     }
 
     if (method === 'GET' && parts[0] === 'previews') {
@@ -709,6 +827,12 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
           return ok({ ...listProjectDocs(project.id, { applicationId }), sessionId: session?.session_id || null })
         }
         if (parts[3] === 'content') return ok(readProjectDoc(project.id, query.path, { applicationId }))
+        if (parts[3] === 'extract') {
+          const limit = Math.min(Math.max(Number(query.limit) || 70000, 1000), 200000)
+          const result = readDocContent(project.id, String(query.path || ''), { limit })
+          if (result.error === '路径无效') return fail(400, '文档路径无效', { code: 'DOC_PATH_INVALID' })
+          return ok(result)
+        }
         if (parts[3] === 'file') {
           try {
             const file = readProjectDocFile(project.id, query.path, { applicationId })
@@ -761,10 +885,191 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         return ok(tracking(project.id))
       }
 
-      if (parts[2] === 'knowledge' && method === 'GET') {
-        // Legacy aggregates (items/counts) keep the old knowledge panel working;
-        // the snapshot adds uploads, shipped requirements and baseline drafts.
-        return ok({ ...knowledge(project.id), ...knowledgeSnapshot(project.id, { text: query.text === '1', totalLimit: Number(query.budget) || undefined }) })
+      if (parts[2] === 'knowledge') {
+        if (method === 'GET' && parts.length === 3) {
+          // Legacy aggregates (items/counts) keep the old knowledge panel working;
+          // the snapshot adds uploads, shipped requirements and baseline drafts.
+          return ok({ ...knowledge(project.id), ...knowledgeSnapshot(project.id, { text: query.text === '1', totalLimit: Number(query.budget) || undefined }) })
+        }
+        if (method === 'GET' && parts[3] === 'sources') {
+          try {
+            return ok({ sources: listKnowledgeSources(project.id, {
+              origin: query.origin ? String(query.origin) : '',
+              applicationId: query.applicationId ? String(query.applicationId) : '',
+              status: query.status ? String(query.status) : '',
+            }) })
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'POST' && parts[3] === 'sources' && parts[4] === 'rescan') {
+          if (!can(actor.role, 'project.edit')) return fail(403, '无权扫描知识库', { code: 'FORBIDDEN' })
+          try {
+            return ok(rescanKnowledgeSources(project.id, actor))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'GET' && parts[3] === 'search') {
+          try {
+            return ok(searchKnowledge(project.id, {
+              q: query.q ? String(query.q) : '',
+              applicationId: query.applicationId ? String(query.applicationId) : '',
+              pageType: query.pageType ? String(query.pageType) : '',
+              origin: query.origin ? String(query.origin) : '',
+              from: query.from ? String(query.from) : '',
+              to: query.to ? String(query.to) : '',
+              limit: query.limit,
+            }))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'POST' && parts[3] === 'ask' && parts.length === 4) {
+          try {
+            return ok(askKnowledge(project.id, { question: body.question, applicationId: body.applicationId || null, conversationId: body.conversationId || null }, actor))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'GET' && parts[3] === 'ask' && parts[4] === 'conversations' && parts.length === 5) {
+          return ok({ conversations: listAskConversations(project.id) })
+        }
+        if (method === 'GET' && parts[3] === 'ask' && parts[4] === 'conversations' && parts.length === 6) {
+          try {
+            return ok({ conversation: getAskConversation(project.id, parts[5]) })
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'GET' && parts[3] === 'ontology') {
+          return ok(listOntology(project.id))
+        }
+        if (method === 'GET' && parts[3] === 'ask' && parts[4] === 'history') {
+          return ok({ history: listQaHistory(project.id, { limit: query.limit }) })
+        }
+        if (method === 'POST' && parts[3] === 'ask' && parts.length === 6 && parts[5] === 'feedback') {
+          try {
+            return ok(qaFeedback(project.id, parts[4], { helpful: body.helpful }))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'GET' && parts[3] === 'gaps') {
+          return ok({ gaps: listGaps(project.id, { status: query.status ? String(query.status) : '' }) })
+        }
+        if (method === 'POST' && parts[3] === 'gaps' && parts.length === 6 && parts[5] === 'job') {
+          if (!can(actor.role, 'project.edit')) return fail(403, '无权创建编译任务', { code: 'FORBIDDEN' })
+          try {
+            return ok({ job: createGapJob(project.id, parts[4], actor) })
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'GET' && parts[3] === 'graph') {
+          return ok(knowledgeGraph(project.id, {
+            seed: query.seed ? String(query.seed) : '',
+            depth: query.depth,
+            types: query.types ? String(query.types) : '',
+          }))
+        }
+        if (method === 'GET' && parts[3] === 'coverage') {
+          return ok(knowledgeCoverage(project.id))
+        }
+      }
+
+      if (parts[2] === 'wiki') {
+        if (method === 'GET' && parts[3] === 'pages' && parts.length === 4) {
+          if (query.tree === '1') return ok({ tree: wikiThemeTree(project.id) })
+          return ok({ pages: listWikiPages(project.id, {
+            status: query.status ? String(query.status) : '',
+            pageType: query.pageType ? String(query.pageType) : '',
+            applicationId: query.applicationId ? String(query.applicationId) : '',
+            q: query.q ? String(query.q) : '',
+            includeShared: true,
+          }) })
+        }
+        if (method === 'GET' && parts[3] === 'pages' && parts.length === 5) {
+          try {
+            return ok({ page: getWikiPage(project.id, parts[4]) })
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'GET' && parts[3] === 'pages' && parts.length === 6 && parts[5] === 'diff') {
+          try {
+            return ok(wikiPageDiff(project.id, parts[4], { from: query.from, to: query.to }))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'POST' && parts[3] === 'pages' && parts.length === 6) {
+          if (!can(actor.role, 'project.edit')) return fail(403, '无权维护 Wiki 页面', { code: 'FORBIDDEN' })
+          try {
+            if (parts[5] === 'publish') return ok({ page: publishWikiPage(project.id, parts[4], actor) })
+            if (parts[5] === 'archive') return ok({ page: archiveWikiPage(project.id, parts[4], actor) })
+            if (parts[5] === 'rollback') return ok({ page: rollbackWikiPage(project.id, parts[4], { version: body.version }, actor) })
+            if (parts[5] === 'share') {
+              if (role !== 'admin') return fail(403, '只有项目管理员可以发起跨项目发布', { code: 'FORBIDDEN' })
+              return ok(shareWikiPage(project.id, parts[4], { targetProjectId: body.targetProjectId, scope: body.scope }, actor))
+            }
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'POST' && parts[3] === 'drafts') {
+          if (!can(actor.role, 'project.edit')) return fail(403, '无权保存页面草稿', { code: 'FORBIDDEN' })
+          try {
+            return ok(saveWikiDraft(project.id, body, actor))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'GET' && parts[3] === 'shares' && parts.length === 4) {
+          return ok(listPageShares(project.id))
+        }
+        if (method === 'POST' && parts[3] === 'shares' && parts.length === 6 && parts[5] === 'decide') {
+          if (role !== 'admin') return fail(403, '只有项目管理员可以处理跨项目发布', { code: 'FORBIDDEN' })
+          try {
+            return ok(decidePageShare(project.id, parts[4], { approve: body.approve, reason: body.reason }, actor))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'POST' && parts[3] === 'jobs' && parts.length === 4) {
+          if (!can(actor.role, 'project.edit')) return fail(403, '无权创建编译任务', { code: 'FORBIDDEN' })
+          try {
+            return ok({ job: createWikiJob(project.id, {
+              trigger: body.trigger || 'manual',
+              sourceIds: body.sourceIds,
+              pageIds: body.pageIds,
+              applicationId: body.applicationId || null,
+            }, actor) })
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'GET' && parts[3] === 'jobs' && parts.length === 4) {
+          return ok({ jobs: listWikiJobs(project.id, { status: query.status ? String(query.status) : '' }) })
+        }
+        if (method === 'GET' && parts[3] === 'jobs' && parts.length === 5) {
+          try {
+            return ok({ job: getWikiJob(project.id, parts[4]) })
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (method === 'POST' && parts[3] === 'jobs' && parts.length === 6) {
+          if (!can(actor.role, 'project.edit')) return fail(403, '无权操作编译任务', { code: 'FORBIDDEN' })
+          try {
+            if (parts[5] === 'start') return ok({ job: startWikiJob(project.id, parts[4], body.sessionId || null) })
+            if (parts[5] === 'retry') return ok({ job: retryWikiJob(project.id, parts[4]) })
+            if (parts[5] === 'cancel') return ok({ job: cancelWikiJob(project.id, parts[4], actor) })
+            if (parts[5] === 'publish') return ok(publishWikiJobPages(project.id, parts[4], actor))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
       }
 
       if (parts[2] === 'memory') {
@@ -775,6 +1080,126 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             applicationId: memoryApplicationId,
             stale: memorySnapshot(project.id, { withContent: false, applicationId: memoryApplicationId }).stale,
           })
+        }
+        if (parts.length >= 4 && parts[3] === 'facts') {
+          if (method === 'GET' && parts.length === 4) {
+            return ok(listFacts(project.id, {
+              scope: query.scope ? String(query.scope) : '',
+              applicationId: query.applicationId !== undefined ? String(query.applicationId) : memoryApplicationId,
+              kind: query.kind ? String(query.kind) : '',
+              factType: query.factType ? String(query.factType) : '',
+              status: query.status ? String(query.status) : '',
+              limit: query.limit, offset: query.offset,
+            }))
+          }
+          if (method === 'POST' && parts.length === 4) {
+            try {
+              const result = proposeFacts(project.id, actor.id, actor.role, body.facts || body.items || [])
+              return { status: 201, body: result }
+            } catch (error) {
+              return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+            }
+          }
+          if (method === 'GET' && parts.length === 5 && parts[4] === 'conflicts') {
+            return ok({ conflicts: listConflicts(project.id) })
+          }
+          if (method === 'POST' && parts.length === 5 && parts[4] === 'decide') {
+            if (role !== 'admin' && role !== 'pm') return fail(403, '只有产品经理或管理员可以确认事实', { code: 'FORBIDDEN' })
+            try {
+              return ok(decideFacts(project.id, actor, body))
+            } catch (error) {
+              return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+            }
+          }
+          if (method === 'POST' && parts.length === 6 && parts[5] === 'supersede') {
+            if (role !== 'admin' && role !== 'pm') return fail(403, '只有产品经理或管理员可以使事实失效', { code: 'FORBIDDEN' })
+            try {
+              return ok(supersedeFact(project.id, actor, parts[4], body && body.supersededBy ? String(body.supersededBy) : null))
+            } catch (error) {
+              return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+            }
+          }
+          if (method === 'GET' && parts.length === 5 && parts[4] === 'doc') {
+            try {
+              return ok(factDocStatus(project.id, memoryApplicationId))
+            } catch (error) {
+              return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+            }
+          }
+          if (method === 'POST' && parts.length === 6 && parts[4] === 'doc' && parts[5] === 'import-external') {
+            try {
+              return ok(importExternalFactsDoc(project.id, memoryApplicationId, actor))
+            } catch (error) {
+              return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+            }
+          }
+          if (method === 'POST' && parts.length === 6 && parts[4] === 'doc' && parts[5] === 'import-manual') {
+            try {
+              return ok(importManualFactsDoc(project.id, memoryApplicationId, actor))
+            } catch (error) {
+              return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+            }
+          }
+          if (method === 'GET' && parts.length === 6 && parts[5] === 'history') {
+            try {
+              return ok(factHistory(project.id, actor.id, parts[4]))
+            } catch (error) {
+              return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+            }
+          }
+        }
+        if (method === 'GET' && parts.length === 4 && parts[3] === 'fact-meta') {
+          return ok({ scopes: FACT_SCOPES, factTypes: FACT_TYPES, kinds: FACT_KINDS })
+        }
+        if (method === 'GET' && parts.length === 4 && parts[3] === 'proposals') {
+          return ok(listMemoryProposals(project.id, {
+            applicationId: memoryApplicationId,
+            kind: query.kind ? String(query.kind) : '',
+            status: query.status ? String(query.status) : 'pending',
+            limit: query.limit,
+            offset: query.offset,
+          }))
+        }
+        if (method === 'POST' && parts.length === 5 && parts[3] === 'proposals' && parts[4] === 'decide') {
+          if (!can(actor.role, 'project.edit')) return fail(403, '无权确认记忆', { code: 'FORBIDDEN' })
+          try {
+            return ok(decideMemoryProposals(project.id, body, actor, actor?.role || ''))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code })
+          }
+        }
+        if (parts.length === 4 && parts[3] === 'consistency') {
+          if (method === 'GET') {
+            return ok(checkFactIndexConsistency(project.id))
+          }
+          if (method === 'POST') {
+            if (role !== 'admin' && role !== 'pm') return fail(403, '只有产品经理或管理员可以修复索引一致性', { code: 'FORBIDDEN' })
+            return ok(checkFactIndexConsistency(project.id, { fix: true }))
+          }
+        }
+        if (parts.length === 4 && parts[3] === 'writebacks' && method === 'GET') {
+          return ok({
+            writebacks: listWritebacks(project.id, {
+              requirementId: query.requirementId ? String(query.requirementId) : '',
+              status: query.status ? String(query.status) : '',
+            }),
+          })
+        }
+        if (parts.length === 4 && parts[3] === 'writebacks' && method === 'POST') {
+          if (role !== 'admin' && role !== 'pm') return fail(403, '只有产品经理或管理员可以生成回写提案', { code: 'FORBIDDEN' })
+          try {
+            return ok(generateLaunchWriteback(project.id, String(body.requirementId || ''), actor))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
+        }
+        if (parts.length === 6 && parts[3] === 'writebacks' && parts[5] === 'decide' && method === 'POST') {
+          if (role !== 'admin' && role !== 'pm') return fail(403, '只有产品经理或管理员可以确认回写提案', { code: 'FORBIDDEN' })
+          try {
+            return ok(decideWriteback(project.id, actor, parts[4], body))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
         }
         if (method === 'GET' && parts.length === 4) {
           return ok(readMemory(project.id, parts[3], { applicationId: memoryApplicationId }))
@@ -830,6 +1255,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             applicationId: body.applicationId || null,
             name: body.name,
             contentBase64: body.contentBase64,
+            productIds: Array.isArray(body.productIds) ? body.productIds : [],
           })
           recordAudit(
             { projectId: project.id, user: actor },
@@ -837,7 +1263,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             'project',
             project.id,
             null,
-            { section: doc.section, relPath: doc.relPath, bytes: doc.bytes },
+            { section: doc.section, relPath: doc.relPath, bytes: doc.bytes, productIds: doc.productIds },
           )
           return { status: 201, body: { doc } }
         } catch (error) {
@@ -852,6 +1278,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             applicationId: body.applicationId || null,
             url: body.url,
             title: body.title,
+            productIds: Array.isArray(body.productIds) ? body.productIds : [],
           })
           recordAudit(
             { projectId: project.id, user: actor },
@@ -859,9 +1286,23 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             'project',
             project.id,
             null,
-            { relPath: link.relPath, url: link.url },
+            { relPath: link.relPath, url: link.url, productIds: link.productIds },
           )
           return { status: 201, body: { link } }
+        } catch (error) {
+          return fail(error.statusCode || 400, error.message, { code: error.code })
+        }
+      }
+
+      if (parts[2] === 'doc-products') {
+        if (!can(actor.role, 'project.edit') && method !== 'GET') return fail(403, '无权维护文档关联', { code: 'FORBIDDEN' })
+        try {
+          if (method === 'GET') {
+            return ok(listDocProducts(project.id, query.relPath ? String(query.relPath) : ''))
+          }
+          if (method === 'PUT') {
+            return ok(replaceDocProducts(project.id, { relPath: body.relPath, productIds: body.productIds }, actor))
+          }
         } catch (error) {
           return fail(error.statusCode || 400, error.message, { code: error.code })
         }
@@ -949,7 +1390,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
           return {
             status: 200,
             raw: 'text/html; charset=utf-8',
-            headers: { 'content-security-policy': htmlCsp(query) },
+            headers: { 'content-security-policy': kind === 'prototype' ? prototypeCsp() : htmlCsp(query) },
             body: html,
           }
         }
@@ -1247,7 +1688,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       return {
         status: 200,
         raw: rendered.raw,
-        headers: { 'content-security-policy': htmlCsp(query) },
+        headers: { 'content-security-policy': prototypeCsp() },
         body: rendered.body,
       }
     }
@@ -1325,10 +1766,14 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
 
     if (method === 'GET' && parts[0] === 'projects' && parts[2] === 'audits') {
       const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 200)
+      const offset = Math.min(Math.max(Number(query.offset) || 0, 0), 100000)
       const action = query.action ? String(query.action) : ''
+      const total = action
+        ? (get('SELECT COUNT(*) AS c FROM audits WHERE project_id = ? AND action = ?', parts[1], action)?.c || 0)
+        : (get('SELECT COUNT(*) AS c FROM audits WHERE project_id = ?', parts[1])?.c || 0)
       const rows = action
-        ? all('SELECT * FROM audits WHERE project_id = ? AND action = ? ORDER BY created_at DESC LIMIT ?', parts[1], action, limit)
-        : all('SELECT * FROM audits WHERE project_id = ? ORDER BY created_at DESC LIMIT ?', parts[1], limit)
+        ? all('SELECT * FROM audits WHERE project_id = ? AND action = ? ORDER BY created_at DESC LIMIT ? OFFSET ?', parts[1], action, limit, offset)
+        : all('SELECT * FROM audits WHERE project_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?', parts[1], limit, offset)
       return ok({
         audits: rows.map((row) => ({
           id: row.id,
@@ -1340,6 +1785,9 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
           after: parseJsonSafe(row.after_json, null),
           createdAt: row.created_at,
         })),
+        total,
+        limit,
+        offset,
       })
     }
 

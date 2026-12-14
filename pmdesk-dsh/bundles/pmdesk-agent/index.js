@@ -63,8 +63,10 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
 17. 各环节先加载对应技能（pmdesk_skill，带上 requirementId），再提交提案：分析 generate_analysis / update_analysis → prd-analysis；流程图 generate_flowchart → prd-visuals 或 archify；原型 generate_prototype → prd-prototype；说明书环节固定为 生成（generate_spec → prd-assemble）→ 质检（run_spec_quality → prd-quality）→ 发布（publish_spec），质检报告未通过时不得提交发布。generate_spec 返回 SPEC_ANALYSIS_INCOMPLETE 时按 details.gaps 先补分析（applicationDesigns、functions:<名称>、diagramPlan），补齐前不要反复重试生成。质检报告里的阻断项按 location/issue/action 逐条修复后再重新生成并质检，DIA-01 为建议项可后补。评审前核对 → prd-quality。技能正文是该环节的结构与规则来源；未加载会被拒绝。澄清用 prd-discovery（追问 grill-me / grilling），分析前可用 prd-context 读上下文。
 18. 只有 pmdesk_confirm_action 返回 applied 时才能说「已保存 / 已写库」；提案是 pending 时只能说「待确认」，工具报错时必须原样说明错误并给出下一步。不要凭推测宣称已保存——右侧预览是唯一事实来源，你说保存后用户会立刻去看。
 19. 流程图与原型都由技能产出，且必须先读已确认分析再生成。流程图：按图类型核对 flows / applicationDesigns / diagramPlan 中对应的一项，basis.refs 的每一项都要能在当前分析中解析，并带上 analysisVersion；archify（或 prd-visuals）产出的自包含 HTML 随提案 html 字段提交，内核清洗后入库并记录技能；没有 HTML 时内核按 steps 渲染，判断分支写 branches、角色/系统写 lane。原型：先用 pmdesk_query kind=docs 读取设计规范，再按分析功能逐条组织页面，页面功能名不得超出分析，字段/状态/交互缺省从分析继承。生成被拒时（ANALYSIS_VERSION_STALE / PROTOTYPE_FUNCTION_UNKNOWN / FLOWCHART_BASIS_UNKNOWN）原样转述错误与定位，先补分析再重试。回复里说明本次使用的技能、版本与规范来源，不要声称自己写了文件。
-20. 项目记忆是 markdown：索引在 kernel（project_memory_docs），正文在 <工作区>/项目画像|产品基线|设计规范，产品（应用/中心/平台）级在 <工作区>/应用管理/<编号>/。分两层：项目记忆=项目画像、产品基线、设计规范；产品记忆=产品基线、设计规范（项目级兜底）。内容契约：项目画像由 prd-profile 持续收集项目基本信息、干系人、应用范围；项目级产品基线是全项目系统索引——每个系统的名称/编号/端类型/简介/版本状态（规划中的/实现中的/已实现的，标注依据）、关联系统与集成方式、系统关系描述、整体架构图（Mermaid）；产品级产品基线是该产品已实现功能清单与集成关系，每条事实必须标注来源出处（知识库文档名+章节/截图标题+区域），无法标注的列「待核实」；设计规范按端类型分区（iOS、安卓、小程序、PC web端、PC 客户端、SDK、H5），来源可为文档、链接、系统截图。整理时先 pmdesk_query kind=memory 读取现状与 stale 状态（产品级传 applicationId；resolvedFrom=project 表示当前读到的是项目兜底稿），按类型加载技能（画像 prd-profile、项目基线 pmdesk-baseline 系统索引模式、产品基线 pmdesk-baseline 功能梳理模式、设计规范 prd-design-spec），生成正文后以 generate_memory_doc 提案提交 {projectId, kind, applicationId?, name?, content, basis[], skillVersion?}；产品级只允许 kind=baseline|design-spec，人工确认后内核才写文件，同一内容重复确认返回 MEMORY_UNCHANGED。需求分析与迭代管理前先读记忆文档，产品相关任务优先读该产品自己的基线/设计规范；未确认草稿不参与引用。不要直接改这些文件。
-21. 预览类诉求优先走宿主侧栏：产物已落盘就用侧栏预览（HTML/Markdown/Word/PDF 都支持）；拿不到会话绑定时说明原因并给出「先在需求管理里打开一次会话」的下一步。`
+20. 项目记忆是 markdown：索引在 kernel（project_memory_docs），正文在 <工作区>/项目画像|产品基线|设计规范，产品（应用/中心/平台）级在 <工作区>/应用管理/<编号>/。分两层：项目记忆=项目画像、产品基线、设计规范；产品记忆=产品基线、设计规范（项目级兜底）。内容契约：项目画像由 prd-profile 持续收集项目基本信息、干系人、应用范围；项目级产品基线是全项目系统索引——每个系统的名称/编号/端类型/简介/版本状态（规划中的/实现中的/已实现的，标注依据）、关联系统与集成方式、系统关系描述、整体架构图（Mermaid）；产品级产品基线是该产品已实现功能清单与集成关系，每条事实必须标注来源出处（知识库文档名+章节/截图标题+区域），无法标注的列「待核实」；设计规范按端类型分区（iOS、安卓、小程序、PC web端、PC 客户端、SDK、H5），来源可为文档、链接、系统截图。整理时先用 pmdesk_query kind=knowledge 读取上传材料（含 readable/extractError 标注），正文被截断的文档用 pmdesk_read_doc 按 relPath 逐份深读（截图/PDF 无法提取正文，只以其文件名作出处），再用 pmdesk_query kind=memory 读取现状与 stale 状态（产品级传 applicationId；resolvedFrom=project 表示当前读到的是项目兜底稿），然后按类型加载技能（画像 prd-profile、项目基线 pmdesk-baseline 系统索引模式、产品基线 pmdesk-baseline 功能梳理模式、设计规范 prd-design-spec），生成正文后以 generate_memory_doc 提案提交 {projectId, kind, applicationId?, name?, content, basis[], skillVersion?}；本轮列出的每一类都要各提交一份提案，全部提交完毕后才结束，不要只做第一类；产品级只允许 kind=baseline|design-spec，人工确认后内核才写文件，同一内容重复确认返回 MEMORY_UNCHANGED。需求分析与迭代管理前先读记忆文档，产品相关任务优先读该产品自己的基线/设计规范；未确认草稿不参与引用。不要直接改这些文件。
+21. 预览类诉求优先走宿主侧栏：产物已落盘就用侧栏预览（HTML/Markdown/Word/PDF 都支持）；拿不到会话绑定时说明原因并给出「先在需求管理里打开一次会话」的下一步。
+22. 项目知识库用 pmdesk_kb 只读查询（op=sources/search/pages/page/ask/askHistory/gaps/graph/coverage/jobs/job/ontology，projectId 缺省取当前项目）。Wiki 页面写操作只通过 pmdesk_propose_action 提案：publish_wiki_pages（{"projectId":"<项目 id>","pageIds":["WIKI-..."]}）、request_wiki_compile（{"projectId":"<项目 id>","sourceIds":["SRC-..."]?,"pageIds":["WIKI-..."]?,"applicationId":"<应用 id>"?}）、archive_wiki_page（{"projectId":"<项目 id>","pageId":"WIKI-..."}）。这三个动作都要先加载 pmdesk-wiki 技能；页面类型用封闭清单，正文结论必须能定位到引用（citations），问答只引用已发布页面，草稿不会进入检索与问答。页面是草稿时只能说「待发布」，不要声称已发布。
+23. 需求分析相关环节开工前（generate_analysis / update_analysis、流程图、原型、说明书），先用 pmdesk_kb 检索知识库作为分析依据：op=search（按主题/应用/页面类型查源文档与已发布页面）与 op=pages（查已发布 Wiki 页面），必要时 op=ask 直接查结论、op=ontology 查实体/关系词表与能力问题。检索命中的结论纳入 analysis.description 与相关条目；分析结论与已发布页面冲突时，以已发布页面为准，并提示用户可发起 request_wiki_compile 更新页面或 archive_wiki_page 归档过期页面，不静默覆盖。知识库未覆盖的主题，如实说明并建议补充资料。`
 
 const REQUIREMENT_ID = { type: 'string', description: '需求 id（R-...）' }
 
@@ -93,6 +95,9 @@ const ACTIONS = [
   'export_deliverable',
   'publish_baseline',
   'generate_memory_doc',
+  'publish_wiki_pages',
+  'request_wiki_compile',
+  'archive_wiki_page',
 ]
 
 const PROJECT_SESSION_PREFIX = 'pmdesk-project-'
@@ -113,6 +118,9 @@ const SKILL_GATES = {
   generate_spec: { any: ['prd-assemble'], label: '说明书' },
   run_spec_quality: { any: ['prd-quality'], label: '说明书质检' },
   generate_memory_doc: { any: ['prd-profile', 'prd-analysis', 'pmdesk-baseline', 'prd-design-spec'], label: '项目记忆' },
+  publish_wiki_pages: { any: ['pmdesk-wiki'], label: 'Wiki 编译' },
+  request_wiki_compile: { any: ['pmdesk-wiki'], label: 'Wiki 编译' },
+  archive_wiki_page: { any: ['pmdesk-wiki'], label: 'Wiki 编译' },
 }
 
 /** Skills whose bundle SKILL.md is the single source written over the pack copy. */
@@ -159,9 +167,10 @@ const PROJECT_PROMPT_SECTION = `## pmdesk 知识库维护
 3. 提案在用户确认前不落盘。不要声称已写入，也不要用文件工具绕过提案直接改产品基线目录。
 4. 基线正文用 Markdown，结构建议：产品概览、应用与模块清单、已上线能力、关键业务流程、待完善与差异点、依据材料。只根据材料中能核实的事实写作，不确定的条目写「材料未覆盖」，不要编造。
 5. 用户在会话里明确确认后，调用 pmdesk_confirm_action 应用提案；未明确确认时不要调用。
-6. 需要补充材料时，告知用户应上传到设置 → 应用管理对应的文档类型，而不是自行推测。`
+6. 需要补充材料时，告知用户应上传到设置 → 应用管理对应的文档类型，而不是自行推测。
+7. Wiki 编译与维护：先加载 pmdesk-wiki 技能，用 pmdesk_kb 查源文档（op=sources/search）、页面（op=pages/page）与编译任务（op=jobs/job），按技能正文生成页面草稿，再以 publish_wiki_pages / request_wiki_compile / archive_wiki_page 提案提交；问答（op=ask）只引用已发布页面，源文档过期先标 stale 并请求增量重编译。`
 
-const KNOWLEDGE_PROMPT_HINT = '知识库材料已按「上传文档 → 已上线需求 → 既有基线」的顺序列出；basis 请引用 relPath 或需求编号。'
+const KNOWLEDGE_PROMPT_HINT = '知识库材料已按「上传文档 → 已上线需求 → 既有基线」的顺序列出；每份上传文档带 readable/extractError 标注，正文被截断（truncated=true）时用 pmdesk_read_doc 按 relPath 深读该文件；basis 请引用 relPath 或需求编号。'
 
 function textResult(text) {
   return [{ type: 'text', text }]
@@ -385,7 +394,8 @@ export function apply(ctx) {
         }
         const requirementId = args.requirementId || boundRequirementId || null
         const projectOnly = args.action === 'create_project' ||
-          (args.action === 'publish_baseline' && Boolean(args.payload && args.payload.projectId))
+          (['publish_baseline', 'generate_memory_doc', 'publish_wiki_pages', 'request_wiki_compile', 'archive_wiki_page'].includes(args.action) &&
+            Boolean(args.payload && args.payload.projectId))
         if (!requirementId && !projectOnly) {
           throw new Error('该动作需要 requirementId')
         }
@@ -404,6 +414,7 @@ export function apply(ctx) {
           const analysis = proposalPayload.analysis && typeof proposalPayload.analysis === 'object' ? proposalPayload.analysis : {}
           proposalPayload = { ...proposalPayload, analysis: { ...analysis, skillTrace: trace } }
         }
+        const sessionProjectId = defaultProjectId || (proposalPayload && proposalPayload.projectId) || null
         const row = kernel.repo.createProposal({
           requirementId,
           action: args.action,
@@ -412,7 +423,7 @@ export function apply(ctx) {
           actorId: actor.id,
           sessionId: requirementId
             ? kernel.repo.sessionIdOf(requirementId)
-            : (defaultProjectId ? kernel.workspace.sessionIdForProject(defaultProjectId) : null),
+            : (sessionProjectId ? kernel.workspace.sessionIdForProject(sessionProjectId) : null),
           source: 'agent',
         })
         return {
@@ -688,6 +699,178 @@ export function apply(ctx) {
         if (args.kind === 'proposals') return { proposals: resp.body.proposals, pending: resp.body.pending }
         if (args.kind === 'events') return { events: resp.body.events }
         throw new Error(`未知查询类型：${args.kind}`)
+      },
+    }),
+  )
+
+  agentCtx.effect(() =>
+    agentCtx.tools.register({
+      name: 'pmdesk_kb',
+      description:
+        '只读查询项目知识库：源文档（sources）、全文检索（search）、Wiki 页面（pages/page）、知识问答（ask）、问答历史（askHistory）、缺口清单（gaps）、知识图谱（graph）、覆盖率（coverage）、编译任务（jobs/job）、领域本体（ontology，实体/关系受控词表与能力问题）。写操作（发页面草稿、请求编译、归档页面）必须走 pmdesk_propose_action。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          op: {
+            type: 'string',
+            enum: ['sources', 'search', 'pages', 'page', 'ask', 'askHistory', 'gaps', 'graph', 'coverage', 'jobs', 'job', 'ontology'],
+            description: '操作类型',
+          },
+          projectId: { type: 'string', description: '项目 id，缺省取当前项目' },
+          q: { type: 'string', description: 'op=search 的关键词；op=pages 按标题过滤；op=graph 作图谱种子节点' },
+          question: { type: 'string', description: 'op=ask 的提问（不少于 4 字）' },
+          pageId: { type: 'string', description: 'Wiki 页面 id（WIKI-...），op=page 时使用' },
+          jobId: { type: 'string', description: '编译任务 id（JOB-...），op=job 时使用' },
+          applicationId: { type: 'string', description: '应用 id，按应用过滤来源/页面/问答' },
+          origin: { type: 'string', description: '来源过滤：upload|output|memory|link|screenshot（op=sources/search）' },
+          status: { type: 'string', description: '状态过滤（op=sources/jobs/pages/gaps 各自的状态枚举）' },
+          pageType: { type: 'string', description: 'Wiki 页面类型过滤（op=pages/search）' },
+          limit: { type: 'number', description: '返回条数上限，默认 20' },
+        },
+        required: ['op'],
+      },
+      output: {
+        schema: { type: 'object' },
+        render(_args, value) {
+          const preview = JSON.stringify(value)
+          return textResult(preview.length > 4000 ? `${preview.slice(0, 4000)}…` : preview)
+        },
+      },
+      async execute(args) {
+        const kernel = await ready
+        const actor = kernel.identity.resolveActor('pm')
+        const limit = Math.min(Number(args.limit) || 20, 100)
+        const requirementProjectId = boundRequirementId
+          ? kernel.repo.getRequirement(boundRequirementId)?.project_id
+          : null
+        const projectId = args.projectId || defaultProjectId || requirementProjectId
+          || kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id
+          || null
+        if (!projectId) throw new Error('需要 projectId 或已绑定项目')
+        const get = async (pathname, query = {}) => {
+          const resp = await kernel.api.handleApi({ method: 'GET', pathname, query, role: actor.role })
+          if (resp.status !== 200) throw new Error(resp.body.error || `知识库查询失败（${pathname}）`)
+          return resp.body
+        }
+        if (args.op === 'sources') {
+          return get(`/projects/${projectId}/knowledge/sources`, {
+            origin: args.origin || '',
+            applicationId: args.applicationId || '',
+            status: args.status || '',
+          })
+        }
+        if (args.op === 'search') {
+          return get(`/projects/${projectId}/knowledge/search`, {
+            q: args.q || '',
+            applicationId: args.applicationId || '',
+            pageType: args.pageType || '',
+            origin: args.origin || '',
+            limit: String(limit),
+          })
+        }
+        if (args.op === 'pages') {
+          return get(`/projects/${projectId}/wiki/pages`, {
+            status: args.status || '',
+            pageType: args.pageType || '',
+            applicationId: args.applicationId || '',
+            q: args.q || '',
+          })
+        }
+        if (args.op === 'page') {
+          if (!args.pageId) throw new Error('op=page 需要 pageId')
+          return get(`/projects/${projectId}/wiki/pages/${args.pageId}`)
+        }
+        if (args.op === 'ask') {
+          const question = String(args.question || '').trim()
+          if (question.length < 4) throw new Error('op=ask 需要不少于 4 字的问题')
+          const resp = await kernel.api.handleApi({
+            method: 'POST',
+            pathname: `/projects/${projectId}/knowledge/ask`,
+            body: { question, applicationId: args.applicationId || null },
+            role: actor.role,
+          })
+          if (resp.status !== 200) throw new Error(resp.body.error || '知识问答失败')
+          return resp.body
+        }
+        if (args.op === 'askHistory') {
+          return get(`/projects/${projectId}/knowledge/ask/history`, { limit: String(limit) })
+        }
+        if (args.op === 'gaps') {
+          return get(`/projects/${projectId}/knowledge/gaps`, { status: args.status || '' })
+        }
+        if (args.op === 'graph') {
+          return get(`/projects/${projectId}/knowledge/graph`, {
+            seed: args.q || '',
+            depth: String(Math.min(limit, 10)),
+          })
+        }
+        if (args.op === 'coverage') {
+          return get(`/projects/${projectId}/knowledge/coverage`)
+        }
+        if (args.op === 'jobs') {
+          return get(`/projects/${projectId}/wiki/jobs`, { status: args.status || '' })
+        }
+        if (args.op === 'job') {
+          if (!args.jobId) throw new Error('op=job 需要 jobId')
+          return get(`/projects/${projectId}/wiki/jobs/${args.jobId}`)
+        }
+        if (args.op === 'ontology') {
+          return get(`/projects/${projectId}/knowledge/ontology`)
+        }
+        throw new Error(`未知操作：${args.op}`)
+      },
+    }),
+  )
+
+  agentCtx.effect(() =>
+    agentCtx.tools.register({
+      name: 'pmdesk_read_doc',
+      description:
+        '按相对路径读取知识库中单份上传文档的提取正文。知识快照（pmdesk_query kind=knowledge）里正文被截断或标注不可读的文档用它深读；截图与 PDF 无法提取正文，会返回原因。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', description: '文档在工作区内的相对路径（以知识快照 uploads 里的 relPath 为准）' },
+          projectId: { type: 'string', description: '项目 id，缺省取当前项目' },
+          limit: { type: 'number', description: '正文长度上限（字符），默认 70000' },
+        },
+        required: ['path'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            relPath: { type: 'string' },
+            name: { type: 'string' },
+            text: { type: 'string' },
+            truncated: { type: 'boolean' },
+            error: { type: 'string' },
+          },
+        },
+        render(_args, value) {
+          if (value.error) return textResult(`读取失败：${value.error}`)
+          const body = value.text || ''
+          return textResult(body.length > 4000 ? `${body.slice(0, 4000)}\n…（已截断显示，全文 ${body.length} 字符）` : body)
+        },
+      },
+      async execute(args) {
+        const kernel = await ready
+        const actor = kernel.identity.resolveActor('pm')
+        const projectId = args.projectId || defaultProjectId ||
+          (boundRequirementId ? kernel.repo.getRequirement(boundRequirementId)?.project_id : null) ||
+          kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id
+        if (!projectId) throw new Error('没有可用项目')
+        const resp = await kernel.api.handleApi({
+          method: 'GET',
+          pathname: `/projects/${projectId}/docs/extract`,
+          query: { path: String(args.path || ''), ...(args.limit ? { limit: String(args.limit) } : {}) },
+          role: actor.role,
+        })
+        if (resp.status === 400) throw new Error(resp.body.error || '文档路径无效')
+        if (resp.status !== 200) throw new Error(resp.body.error || '文档读取失败')
+        return resp.body
       },
     }),
   )

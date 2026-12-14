@@ -468,6 +468,19 @@ export const BUILTIN_SKILLS = [
       '重新梳理生成新版本，不覆盖历史版本；确认时仍为「待核实」的条目不得进入正式基线。',
     ].join('\n'),
   },
+  {
+    slug: 'pmdesk-wiki',
+    name: 'Wiki 编译',
+    description: '把源文档编译成带逐条引用的 Wiki 页面草稿：12 类页面类型、引用与来源哈希校验，草稿落盘后由人工发布，发布前不进入检索与问答。',
+    stages: [],
+    content: [
+      '先读编译任务（pmdesk_kb op=jobs）与源文档（op=sources），只编译任务范围内的源。',
+      '页面类型从封闭清单选（overview/module/feature/process/rule/integration/term/role/design-spec/faq/decision/unverified）。',
+      '每条页面至少一条来源引用（citations[].source 为源文档 relPath 或 page:<页面id>），正文结论必须能在引用中找到。',
+      '草稿用 publish_wiki_pages 提案落盘（jobId 关联编译任务），人工确认后才发布；不要声称已发布。',
+      '引用源哈希与现状不一致的页面先标 stale，用 request_wiki_compile 发起增量重编译。',
+    ].join('\n'),
+  },
 ]
 
 export function ensureBuiltinSkills() {

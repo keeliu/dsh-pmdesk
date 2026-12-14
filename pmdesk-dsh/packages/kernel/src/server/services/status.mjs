@@ -1,6 +1,7 @@
 import { get, run, now, parseJson, logEvent } from '../db.mjs'
 import { canTransition, STATUS_INDEX, TRANSITIONS } from '../core.mjs'
 import { autoBackfill, applyRollback, normalizeMilestones, milestoneOrderIssues, milestoneGate } from './milestones.mjs'
+import { tryGenerateLaunchWriteback } from './memory-writeback.mjs'
 
 export const RESERVED_TARGETS = ['待需求分析', '已丢弃', '需求调研中', '恢复']
 
@@ -33,9 +34,13 @@ export function gateIssues(req, to) {
   const issues = []
   if (to === '需求评审中') {
     const p = get("SELECT * FROM prototypes WHERE requirement_id = ? AND status = 'confirmed' ORDER BY version DESC LIMIT 1", req.id)
-    const s = get("SELECT * FROM specs WHERE requirement_id = ? AND status = 'published' ORDER BY version DESC LIMIT 1", req.id)
     if (!p) issues.push('原型未确认，无法进入需求评审')
-    if (!s) issues.push('说明书未发布，无法进入需求评审')
+    if (!req.iteration_id) {
+      issues.push('需求未排入迭代，无法进入需求评审')
+    } else {
+      const spec = get('SELECT id FROM iteration_specs WHERE iteration_id = ? LIMIT 1', req.iteration_id)
+      if (!spec) issues.push('迭代说明书未生成，无法进入需求评审')
+    }
   }
   if (to === '待开发') {
     const open = get("SELECT COUNT(*) AS c FROM suggestions WHERE requirement_id = ? AND status IN ('待处理','处理中','不采纳待确认')", req.id)
@@ -132,6 +137,11 @@ export function transitionRequirement({
     },
     actorId, effectiveAt: at.effectiveAt, batchId
   })
+  if (to === '全国推广中') {
+    // launch write-back runs after any wrapping transaction commits; a failed
+    // proposal must never block the release itself
+    queueMicrotask(() => { tryGenerateLaunchWriteback(req.id, actorId || null) })
+  }
   return {
     ok: true, from: req.status, to, effectiveAt: at.effectiveAt, backfilled: at.backfilled,
     before, after: { status: to, milestones },

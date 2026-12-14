@@ -8,9 +8,10 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { all, get, now, run, uid } from '../db.mjs'
+import { all, get, now, run, uid, logEvent } from '../db.mjs'
 import { renderPrototypePage } from './prototype-html.mjs'
 import { projectWorkspaceRoot } from './workspace.mjs'
+import { registerKnowledgeSource } from './knowledge-base.mjs'
 
 /** The workspace root this project's Sessions run in; outputs/ lives under it. */
 export function projectWorkspace(projectId) {
@@ -71,12 +72,29 @@ export function writeOutput({ projectId, requirementId, kind, refId, version, la
       content_hash = ?, generated_from = ?, function_id = COALESCE(?, function_id) WHERE id = ?`,
     at, absPath, label || '', version == null ? null : Number(version), requirementId || null,
     hash, generatedFrom || null, functionId || null, existing.id)
+    registerOutputSource(projectId, relPath, hash)
     return { id: existing.id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version), sessionId: sessionIdOfRequirement(requirementId) }
   }
   const id = uid('OUT-')
   run('INSERT INTO output_files (id, project_id, requirement_id, kind, ref_id, version, label, rel_path, abs_path, session_id, created_at, updated_at, content_hash, generated_from, function_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     id, projectId, requirementId || null, kind, String(refId), version == null ? null : Number(version), label || '', relPath, absPath, sessionIdOfRequirement(requirementId), at, at, hash, generatedFrom || null, functionId || null)
+  registerOutputSource(projectId, relPath, hash)
   return { id, kind, label: label || '', relPath, absPath, sessionId: sessionIdOfRequirement(requirementId), version: version == null ? null : Number(version) }
+}
+
+/** Best-effort knowledge registration; a failure never breaks artifact writes. */
+function registerOutputSource(projectId, relPath, hash) {
+  try {
+    registerKnowledgeSource(projectId, {
+      origin: 'output',
+      relPath,
+      title: String(relPath).split('/').pop() || '',
+      ext: path.extname(relPath).toLowerCase(),
+      contentHash: hash,
+    })
+  } catch (error) {
+    logEvent({ projectId, requirementId: null, type: 'knowledge-register-failed', message: `产物登记失败：${error.message}` })
+  }
 }
 
 function sessionIdOfRequirement(requirementId) {

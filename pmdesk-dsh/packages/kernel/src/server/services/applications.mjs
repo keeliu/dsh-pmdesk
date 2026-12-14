@@ -9,6 +9,8 @@ import path from 'node:path'
 import { all, get, nextCounter, now, run, uid } from '../db.mjs'
 import { recordAudit } from '../core.mjs'
 import { workspaceOf } from './project-docs.mjs'
+import { rebuildFeaturesForBaseline } from './feature-index.mjs'
+import { registerKnowledgeSource } from './knowledge-base.mjs'
 
 export const APPLICATIONS_DIR = '应用管理'
 export const APPLICATION_SOURCE_KINDS = ['document', 'feature-list', 'manual', 'source-code', 'screenshot', 'link']
@@ -140,8 +142,9 @@ export function createApplication(projectId, input = {}, actor) {
   const root = applicationRoot(projectId, code)
   const relative = path.relative(workspaceOf(projectId), root)
   if (relative.startsWith('..') || path.isAbsolute(relative)) fail(400, '应用目录越界', 'APPLICATION_PATH_UNSAFE')
-  fs.mkdirSync(path.join(root, '产品基线'), { recursive: true })
-  fs.mkdirSync(path.join(root, '设计规范'), { recursive: true })
+  for (const dir of ['产品基线', '设计规范', '功能清单', '操作手册', '需求规格说明书']) {
+    fs.mkdirSync(path.join(root, dir), { recursive: true })
+  }
   const id = uid('APPX-')
   const at = now()
   run(
@@ -222,6 +225,24 @@ export function registerSource(applicationId, input = {}, actor) {
      VALUES (?,?,?,?,?,?,?,?,?,?)`,
     id, applicationId, kind, location, title, clean(input.license, 200), 'draft', clean(input.note, 500), actor?.id || null, now(),
   )
+  if (kind === 'screenshot' && location) {
+    const workspace = workspaceOf(row.project_id)
+    const absolute = path.resolve(workspace, location)
+    const relative = path.relative(workspace, absolute)
+    if (!relative.startsWith('..') && !path.isAbsolute(relative) && fs.existsSync(absolute)) {
+      try {
+        registerKnowledgeSource(row.project_id, {
+          origin: 'screenshot',
+          applicationId: applicationId,
+          relPath: relative.split(path.sep).join('/'),
+          title,
+          ext: path.extname(location).toLowerCase(),
+        })
+      } catch {
+        // rescan will pick the file up later if registration fails here
+      }
+    }
+  }
   if (actor) recordAudit({ projectId: row.project_id, user: actor }, 'application.source.add', 'application', applicationId, null, { kind, title })
   return sourceView(get('SELECT * FROM application_sources WHERE id = ?', id))
 }
@@ -268,6 +289,8 @@ export function confirmBaseline(applicationId, baselineId, actor) {
     "UPDATE application_baselines SET status = 'confirmed', confirmed_by = ?, confirmed_at = ? WHERE id = ?",
     actor?.id || null, now(), baselineId,
   )
+  // a confirmed baseline is the source of truth for the feature index
+  rebuildFeaturesForBaseline(row.project_id, applicationId, baseline)
   if (actor) recordAudit({ projectId: row.project_id, user: actor }, 'application.baseline.confirm', 'application', applicationId, null, { version: baseline.version })
   return applicationDetail(applicationId)
 }

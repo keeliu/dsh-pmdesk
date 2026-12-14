@@ -16,6 +16,7 @@ description: "需求结构化分析：按业务建模、领域建模与数据流
 - `pmdesk_query kind=applications`：项目应用清单（名称、类型、状态）与项目系统范围。
 - `pmdesk_query kind=knowledge`：产品基线、相邻需求文档，用于引用现状而不是猜测。
 - `pmdesk_query kind=memory`：项目画像、产品基线、设计规范的当前索引与正文，先读再分析。
+- `pmdesk_kb`：知识库检索。分析前先用 `op=search`（主题/应用/页面类型）或 `op=pages` 查已发布 Wiki 页面与源文档，必要时 `op=ask` 直接查结论、`op=ontology` 查实体/关系词表与能力问题清单。
 
 ## 输出结构
 
@@ -73,6 +74,7 @@ description: "需求结构化分析：按业务建模、领域建模与数据流
 8. 每条功能补齐 `fields`（页面或表单涉及的字段）、`states`（至少默认与一个异常/成功态）与 `interactions`（关键操作后的系统响应）。原型与说明书直接消费这三项，缺失会在下游显示「分析未提供」并阻断说明书发布。
 9. `diagramPlan` 至少给出本需求需要的图（业务、功能、数据、架构、时序中实际需要的类型），`refs` 必须能在本版本分析中解析；流程图按此计划逐张生成。
 10. 分析 JSON 记录 `memoryRefs`：实际读取并采用的项目记忆，形如 `[{"kind":"profile","version":3},{"kind":"baseline","version":2}]`；未读取的记忆不要写。
+11. 先检索知识库再分析：用 `pmdesk_kb` 检索与需求主题相关的已发布页面与源文档，命中的结论纳入 `description` 与相关条目并标注来源（页面标题或文档 relPath）；分析结论与已发布页面冲突时以页面为准，并提示用户可发起 `request_wiki_compile` 更新页面或 `archive_wiki_page` 归档过期页面，不静默覆盖；知识库未覆盖的主题如实说明并建议补充资料。
 
 ## DSH 运行适配
 

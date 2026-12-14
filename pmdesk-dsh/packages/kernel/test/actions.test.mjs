@@ -213,6 +213,48 @@ test('prototype design spec is required once an app has one and its tokens reach
   assert.match(page.body, /--page-radius:10px/)
 })
 
+test('prototype pages sanitize skill-authored html and reject invalid documents outright', async () => {
+  const req = readyRequirement('需求分析中')
+  store.run(
+    'INSERT INTO requirement_versions (id, requirement_id, version, analysis_json, note, created_by, created_at) VALUES (?,?,?,?,?,?,?)',
+    'AV-H', req.id, 1, JSON.stringify(specAnalysis), '', pm.id, store.now(),
+  )
+
+  const authored = '<html><head><style>body { color: #111 }</style></head><body><div class="page">'
+    + '<img src="https://evil.example/a.png" onerror="alert(1)">'
+    + '<script src="https://evil.example/x.js"></script>'
+    + '<script>document.body.dataset.ready = "1"</script>'
+    + '<button onclick="alert(1)">导入</button>'
+    + '</div></body></html>'
+  const applied = apply(propose(req.id, 'generate_prototype', {
+    pages: [{ name: '导入页', module: '客户管理', functions: ['导入客户资料'], html: authored }],
+  }))
+  assert.equal(applied.result.version, 1)
+  const row = store.get('SELECT * FROM prototypes WHERE requirement_id = ? AND version = 1', req.id)
+  const stored = JSON.parse(row.pages_json)[0]
+  assert.doesNotMatch(stored.html, /<script[^>]+src=/i)
+  assert.doesNotMatch(stored.html, /onerror=/)
+  assert.doesNotMatch(stored.html, /onclick=/)
+  assert.doesNotMatch(stored.html, /https?:\/\//)
+  assert.match(stored.html, /document\.body\.dataset\.ready/)
+  assert.match(stored.html, /<style>/)
+
+  const noDocument = propose(req.id, 'generate_prototype', {
+    pages: [{ name: '残缺页', module: '客户管理', functions: ['导入客户资料'], html: '<p>只有一段文字</p>' }],
+  })
+  assert.throws(() => apply(noDocument), { code: 'PROTOTYPE_HTML_INVALID' })
+
+  const oversized = propose(req.id, 'generate_prototype', {
+    pages: [{
+      name: '超大页', module: '客户管理', functions: ['导入客户资料'],
+      html: '<html><body><div>' + 'a'.repeat(220 * 1024) + '</div></body></html>',
+    }],
+  })
+  assert.throws(() => apply(oversized), { code: 'PROTOTYPE_HTML_INVALID' })
+
+  assert.equal(store.get('SELECT COUNT(*) AS c FROM prototypes WHERE requirement_id = ?', req.id).c, 1)
+})
+
 test('publishing and starting a review enforces reviewers and spec state', () => {
   const req = readyRequirement('需求分析中')
   store.run(
@@ -225,6 +267,12 @@ test('publishing and starting a review enforces reviewers and spec state', () =>
   apply(propose(req.id, 'confirm_prototype', {}))
   apply(propose(req.id, 'generate_spec', {}))
   apply(propose(req.id, 'publish_spec', {}))
+
+  store.run('UPDATE requirements SET iteration_id = ? WHERE id = ?', 'IT-ACT-R', req.id)
+  store.run(
+    'INSERT INTO iteration_specs (id, project_id, iteration_id, version, mode, status, requirement_count, stale, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+    'ISP-ACT-R', project.id, 'IT-ACT-R', 1, 'draft', 'draft', 1, 0, store.now(),
+  )
 
   assert.throws(() => apply(propose(req.id, 'start_review', { reviewers: ['a'] })), /至少需要两名评审人/)
   const started = apply(propose(req.id, 'start_review', { reviewers: ['评审甲', '评审乙'] }))

@@ -25,6 +25,7 @@ import { confirmRequirement } from './confirm-core.mjs'
 import { transitionRequirement } from './status.mjs'
 import { syncRequirementOutputs } from './outputs.mjs'
 import { warmThumbnail } from './thumbnails.mjs'
+import { createWikiJob, publishWikiPage, archiveWikiPage, getWikiPage } from './knowledge-base.mjs'
 
 export { ACTION_NAMES } from './actions-list.mjs'
 import { ACTION_NAMES } from './actions-list.mjs'
@@ -342,6 +343,46 @@ registerAction('link_related', ({ payload, req, project }) => {
     linked.push({ id: target.id, code: target.code || '', created: true })
   }
   return { linked }
+})
+
+// --- wiki -------------------------------------------------------------------
+
+/** Wiki proposals are project-scoped: they always carry payload.projectId. */
+function wikiProject(payload) {
+  const projectId = String(payload && payload.projectId || '').trim()
+  if (!projectId) throw new ProposalError('需要项目范围（payload.projectId）', { code: 'KB_PROJECT_REQUIRED' })
+  const project = getProject(projectId)
+  if (!project) throw new ProposalError('项目不存在', { statusCode: 404, code: 'KB_PROJECT_NOT_FOUND' })
+  return project
+}
+
+registerAction('request_wiki_compile', ({ payload, project, user, role }) => {
+  requireAction(role, 'project.edit')
+  const target = project || wikiProject(payload)
+  const job = createWikiJob(target.id, {
+    trigger: 'manual',
+    sourceIds: Array.isArray(payload.sourceIds) ? payload.sourceIds : [],
+    pageIds: Array.isArray(payload.pageIds) ? payload.pageIds : [],
+    applicationId: payload.applicationId || null,
+  }, user)
+  return { job }
+})
+
+registerAction('publish_wiki_pages', ({ payload, project, user, role }) => {
+  requireAction(role, 'project.edit')
+  const target = project || wikiProject(payload)
+  const pageIds = Array.isArray(payload.pageIds) ? payload.pageIds.map(String).filter(Boolean).slice(0, 50) : []
+  if (!pageIds.length) throw new ProposalError('至少指定一个页面', { code: 'KB_PUBLISH_EMPTY' })
+  const pages = pageIds.map((pageId) => getWikiPage(target.id, publishWikiPage(target.id, pageId, user).id))
+  return { pages }
+})
+
+registerAction('archive_wiki_page', ({ payload, project, user, role }) => {
+  requireAction(role, 'project.edit')
+  const target = project || wikiProject(payload)
+  const pageId = String(payload.pageId || '').trim()
+  if (!pageId) throw new ProposalError('缺少页面 id', { code: 'KB_ARCHIVE_EMPTY' })
+  return { page: archiveWikiPage(target.id, pageId, user) }
 })
 
 // --- lifecycle --------------------------------------------------------------

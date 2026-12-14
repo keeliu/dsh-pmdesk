@@ -10,7 +10,8 @@ import { createHash } from 'node:crypto'
 import { all, get, now, run, uid, logEvent } from '../db.mjs'
 import { recordAudit, requireAction } from '../core.mjs'
 import { listUploadedDocs, saveProjectDoc } from './project-docs.mjs'
-import { writeBaseline } from './knowledge.mjs'
+import { canExtractText, writeBaseline } from './knowledge.mjs'
+import { registerKnowledgeSource } from './knowledge-base.mjs'
 import { projectWorkspaceRoot } from './workspace.mjs'
 import { MEMORY_SKILLS } from './actions-list.mjs'
 
@@ -71,7 +72,7 @@ function rowView(row) {
   return {
     id: row.id,
     kind: row.kind,
-    label: (MEMORY_KINDS[row.kind] || {}).label || row.kind,
+    label: (MEMORY_KINDS[row.kind] || (row.kind === 'facts' ? { label: '事实文档' } : {}) || {}).label || row.kind,
     title: row.title,
     relPath: row.rel_path,
     status: row.status,
@@ -173,6 +174,7 @@ export function listMemory(projectId, { refresh = true, applicationId } = {}) {
       summary: row ? row.summary || '' : '',
       confirmedAt: row ? row.confirmed_at : null,
       updatedAt: row ? row.updated_at : null,
+      materials: materialsFor(projectId, kind, app ? app.id : null).length,
       history,
     }
   })
@@ -191,9 +193,9 @@ function readContent(root, relPath, limit) {
  * document of the same kind and says so via `resolvedFrom` / `fallback`.
  */
 export function readMemory(projectId, kind, { withContent = true, limit = CONTENT_LIMIT, applicationId } = {}) {
-  if (!MEMORY_KINDS[kind]) fail(400, `未知记忆类型：${kind}`, 'MEMORY_KIND_INVALID', { kinds: Object.keys(MEMORY_KINDS) })
+  if (!MEMORY_KINDS[kind] && kind !== 'facts') fail(400, `未知记忆类型：${kind}`, 'MEMORY_KIND_INVALID', { kinds: Object.keys(MEMORY_KINDS) })
   const app = applicationOf(projectId, applicationId)
-  if (app && !APPLICATION_MEMORY_KINDS.includes(kind)) {
+  if (app && !APPLICATION_MEMORY_KINDS.includes(kind) && kind !== 'facts') {
     fail(400, `应用级记忆只支持产品基线与设计规范：${kind}`, 'MEMORY_KIND_NOT_APPLICATION', { kinds: APPLICATION_MEMORY_KINDS })
   }
   const own = memoryRow(projectId, kind, app ? app.id : null)
@@ -367,6 +369,19 @@ export function writeMemoryDoc(projectId, payload = {}, actor) {
     payload: { kind, applicationId: app ? app.id : null, relPath: written.relPath, version, bytes: body.length, basis },
     actorId: actor && actor.id ? actor.id : null,
   })
+  try {
+    registerKnowledgeSource(projectId, {
+      origin: 'memory',
+      applicationId: app ? app.id : null,
+      relPath: written.relPath,
+      title: name.replace(/\.[^.]+$/, ''),
+      ext: path.extname(written.relPath).toLowerCase(),
+      bytes: body.length,
+      contentHash: hash,
+    })
+  } catch (error) {
+    logEvent({ projectId, requirementId: null, type: 'knowledge-register-failed', message: `记忆文档登记失败：${error.message}` })
+  }
   recordAudit({ projectId, user: actor }, 'memory.confirm', 'document', written.relPath, null,
     { kind, applicationId: app ? app.id : null, version, bytes: body.length })
   return {
@@ -381,20 +396,47 @@ export function writeMemoryDoc(projectId, payload = {}, actor) {
   }
 }
 
+function materialsFor(projectId, kind, applicationId) {
+  const sections = UPLOAD_SECTIONS[kind] || []
+  return listUploadedDocs(projectId)
+    .filter((doc) => sections.includes(doc.section))
+    .filter((doc) => (applicationId ? doc.applicationId === applicationId : true))
+    .map((doc) => ({
+      name: doc.name,
+      relPath: doc.relPath,
+      section: doc.section,
+      sectionLabel: doc.sectionLabel,
+      readable: canExtractText(doc.ext),
+    }))
+}
+
 export function memoryRefreshPrompt(projectId, { applicationId } = {}) {
   const app = applicationOf(projectId, applicationId)
   const docs = listMemory(projectId, { applicationId: app ? app.id : null })
   const stale = docs.filter((doc) => doc.status === 'stale' || doc.status === 'missing')
-  const goal = stale.map((doc) => `${doc.label}（${doc.skill}）`).join('、') || (app ? '产品基线与设计规范' : '全部三类')
+  const kinds = stale.length ? stale : docs
+  const kindLines = kinds.map((doc) => {
+    const materials = materialsFor(projectId, doc.kind, app ? app.id : null)
+    const materialText = materials.length
+      ? materials.map((item) => `「${item.name}」（${item.sectionLabel}${item.readable ? '，可读正文' : '，截图或不可提取，仅能引用文件名作出处'}）`).join('、')
+      : '无上传材料，按既有记忆与需求资料整理，无法核实的条目写「待核实」'
+    return `- ${doc.label}（技能 ${doc.skill}）：可用材料 ${materialText}`
+  }).join('\n')
   const scopeHint = app
-    ? `范围是应用「${app.name}」（applicationId=${app.id}）；该应用没有自己的文档时先用 pmdesk_query kind=memory 读取项目级兜底稿再改写。`
+    ? `范围是应用「${app.name}」（applicationId=${app.id}）；该应用没有自己的文档时，先用 pmdesk_query kind=memory 带 applicationId 读取项目级兜底稿再改写。`
     : '范围是项目级；应用级文档请带上 applicationId 单独整理。'
   return {
     applicationId: app ? app.id : null,
     stale: stale.map((doc) => doc.kind),
-    prompt: `请整理项目记忆：${goal}。${scopeHint}先用 pmdesk_query kind=memory 读取现有记忆与依据（知识库材料、已上线需求、应用与画像），`
-      + '按对应技能生成 markdown 正文，再以 generate_memory_doc 提案提交'
-      + (app ? `（kind=baseline|design-spec，applicationId=${app.id}，附 basis 依据清单）` : '（kind=profile|baseline|design-spec，附 basis 依据清单）')
-      + '；提案由我在工作台确认后才写入文件，不要直接改工作区文件。',
+    prompt: `请整理项目记忆。${scopeHint}本次需要整理的类型：\n${kindLines}\n`
+      + '步骤要求：\n'
+      + '1. 先用 pmdesk_query kind=knowledge 读取知识库材料（上传文档已附提取正文，带 readable/extractError 标注）；\n'
+      + '2. 某份文档正文被截断时，用 pmdesk_read_doc 按 relPath 逐份深读；\n'
+      + '3. 再用 pmdesk_query kind=memory 读取现有记忆与 stale 状态（产品级传 applicationId）；\n'
+      + '4. 按对应技能生成 markdown 正文，为本轮列出的每一类各提交一份 generate_memory_doc 提案'
+      + (app ? '（kind=baseline|design-spec，applicationId，附 basis 依据清单）' : '（kind=profile|baseline|design-spec，附 basis 依据清单）')
+      + '，全部类型提交完毕后才结束本轮，不要只做第一类；\n'
+      + '5. 截图/PDF 无法读取正文时，以其文件名作出处（如「截图：登录页.png 左上角」），无法核实的条目写「待核实」；\n'
+      + '提案由我在工作台确认后才写入文件，不要直接改工作区文件。',
   }
 }

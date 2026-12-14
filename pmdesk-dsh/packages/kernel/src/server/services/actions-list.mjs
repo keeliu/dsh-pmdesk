@@ -29,6 +29,9 @@ export const ACTION_NAMES = [
   'export_deliverable',
   'publish_baseline',
   'generate_memory_doc',
+  'publish_wiki_pages',
+  'request_wiki_compile',
+  'archive_wiki_page',
 ]
 
 /** Project memory kinds and the skill whose evidence unlocks them. */

@@ -316,10 +316,13 @@ export function createProposal({ requirementId = null, action, payload, summary 
   const stored = payload && typeof payload === 'object' ? { ...payload } : {}
   const baseTable = requirementId ? PROPOSAL_BASE_TABLES[action] : null
   if (baseTable) stored.baseVersion = latestVersionOf(requirementId, baseTable)
+  const projectId = requirementId
+    ? getRequirement(requirementId).project_id
+    : (stored.projectId ? String(stored.projectId) : null)
   const id = uid('PROP-')
   run(
-    `INSERT INTO proposals (id, requirement_id, action, payload_json, diff_json, status, created_by, created_at, session_id, call_id, source)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO proposals (id, requirement_id, action, payload_json, diff_json, status, created_by, created_at, session_id, call_id, source, project_id)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
     id,
     requirementId,
     action,
@@ -331,6 +334,7 @@ export function createProposal({ requirementId = null, action, payload, summary 
     sessionId,
     callId,
     source,
+    projectId,
   )
   return getProposal(id)
 }

@@ -100,7 +100,7 @@ test('host ctx gets the routes but no tools, prompt or skills', async () => {
   assert.ok(hostCtx.listeners.some((item) => item.event === 'agent/created'))
 })
 
-test('setup contributes five tools, the prompt and the skill pack to the agent only', async () => {
+test('setup contributes seven tools, the prompt and the skill pack to the agent only', async () => {
   const hostCtx = makeHostCtx()
   agent.apply(hostCtx)
   const created = await api.handleApi({ method: 'GET', pathname: '/health' })
@@ -116,7 +116,7 @@ test('setup contributes five tools, the prompt and the skill pack to the agent o
   setup(agentCtx, fakeAgent)
 
   assert.deepEqual(agentCtx.toolList.map((tool) => tool.name).sort(), [
-    'pmdesk_confirm_action', 'pmdesk_intake', 'pmdesk_propose_action', 'pmdesk_query', 'pmdesk_skill',
+    'pmdesk_confirm_action', 'pmdesk_intake', 'pmdesk_kb', 'pmdesk_propose_action', 'pmdesk_query', 'pmdesk_read_doc', 'pmdesk_skill',
   ])
   assert.equal(agentCtx.prompts.length, 1)
   assert.equal(agentCtx.prompts[0].name, 'pmdesk:workbench')
@@ -125,7 +125,7 @@ test('setup contributes five tools, the prompt and the skill pack to the agent o
   assert.equal(agentCtx.skillList[0].metadata.pack, `${SKILL_PACK.name}@${SKILL_PACK.version}`)
 
   setup(agentCtx, fakeAgent)
-  assert.equal(agentCtx.toolList.length, 5, 'same agent is not composed twice')
+  assert.equal(agentCtx.toolList.length, 7, 'same agent is not composed twice')
   assert.equal(agentCtx.skillList.length, SKILLS.length)
 })
 
@@ -202,7 +202,7 @@ test('agent/created composes only for a session bound to a requirement', async (
 
   const bound = makeAgentCtx()
   await listener.handler({ agent: { id: 'pmdesk-resume-1', ctx: bound } })
-  assert.equal(bound.toolList.length, 5)
+  assert.equal(bound.toolList.length, 7)
   assert.equal(bound.skillList.length, SKILLS.length)
 })
 

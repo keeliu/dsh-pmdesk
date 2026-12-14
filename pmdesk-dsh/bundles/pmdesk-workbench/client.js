@@ -16,6 +16,8 @@ window.__ModuleLoader__.load({
 
     const API = '/pmdesk/api'
     const PANEL_ID = 'pmdesk'
+    /** 工作台依赖的最小内核接口契约版本；低于它时全屏提示升级。 */
+    const MIN_API_VERSION = 12
 
     /** Set by apply(ctx); used to open the requirement conversation. */
     let host = null
@@ -772,7 +774,10 @@ window.__ModuleLoader__.load({
             if (alive) setState({ loading: false, data, error: null })
           })
           .catch((error) => {
-            if (alive) setState({ loading: false, data: null, error: error.message })
+            const message = error.status === 404
+              ? error.message + '（接口不存在：若本机插件版本较旧，请按「设置 → 关于 → 版本与更新」的升级指引把内核、Agent、工作台三个包升级到同一版本）'
+              : error.message
+            if (alive) setState({ loading: false, data: null, error: message })
           })
         return () => {
           alive = false
@@ -903,6 +908,12 @@ window.__ModuleLoader__.load({
       const date = new Date(value)
       if (Number.isNaN(date.getTime())) return String(value)
       return date.toLocaleString('zh-CN', { hour12: false })
+    }
+
+    /** ISO 时间截到分钟：YYYY-MM-DD HH:mm。 */
+    function fmtShort(value) {
+      const text = String(value || '')
+      return text.length >= 16 ? text.slice(0, 16).replace('T', ' ') : fmt(value)
     }
 
     function Notice({ text, tone, onClose }) {
@@ -1439,69 +1450,1346 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    function KnowledgePanel({ projectId }) {
-      const data = useApi(projectId ? '/projects/' + projectId + '/knowledge' : '')
-      const files = useApi(projectId ? '/projects/' + projectId + '/outputs' : '')
+    /* ---- knowledge base: six views -------------------------------------- */
+
+    const KB_ORIGINS = [
+      { value: 'upload', label: '上传资料' },
+      { value: 'output', label: '过程产物' },
+      { value: 'memory', label: '记忆文档' },
+      { value: 'link', label: '登记链接' },
+      { value: 'screenshot', label: '截图' },
+    ]
+    const KB_PAGE_TYPES = [
+      { value: 'overview', label: '产品总览' },
+      { value: 'module', label: '模块' },
+      { value: 'feature', label: '功能' },
+      { value: 'process', label: '业务流程' },
+      { value: 'rule', label: '规则' },
+      { value: 'integration', label: '集成' },
+      { value: 'term', label: '术语' },
+      { value: 'role', label: '角色权限' },
+      { value: 'design-spec', label: '设计规范摘要' },
+      { value: 'faq', label: 'FAQ' },
+      { value: 'decision', label: '决策记录' },
+      { value: 'unverified', label: '待核实清单' },
+    ]
+    const KB_PAGE_STATUSES = [
+      { value: 'draft', label: '草稿' },
+      { value: 'published', label: '已发布' },
+      { value: 'stale', label: '待更新' },
+      { value: 'archived', label: '已归档' },
+    ]
+    const KB_JOB_STATUSES = [
+      { value: 'queued', label: '排队' },
+      { value: 'running', label: '运行' },
+      { value: 'review', label: '草稿' },
+      { value: 'published', label: '已发布' },
+      { value: 'failed', label: '失败' },
+    ]
+    const KB_JOB_TRIGGERS = { manual: '手动', 'source-change': '源变更', daily: '每日检查', gap: '缺口' }
+    const KB_SOURCE_STATUSES = [
+      { value: 'indexed', label: '已索引' },
+      { value: 'pending', label: '待索引' },
+      { value: 'failed', label: '失败' },
+      { value: 'unsupported', label: '不支持' },
+    ]
+
+    function kbLabel(list, value) {
+      const item = list.find((entry) => entry.value === value)
+      return item ? item.label : String(value || '')
+    }
+
+    function kbStatusTone(status) {
+      if (status === 'published' || status === 'indexed') return C.ok
+      if (status === 'failed') return C.err
+      if (status === 'running') return C.brand
+      if (status === 'draft' || status === 'stale' || status === 'pending' || status === 'queued' || status === 'review') return C.warn
+      return C.idle
+    }
+
+    function kbSelect(value, onChange, options, placeholder) {
+      return h('select', {
+        value,
+        onChange: (event) => onChange(event.target.value),
+        style: { fontSize: 12, padding: 4, borderRadius: 6, border: '1px solid ' + C.border2, background: C.bg, color: C.text },
+      }, [h('option', { key: '', value: '' }, placeholder)].concat(options.map((item) => h('option', { key: item.value, value: item.value }, item.label))))
+    }
+
+    function openSourceFile(projectId, relPath) {
+      openPreview('/previews/doc?projectId=' + encodeURIComponent(projectId) + '&path=' + encodeURIComponent(relPath || ''))
+    }
+
+    function WikiPageModal({ projectId, pageId, tick, onClose, onChanged }) {
+      const data = useApi(projectId ? '/projects/' + projectId + '/wiki/pages/' + pageId + '?_=' + tick : '')
+      const projects = useApi('/projects')
+      const [busy, setBusy] = useState('')
       const [error, setError] = useState('')
-      const [iterFilter, setIterFilter] = useState('')
-      if (data.error) return h(Notice, { text: data.error, tone: 'error' })
-      if (!data.data) return h('div', { style: { color: C.sub } }, '加载中…')
-      const view = data.data
-      const outputs = (files.data && files.data.outputs) || []
-      const iterationOptions = []
-      const seenIterations = new Set()
-      for (const item of outputs) {
-        if (!item.iterationId || seenIterations.has(item.iterationId)) continue
-        seenIterations.add(item.iterationId)
-        iterationOptions.push({ id: item.iterationId, name: item.iterationName || item.iterationId })
-      }
-      const shownOutputs = iterFilter ? outputs.filter((item) => item.iterationId === iterFilter) : outputs
-      function open(kind, payload) {
+      const [diff, setDiff] = useState(null)
+      const [diffFrom, setDiffFrom] = useState('')
+      const [diffTo, setDiffTo] = useState('')
+      const [share, setShare] = useState(false)
+      const [shareTarget, setShareTarget] = useState('')
+      const [shareScope, setShareScope] = useState('')
+      const [shareNote, setShareNote] = useState('')
+      async function run(label, task) {
+        setBusy(label)
         setError('')
         try {
-          openArtifactInBrowser('', kind, payload)
+          await task()
+          onChanged()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      if (data.error) return h(Modal, { title: 'Wiki 页面', onClose }, h(Notice, { text: data.error, tone: 'error' }))
+      if (!data.data) return h(Modal, { title: 'Wiki 页面', onClose }, h(Spinner))
+      const page = data.data.page || {}
+      const shared = Boolean(page.shared)
+      const canManage = !shared && (actRole === 'pm' || actRole === 'admin')
+      const canPublish = canManage && (page.status === 'draft' || page.status === 'stale')
+      const canArchive = canManage && page.status !== 'archived'
+      const versions = []
+      const seenVersions = new Set()
+      if (page.version) {
+        seenVersions.add(page.version)
+        versions.push({ version: page.version, status: page.status, label: 'V' + page.version + '（当前）' })
+      }
+      for (const entry of page.history || []) {
+        if (seenVersions.has(entry.version)) continue
+        seenVersions.add(entry.version)
+        versions.push({ version: entry.version, status: entry.status, label: 'V' + entry.version })
+      }
+      const citations = Array.isArray(page.citations) ? page.citations : []
+      const backlinks = Array.isArray(page.backlinks) ? page.backlinks : []
+      const input = { fontSize: 12, padding: 5, borderRadius: 6, border: '1px solid ' + C.border2, background: C.bg, color: C.text }
+      const citationRow = (citation, index) => {
+        const ref = String((citation && (citation.source || citation.sourceRef)) || '')
+        const pageRef = ref.startsWith('page:') ? ref.slice(5) : ''
+        return h('div', { key: index, style: { fontSize: 12, padding: '6px 0', borderTop: '1px solid ' + C.border } }, [
+          h('div', { key: 'h', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
+            h('strong', { key: 'n', style: { fontSize: 12 } }, String(index + 1) + '.'),
+            pageRef
+              ? h('span', { key: 'p', style: { color: C.brand } }, '引用页面 ' + pageRef)
+              : h('span', { key: 's', style: { color: C.sub } }, String(ref || citation.title || '')),
+            citation.type === 'chunk' && citation.heading ? h(Chip, { key: 'g', tone: C.idle }, citation.heading) : null,
+            pageRef ? null : h(Btn, {
+              key: 'o', small: true,
+              onClick: () => openSourceFile(projectId, ref),
+            }, '原文'),
+          ]),
+          citation.quote ? h('div', { key: 'q', style: { color: C.sub, marginTop: 2 } }, '「' + citation.quote + '」') : null,
+        ])
+      }
+      const footer = h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } }, [
+        canPublish ? h(Btn, {
+          key: 'pub', tone: 'primary', busy: busy === 'publish',
+          onClick: () => run('publish', () => api('/projects/' + projectId + '/wiki/pages/' + pageId + '/publish', { method: 'POST', body: {} })),
+        }, '发布') : null,
+        canArchive ? h(Btn, {
+          key: 'arc', danger: true, busy: busy === 'archive',
+          onClick: () => run('archive', () => api('/projects/' + projectId + '/wiki/pages/' + pageId + '/archive', { method: 'POST', body: {} })),
+        }, '归档') : null,
+        page.status === 'published' && !shared && actRole === 'admin'
+          ? h(Btn, { key: 'sh', onClick: () => { setShare(true); setShareNote('') } }, '跨项目发布')
+          : null,
+        h(Btn, { key: 'x', onClick: onClose }, '关闭'),
+      ])
+      return h(Modal, { title: 'Wiki 页面', onClose, footer, wide: true }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error' }) : null,
+        h('div', { key: 'head', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 } }, [
+          h('strong', { key: 't', style: { fontSize: 15 } }, page.title || '（无标题）'),
+          h(Chip, { key: 's', tone: kbStatusTone(page.status) }, page.statusLabel || kbLabel(KB_PAGE_STATUSES, page.status)),
+          h(Chip, { key: 'y', tone: C.idle }, page.pageTypeLabel || kbLabel(KB_PAGE_TYPES, page.pageType)),
+          page.module ? h(Chip, { key: 'm', tone: C.violet }, page.module) : null,
+          page.applicationName ? h(Chip, { key: 'a', tone: C.brand }, page.applicationName) : null,
+          h(Chip, { key: 'v', tone: C.idle }, 'V' + page.version),
+          shared ? h(Chip, { key: 'sh', tone: C.violet }, '跨项目') : null,
+        ]),
+        page.summary ? h('div', { key: 'sum', style: { fontSize: 12, color: C.sub, marginBottom: 8 } }, page.summary) : null,
+        h('div', { key: 'body', style: { marginBottom: 10 } }, renderDocument(page.contentMd || '（无正文）')),
+        citations.length ? h(Section, { key: 'cit', title: '引用（' + citations.length + '）' }, citations.map(citationRow)) : null,
+        backlinks.length ? h(Section, { key: 'back', title: '反向链接' }, backlinks.map((entry) =>
+          h('div', { key: entry.pageId, style: { fontSize: 12, padding: '3px 0' } }, [
+            h('code', { key: 'c', style: { color: C.sub } }, entry.pageId),
+            h('span', { key: 't', style: { marginLeft: 8 } }, entry.title),
+            h(Chip, { key: 's', tone: kbStatusTone(entry.status), style: { marginLeft: 8 } }, kbLabel(KB_PAGE_STATUSES, entry.status)),
+          ]),
+        )) : null,
+        (page.history || []).length ? h(Section, { key: 'hist', title: '版本' }, [
+          h('div', { key: 'cmp', style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 } }, [
+            kbSelect(diffFrom, setDiffFrom, versions.map((item) => ({ value: String(item.version), label: item.label })), '起始版本'),
+            kbSelect(diffTo, setDiffTo, versions.map((item) => ({ value: String(item.version), label: item.label })), '目标版本'),
+            h(Btn, {
+              key: 'go', small: true, busy: busy === 'diff',
+              disabled: !diffFrom || !diffTo || diffFrom === diffTo,
+              onClick: () => run('diff', async () => {
+                const result = await api('/projects/' + projectId + '/wiki/pages/' + pageId + '/diff?from=' + encodeURIComponent(diffFrom) + '&to=' + encodeURIComponent(diffTo))
+                setDiff(result)
+              }),
+            }, '对比'),
+          ]),
+          diff ? h('div', { key: 'd', style: { fontSize: 12, marginBottom: 6 } }, [
+            h('div', { key: 'r', style: { color: C.err } }, (diff.removed || []).map((line) => '- ' + line).join('\n')),
+            h('div', { key: 'a', style: { color: C.ok, marginTop: 4 } }, (diff.added || []).map((line) => '+ ' + line).join('\n')),
+          ]) : null,
+          h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: 4 } }, (page.history || []).map((entry) =>
+            h('div', { key: entry.id, style: { fontSize: 12, display: 'flex', gap: 8, alignItems: 'center' } }, [
+              h('code', { key: 'v', style: { color: C.sub } }, 'V' + entry.version),
+              h(Chip, { key: 's', tone: kbStatusTone(entry.status) }, entry.statusLabel || kbLabel(KB_PAGE_STATUSES, entry.status)),
+              h('span', { key: 't', style: { flex: 1, color: C.sub } }, fmt(entry.createdAt)),
+              canManage ? h(Btn, {
+                key: 'r', small: true, busy: busy === 'rollback-' + entry.version,
+                onClick: () => run('rollback-' + entry.version, () => api('/projects/' + projectId + '/wiki/pages/' + pageId + '/rollback', { method: 'POST', body: { version: entry.version } })),
+              }, '回滚') : null,
+            ]),
+          )),
+        ]) : null,
+        share ? h('div', { key: 'share', style: { marginTop: 10, borderTop: '1px solid ' + C.border, paddingTop: 10 } }, [
+          h('div', { key: 'l', style: label }, '跨项目发布（目标项目管理员批准后可见）'),
+          h('div', { key: 'f', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
+            kbSelect(shareTarget, setShareTarget, ((projects.data && projects.data.projects) || []).filter((item) => item.id !== projectId).map((item) => ({ value: item.id, label: item.name + '（' + item.id + '）' })), '选择目标项目'),
+            h('input', { key: 'sc', placeholder: '发布范围说明（可选）', value: shareScope, onChange: (event) => setShareScope(event.target.value), style: Object.assign({ flex: 1, minWidth: 180 }, input) }),
+            h(Btn, {
+              key: 'go', tone: 'primary', small: true, busy: busy === 'share',
+              disabled: !shareTarget,
+              onClick: () => run('share', async () => {
+                const result = await api('/projects/' + projectId + '/wiki/pages/' + pageId + '/share', { method: 'POST', body: { targetProjectId: shareTarget, scope: shareScope } })
+                setShareNote(result.existing ? '该页面已向目标项目发起过发布，无需重复发起。' : '已发起，等待目标项目管理员批准。')
+              }),
+            }, '发起'),
+          ]),
+          shareNote ? h('div', { key: 'n', style: { fontSize: 12, color: C.sub, marginTop: 6 } }, shareNote) : null,
+        ]) : null,
+      ])
+    }
+
+    const kbTh = { textAlign: 'left', fontWeight: 500, fontSize: T.font.meta, color: C.sub, padding: '0 10px', height: 36, borderBottom: '1px solid ' + C.border, whiteSpace: 'nowrap' }
+    const kbTd = { fontSize: T.font.small, padding: '10px', borderBottom: '1px solid ' + C.border, verticalAlign: 'top' }
+    const kbMuted = { fontSize: T.font.meta, color: C.sub }
+
+    function kbPageSize() {
+      try {
+        const saved = Number(window.localStorage.getItem('pmdesk.deliverablesPageSize'))
+        if ([10, 20, 50, 100].includes(saved)) return saved
+      } catch (error) { /* localStorage may be unavailable */ }
+      return 20
+    }
+
+    /** 知识库源文档导入：选类型、关联产品（可选），支持一次多个文件。 */
+    function ImportDocsModal({ projectId, appOptions, onClose, onUploaded }) {
+      const [section, setSection] = useState('manual')
+      const [applicationId, setApplicationId] = useState('')
+      const [files, setFiles] = useState([])
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      const fileRef = React.useRef(null)
+      const sectionOptions = [
+        { value: 'functions', label: '功能清单' },
+        { value: 'manual', label: '操作手册' },
+        { value: 'spec', label: '需求规格说明书' },
+        { value: 'baseline', label: '产品基线' },
+        { value: 'design', label: '设计规范' },
+      ]
+      const control = { fontSize: 12, padding: 5, borderRadius: 6, border: '1px solid ' + C.border2, background: C.bg, color: C.text }
+      function pickFiles(list) {
+        const picked = Array.from(list || []).filter((file) => file && file.size <= 50 * 1024 * 1024)
+        if (!picked.length) return
+        setError('')
+        Promise.all(picked.map((file) => new Promise((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve({ file, base64: String(reader.result || '').split(',')[1] || '' })
+          reader.onerror = () => reject(new Error('读取文件失败：' + file.name))
+          reader.readAsDataURL(file)
+        }))).then((read) => {
+          setFiles((prev) => prev.concat(read.filter((entry) => entry.base64)))
+        }).catch((err) => setError(err.message))
+      }
+      async function upload() {
+        if (!files.length) return
+        setBusy('upload')
+        setError('')
+        try {
+          for (const entry of files) {
+            await api('/projects/' + projectId + '/docs/upload', {
+              method: 'POST',
+              body: { section, applicationId: applicationId || null, name: entry.file.name, contentBase64: entry.base64 },
+            })
+          }
+          onUploaded()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      return h(Modal, {
+        title: '导入文档',
+        onClose,
+        wide: true,
+        footer: [
+          h('span', { key: 'n', style: { fontSize: 11, color: C.sub, flex: 1 } }, files.length ? '已选 ' + files.length + ' 个文件' : '支持 md / txt / html / json / csv / doc / pdf / docx / xlsx / 图片，单个不超过 50 MB'),
+          h(Btn, { key: 'c', onClick: onClose }, '取消'),
+          h(Btn, { key: 'u', tone: 'primary', busy: busy === 'upload', disabled: !files.length, onClick: upload }, '导入'),
+        ],
+      }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError('') }) : null,
+        h('div', { key: 'bar', style: Object.assign({}, rowCss, { flexWrap: 'wrap', marginBottom: 10 }) }, [
+          h('label', { key: 'l1', style: { fontSize: 12, color: C.sub } }, '类型'),
+          h('select', { key: 's', value: section, onChange: (event) => setSection(event.target.value), style: control },
+            sectionOptions.map((opt) => h('option', { key: opt.value, value: opt.value }, opt.label))),
+          h('label', { key: 'l2', style: { fontSize: 12, color: C.sub } }, '关联产品'),
+          h('select', { key: 'a', value: applicationId, onChange: (event) => setApplicationId(event.target.value), style: control },
+            [h('option', { key: '', value: '' }, '不关联（仅项目级）')].concat(appOptions.map((opt) => h('option', { key: opt.value, value: opt.value }, opt.label)))),
+          h(Btn, { key: 'p', small: true, onClick: () => fileRef.current && fileRef.current.click() }, '选择文件…'),
+          h('input', {
+            key: 'f', ref: fileRef, type: 'file', multiple: true, style: { display: 'none' },
+            accept: '.md,.markdown,.txt,.html,.htm,.json,.csv,.doc,.pdf,.docx,.xlsx,.png,.jpg,.jpeg,.gif,.webp',
+            onChange: (event) => { pickFiles(event.target.files); event.target.value = '' },
+          }),
+        ]),
+        files.length
+          ? h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 240, overflow: 'auto' } },
+              files.map((entry, index) => h('div', {
+                key: index,
+                style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, padding: '4px 8px', border: '1px solid ' + C.border, borderRadius: 6 },
+              }, [
+                h('span', { key: 'n', style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.file.name),
+                h('span', { key: 's', style: { fontSize: 11, color: C.sub } }, Math.round(entry.file.size / 1024) + ' KB'),
+                h(Btn, {
+                  key: 'x', small: true, danger: true,
+                  onClick: () => setFiles((prev) => prev.filter((item) => item !== entry)),
+                }, '移除'),
+              ])))
+          : h('div', { key: 'e', style: { fontSize: 12, color: C.sub, padding: '10px 0' } }, '导入后自动登记为知识库源文档并进入索引，可在列表中勾选发起编译。'),
+      ])
+    }
+
+    function KnowledgeSourcesView({ projectId, filters, setFilters, tick, onCompiled, openPage }) {
+      const [pageSize, setPageSize] = useState(kbPageSize)
+      const [category, setCategory] = useState('all')
+      const [draftKeyword, setDraftKeyword] = useState('')
+      const [keyword, setKeyword] = useState('')
+      const [iterationId, setIterationId] = useState('')
+      const [pm, setPm] = useState('')
+      const [from, setFrom] = useState('')
+      const [to, setTo] = useState('')
+      const [page, setPage] = useState(1)
+      const [detail, setDetail] = useState(null)
+      const [docLink, setDocLink] = useState(null)
+      const [text, setText] = useState(null)
+      const [picked, setPicked] = useState([])
+      const [importing, setImporting] = useState(false)
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      const query = '?limit=' + pageSize + '&offset=' + ((page - 1) * pageSize) +
+        '&category=' + encodeURIComponent(category) +
+        (keyword ? '&keyword=' + encodeURIComponent(keyword) : '') +
+        (iterationId ? '&iterationId=' + encodeURIComponent(iterationId) : '') +
+        (pm ? '&pm=' + encodeURIComponent(pm) : '') +
+        (from ? '&from=' + encodeURIComponent(from) : '') +
+        (to ? '&to=' + encodeURIComponent(to) : '')
+      const list = useApi(projectId ? '/projects/' + projectId + '/deliverables' + query : '')
+      const sourceQs = []
+      if (filters.origin) sourceQs.push('origin=' + encodeURIComponent(filters.origin))
+      if (filters.applicationId) sourceQs.push('applicationId=' + encodeURIComponent(filters.applicationId))
+      if (filters.status) sourceQs.push('status=' + encodeURIComponent(filters.status))
+      sourceQs.push('_=' + tick)
+      const sourcesApi = useApi(projectId ? '/projects/' + projectId + '/knowledge/sources?' + sourceQs.join('&') : '')
+      const allSourcesApi = useApi(projectId ? '/projects/' + projectId + '/knowledge/sources?_=' + tick : '')
+      const coverage = useApi(projectId ? '/projects/' + projectId + '/knowledge/coverage?_=' + tick : '')
+      const apps = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
+      useEffect(() => { setPage(1) }, [category, keyword, iterationId, pm, from, to, pageSize])
+      function changePageSize(size) {
+        setPageSize(size)
+        try { window.localStorage.setItem('pmdesk.deliverablesPageSize', String(size)) } catch (err) { /* ignore */ }
+      }
+      const data = list.data || {}
+      const items = data.items || []
+      const counts = data.counts || {}
+      const tabs = data.categories || [
+        { key: 'all', label: '全部' }, { key: 'flowchart', label: '流程图' }, { key: 'prototype', label: '原型' },
+        { key: 'spec', label: '需求规格说明书' }, { key: 'feature-list', label: '功能清单' },
+        { key: 'manual', label: '操作手册' }, { key: 'other', label: '其它' },
+      ]
+      const options = data.options || {}
+      const hasFilters = Boolean(keyword || iterationId || pm || from || to)
+      const appOptions = ((apps.data && apps.data.applications) || []).map((item) => ({ value: item.id, label: item.name }))
+      const sources = (sourcesApi.data && sourcesApi.data.sources) || []
+      const allSources = (allSourcesApi.data && allSourcesApi.data.sources) || []
+      const sourceByRel = new Map()
+      for (const source of allSources) sourceByRel.set(source.relPath, source)
+      const coverageStats = coverage.data && coverage.data.sources
+      const indexedCount = coverageStats ? (coverageStats.byOrigin || []).reduce((sum, item) => sum + (item.indexed || 0), 0) : null
+      const shownDeliverableRel = new Set(items.map((item) => (item.doc && item.doc.relPath) || '').filter(Boolean))
+      const sourceOnly = sources.filter((source) => !shownDeliverableRel.has(source.relPath))
+
+      async function run(label, task) {
+        setBusy(label)
+        setError('')
+        try {
+          await task()
+          list.reload()
+          coverage.reload()
+          sourcesApi.reload()
+          allSourcesApi.reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      function toggle(id) {
+        setPicked((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : prev.concat(id)))
+      }
+      function clearFilters() {
+        setDraftKeyword(''); setKeyword(''); setIterationId(''); setPm(''); setFrom(''); setTo('')
+      }
+      async function open(item) {
+        setError('')
+        try {
+          setDetail(await api('/projects/' + projectId + '/deliverables/' + item.kind + '/' + item.id))
         } catch (err) {
           setError(err.message)
         }
       }
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, [
-        h('div', { key: 'counts', style: { fontSize: 12, color: C.sub } },
-          '原型 ' + view.counts.prototype + ' · 说明书 ' + view.counts.spec + ' · 流程图 ' + view.counts.flowchart + ' · 产物文件 ' + outputs.length),
-        error ? h(Notice, { key: 'e', text: error, tone: 'error' }) : null,
-        h('div', { key: 'items', style: { display: 'flex', flexDirection: 'column', gap: 4 } }, view.items.map((item) =>
-          h('div', { key: item.id, style: { fontSize: 12, display: 'flex', gap: 8, alignItems: 'center' } }, [
-            h(Chip, { key: 'k', tone: C.idle }, item.kind),
-            h('code', { key: 'c', style: { color: C.sub } }, item.code || '未编号'),
-            h('span', { key: 't', style: { flex: 1 } }, item.title + ' · V' + item.version + ' · ' + item.status),
-            h(Btn, { key: 'v', small: true, onClick: () => open(item.kind, { id: item.id }) }, '预览'),
+      function docFilePath(item) {
+        const app = item.doc.applicationId ? '&applicationId=' + encodeURIComponent(item.doc.applicationId) : ''
+        return '/previews/doc?projectId=' + encodeURIComponent(projectId) + '&path=' + encodeURIComponent(item.doc.relPath) + app
+      }
+      const HTML_KINDS = { spec: 1, 'iteration-spec': 1, flowchart: 1, prototype: 1, analysis: 1 }
+      function preview(item) {
+        if (item.doc) {
+          if (!item.doc.previewable) return word(item)
+          return openPreview(docFilePath(item))
+        }
+        if (HTML_KINDS[item.kind]) return openPreview(previewPathOf(item.kind, { id: item.id }))
+        return open(item)
+      }
+      async function word(item) {
+        setError('')
+        try {
+          if (item.doc) return await downloadFile('/projects/' + projectId + '/docs/file?path=' + encodeURIComponent(item.doc.relPath) + (item.doc.applicationId ? '&applicationId=' + encodeURIComponent(item.doc.applicationId) : ''), item.title + '.' + item.format)
+          if (item.kind === 'spec' || item.kind === 'iteration-spec') {
+            return await downloadFile('/projects/' + projectId + '/deliverables/' + item.kind + '/' + item.id + '/word', item.title + '.docx')
+          }
+          return setError('该产物没有 Word 版本，可在详情中导出 HTML / Markdown / JSON。')
+        } catch (err) {
+          setError(err.message)
+        }
+      }
+      async function exportItem(item, format) {
+        setBusy(item.kind + '-' + item.id + '-' + format)
+        setError('')
+        try {
+          const body = await api('/projects/' + projectId + '/deliverables/' + item.kind + '/' + item.id + '/export', { method: 'POST', body: { format } })
+          await downloadFile('/projects/' + projectId + '/exports/' + body.exportId + '/download', body.fileName)
+          if (list.reload) list.reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const head = ['选择', '类型', '产物', '所属需求', '迭代', '产品经理', '版本/状态', '创建时间', '更新时间', '操作']
+      const compileCheck = (relPath) => {
+        const source = sourceByRel.get(relPath)
+        if (!source) return null
+        const indexable = source.extractStatus === 'indexed'
+        return h('input', {
+          key: 'c', type: 'checkbox', checked: picked.includes(source.id), disabled: !indexable,
+          onChange: () => toggle(source.id),
+          title: indexable ? '勾选后发起编译' : '未索引的源不能编译',
+        })
+      }
+      const sourceIdOf = (relPath) => {
+        const source = sourceByRel.get(relPath)
+        return source && source.extractStatus === 'indexed' ? source.id : null
+      }
+      const visibleIds = []
+      for (const item of items) {
+        if (!item.doc) continue
+        const id = sourceIdOf(item.doc.relPath)
+        if (id) visibleIds.push(id)
+      }
+      for (const source of sourceOnly) {
+        if (source.extractStatus === 'indexed') visibleIds.push(source.id)
+      }
+      const uniqueVisible = Array.from(new Set(visibleIds))
+      const allVisibleSelected = uniqueVisible.length > 0 && uniqueVisible.every((id) => picked.includes(id))
+      const filteredIds = (() => {
+        const ids = new Set()
+        for (const source of sources) if (source.extractStatus === 'indexed') ids.add(source.id)
+        for (const item of items) {
+          if (!item.doc) continue
+          const id = sourceIdOf(item.doc.relPath)
+          if (id) ids.add(id)
+        }
+        return Array.from(ids)
+      })()
+      const allFilteredSelected = filteredIds.length > 0 && filteredIds.every((id) => picked.includes(id))
+      function toggleVisible() {
+        setPicked((prev) => (allVisibleSelected
+          ? prev.filter((id) => !uniqueVisible.includes(id))
+          : Array.from(new Set(prev.concat(uniqueVisible)))))
+      }
+      function toggleFiltered() {
+        setPicked((prev) => (allFilteredSelected
+          ? prev.filter((id) => !filteredIds.includes(id))
+          : Array.from(new Set(prev.concat(filteredIds)))))
+      }
+      function deliverableRow(item) {
+        const stamp = item.stale ? ' · 待更新' : ''
+        const docSource = item.doc ? sourceByRel.get(item.doc.relPath) : null
+        return h('tr', { key: item.kind + ':' + item.id }, [
+          h('td', { key: 'c', style: kbTd }, item.doc ? compileCheck(item.doc.relPath) : h('span', { style: kbMuted }, '—')),
+          h('td', { key: 'k', style: kbTd }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
+            h(Chip, { key: 'c', tone: C.idle }, item.kindLabel || item.kind),
+            item.doc ? h(Chip, { key: 'd', tone: C.brand }, '上传') : null,
+          ])),
+          h('td', { key: 't', style: Object.assign({}, kbTd, { minWidth: 220 }) }, [
+            h('div', { key: 'n', style: { fontWeight: 500 } }, item.title || '未命名产物'),
+            item.doc ? h('div', { key: 's', style: kbMuted }, (item.doc.applicationName || '全局') + ' · ' + item.doc.sectionLabel
+              + (item.doc.productNames && item.doc.productNames.length ? ' · 关联产品：' + item.doc.productNames.join('、') : '')
+              + (item.doc.previewable ? '' : ' · 不可预览')) : null,
           ]),
-        )),
-        h(Section, { key: 'files', title: '产物文件' }, [
-          iterationOptions.length
-            ? h('div', { key: 'filter', style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 } }, [
-                h('span', { key: 'l', style: { fontSize: 11, color: C.sub } }, '按迭代筛选'),
-                h('select', {
-                  key: 's', value: iterFilter, onChange: (e) => setIterFilter(e.target.value),
-                  style: { fontSize: 12, padding: 4, borderRadius: 6, border: '1px solid ' + C.border2, background: C.bg, color: C.text },
-                }, [h('option', { key: '', value: '' }, '全部')].concat(iterationOptions.map((item) => h('option', { key: item.id, value: item.id }, item.name)))),
+          h('td', { key: 'r', style: kbTd }, item.requirementCode
+            ? h('div', null, [
+                h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.brand } }, item.requirementCode),
+                h('div', { key: 't', style: kbMuted }, item.requirementTitle || ''),
               ])
-            : null,
-          shownOutputs.length
-            ? h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 4 } }, shownOutputs.map((item) =>
-                h('div', { key: item.id, style: { fontSize: 12, display: 'flex', gap: 8, alignItems: 'center' } }, [
-                  h(Chip, { key: 'k', tone: C.idle }, item.kind),
-                  h('code', { key: 'c', style: { color: C.sub } }, item.code || '未编号'),
-                  h('span', { key: 't', style: { flex: 1 } }, item.label || item.relPath),
-                  item.iterationName ? h(Chip, { key: 'i', tone: C.violet }, item.iterationName) : null,
-                  item.missing ? h(Chip, { key: 'm', tone: C.err }, '文件缺失') : null,
-                  h(Btn, {
-                    key: 'v', small: true, disabled: item.missing,
-                    onClick: () => open('output', { id: item.id }),
-                  }, '预览'),
-                ]),
-              ))
-            : h(Empty, { key: 'e', text: iterFilter ? '这个迭代还没有产物文件。' : '还没有产物文件。生成分析、原型或说明书后会自动落盘。' }),
+            : h('span', { style: kbMuted }, '—')),
+          h('td', { key: 'i', style: kbTd }, item.iterationName || h('span', { style: kbMuted }, '—')),
+          h('td', { key: 'p', style: kbTd }, item.productManager || h('span', { style: kbMuted }, '—')),
+          h('td', { key: 'v', style: kbTd }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } }, [
+            item.version ? h('span', { key: 't' }, 'V' + item.version + ' · ' + (item.status || '') + stamp) : h('span', { key: 't' }, item.status || '—'),
+            docSource ? h(Chip, { key: 's', tone: kbStatusTone(docSource.extractStatus) }, kbLabel(KB_SOURCE_STATUSES, docSource.extractStatus)) : null,
+          ])),
+          h('td', { key: 'ca', style: Object.assign({}, kbTd, kbMuted) }, item.createdAt ? fmt(item.createdAt) : '—'),
+          h('td', { key: 'ua', style: Object.assign({}, kbTd, kbMuted) }, item.updatedAt ? fmt(item.updatedAt) : '—'),
+          h('td', { key: 'x', style: kbTd }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
+            h(Btn, { key: 'p', small: true, onClick: () => preview(item) }, item.doc && !item.doc.previewable ? '下载' : '预览'),
+            h(Btn, { key: 'w', small: true, onClick: () => word(item) }, 'Word'),
+            item.doc ? h(Btn, { key: 'l', small: true, onClick: () => setDocLink(item.doc) }, '关联产品') : null,
+          ])),
+        ])
+      }
+      function sourceRow(source) {
+        return h('tr', { key: source.id }, [
+          h('td', { key: 'c', style: kbTd }, compileCheck(source.relPath)),
+          h('td', { key: 'k', style: kbTd }, h(Chip, { tone: C.idle }, source.originLabel || kbLabel(KB_ORIGINS, source.origin))),
+          h('td', { key: 't', style: Object.assign({}, kbTd, { minWidth: 220 }) }, [
+            h('div', { key: 'n', style: { fontWeight: 500 } }, source.title || source.relPath),
+            h('div', { key: 's', style: kbMuted }, [
+              h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, source.relPath),
+              source.applicationName ? h('span', { key: 'a' }, ' · ' + source.applicationName) : null,
+            ]),
+          ]),
+          h('td', { key: 'r', style: kbTd }, h('span', { style: kbMuted }, '—')),
+          h('td', { key: 'i', style: kbTd }, h('span', { style: kbMuted }, '—')),
+          h('td', { key: 'p', style: kbTd }, h('span', { style: kbMuted }, '—')),
+          h('td', { key: 'v', style: kbTd }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } }, [
+            h(Chip, { key: 's', tone: kbStatusTone(source.extractStatus) }, kbLabel(KB_SOURCE_STATUSES, source.extractStatus)),
+            source.extractError ? h('span', { key: 'er', style: { color: C.err } }, source.extractError) : null,
+          ])),
+          h('td', { key: 'ca', style: Object.assign({}, kbTd, kbMuted) }, source.createdAt ? fmt(source.createdAt) : '—'),
+          h('td', { key: 'ua', style: Object.assign({}, kbTd, kbMuted) }, source.updatedAt ? fmt(source.updatedAt) : '—'),
+          h('td', { key: 'x', style: kbTd }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
+            h(Btn, { key: 'f', small: true, onClick: () => openSourceFile(projectId, source.relPath) }, '原文'),
+            source.extractStatus === 'indexed'
+              ? h(Btn, {
+                  key: 'txt', small: true, busy: busy === 'extract',
+                  onClick: () => run('extract', async () => {
+                    setText(await api('/projects/' + projectId + '/docs/extract?path=' + encodeURIComponent(source.relPath)))
+                  }),
+                }, '正文')
+              : null,
+          ])),
+        ])
+      }
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } }, [
+        h('div', { key: 'tabs', style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+          tabs.map((tab) => h('button', {
+            key: tab.key,
+            type: 'button',
+            onClick: () => setCategory(tab.key),
+            style: {
+              fontSize: T.font.body,
+              height: 30,
+              padding: '0 12px',
+              borderRadius: T.radius.pill,
+              border: '1px solid ' + (category === tab.key ? 'transparent' : C.border2),
+              background: category === tab.key ? C.text : C.layer1,
+              color: category === tab.key ? C.onPrimary : C.text,
+              cursor: 'pointer',
+            },
+          }, tab.label + ' ' + (counts[tab.key] ?? 0)))
+            .concat([h('span', { key: 'sp', style: { flex: 1 } }),
+              h(Btn, { key: 'r', small: true, onClick: () => { list.reload(); sourcesApi.reload(); allSourcesApi.reload(); coverage.reload() } }, '刷新')])),
+        h('div', { key: 'bar', style: Object.assign({}, rowCss, { flexWrap: 'wrap' }) }, [
+          h('input', {
+            key: 'k',
+            placeholder: '搜索需求编号/标题/产物，回车查询',
+            value: draftKeyword,
+            onChange: (e) => setDraftKeyword(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') setKeyword(draftKeyword.trim()) },
+            style: Object.assign({ width: 240 }, inputCss),
+          }),
+          h(Btn, { key: 'q', small: true, onClick: () => setKeyword(draftKeyword.trim()) }, '搜索'),
+          h('select', { key: 'i', value: iterationId, onChange: (e) => setIterationId(e.target.value), style: inputCss },
+            [h('option', { key: 'all', value: '' }, '全部迭代')].concat((options.iterations || []).map((it) =>
+              h('option', { key: it.id, value: it.id }, it.name)))),
+          h('select', { key: 'p', value: pm, onChange: (e) => setPm(e.target.value), style: inputCss },
+            [h('option', { key: 'all', value: '' }, '全部产品经理')].concat((options.productManagers || []).map((name) =>
+              h('option', { key: name, value: name }, name)))),
+          h('input', { key: 'f', type: 'date', value: from, onChange: (e) => setFrom(e.target.value), style: inputCss }),
+          h('span', { key: 'dash', style: kbMuted }, '至'),
+          h('input', { key: 't', type: 'date', value: to, onChange: (e) => setTo(e.target.value), style: inputCss }),
+          hasFilters ? h(Btn, { key: 'c', small: true, onClick: clearFilters }, '清空筛选') : null,
         ]),
+        h('div', { key: 'kb-bar', style: Object.assign({}, rowCss, { flexWrap: 'wrap' }) }, [
+          h(Btn, {
+            key: 'imp', small: true, tone: 'primary', onClick: () => setImporting(true),
+          }, '导入文档'),
+          h('span', { key: 'l1', style: kbMuted }, '来源类型'),
+          kbSelect(filters.origin, setFilters('origin'), KB_ORIGINS, '全部来源'),
+          h('span', { key: 'l2', style: kbMuted }, '产品'),
+          kbSelect(filters.applicationId, setFilters('applicationId'), appOptions, '全部产品'),
+          h('span', { key: 'l3', style: kbMuted }, '索引状态'),
+          kbSelect(filters.status, setFilters('status'), KB_SOURCE_STATUSES, '全部状态'),
+          h(Btn, {
+            key: 'scan', small: true, busy: busy === 'rescan',
+            onClick: () => run('rescan', () => api('/projects/' + projectId + '/knowledge/sources/rescan', { method: 'POST', body: {} })),
+          }, '重新扫描'),
+          h(Btn, {
+            key: 'all', small: true, disabled: !filteredIds.length,
+            onClick: toggleFiltered, title: '选中当前筛选条件下的全部可编译源文档',
+          }, allFilteredSelected ? '取消全选' : '全选筛选结果（' + filteredIds.length + '）'),
+          h(Btn, {
+            key: 'job', small: true, tone: 'primary', busy: busy === 'compile', disabled: !picked.length,
+            onClick: () => run('compile', async () => {
+              await api('/projects/' + projectId + '/wiki/jobs', { method: 'POST', body: { trigger: 'manual', sourceIds: picked } })
+              setPicked([])
+              onCompiled()
+            }),
+          }, '发起编译' + (picked.length ? '（' + picked.length + '）' : '')),
+          h('span', { key: 'n', style: kbMuted }, '共 ' + ((data.total || 0) + sourceOnly.length) + ' 项'),
+          coverageStats ? h('span', { key: 'c', style: kbMuted },
+            '源文档 ' + coverageStats.total + ' · 已索引 ' + (indexedCount == null ? '—' : indexedCount)) : null,
+        ]),
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError('') }) : null,
+        !list.data ? h(Spinner, { key: 'l' }) : items.length === 0 && !sourceOnly.length
+          ? h(Empty, { key: 'empty', text: hasFilters ? '没有匹配的产物，可清空筛选后重试。' : '暂无源文档：上传资料、生成产物或登记链接后会自动登记并索引。' })
+          : h('div', { key: 'table' }, [
+              h('div', { key: 'wrap', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) },
+                h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
+                  h('thead', { key: 'h' }, h('tr', null, head.map((text) => text === '选择'
+                    ? h('th', {
+                        key: text, style: Object.assign({ width: 36 }, kbTh),
+                      }, h('input', { type: 'checkbox', checked: allVisibleSelected, onChange: toggleVisible, title: '全选本页可编译源' }))
+                    : h('th', { key: text, style: kbTh }, text)))),
+                  h('tbody', { key: 'b' }, items.map(deliverableRow).concat(sourceOnly.map(sourceRow))),
+                ])),
+              h(Pager, {
+                key: 'pg', page, total: data.total || 0, size: pageSize,
+                onChange: setPage, alwaysShow: true,
+                sizeOptions: [10, 20, 50, 100], onSizeChange: changePageSize,
+              }),
+            ]),
+        detail ? h(Modal, {
+          key: 'detail',
+          title: (detail.item?.title || '交付物') + ' · ' + (detail.item?.kindLabel || ''),
+          onClose: () => setDetail(null),
+          wide: true,
+          footer: detail.item && detail.item.kind !== 'export' ? [
+            h(Btn, { key: 'h', busy: busy === detail.item.kind + '-' + detail.item.id + '-html', onClick: () => exportItem(detail.item, 'html') }, '导出 HTML'),
+            h(Btn, { key: 'm', busy: busy === detail.item.kind + '-' + detail.item.id + '-markdown', onClick: () => exportItem(detail.item, 'markdown') }, '导出 Markdown'),
+            h(Btn, { key: 'j', busy: busy === detail.item.kind + '-' + detail.item.id + '-json', onClick: () => exportItem(detail.item, 'json') }, '导出 JSON'),
+          ] : null,
+        }, h(DeliverablePreview, { detail, projectId })) : null,
+        docLink ? h(DocProductsModal, {
+          key: 'doclink', projectId, doc: docLink,
+          onClose: () => setDocLink(null),
+          onSaved: () => { setDocLink(null); if (list.reload) list.reload() },
+        }) : null,
+        text ? h(Modal, {
+          key: 'text', title: text.name || '正文预览', onClose: () => setText(null), wide: true,
+        }, [
+          text.error ? h(Notice, { key: 'er', text: text.error, tone: 'error' }) : null,
+          h('div', { key: 'b', style: { fontSize: 12, whiteSpace: 'pre-wrap', maxHeight: '60vh', overflow: 'auto' } },
+            (text.text || '') + (text.truncated ? '\n…（正文过长，已截断）' : '')),
+        ]) : null,
+        importing ? h(ImportDocsModal, {
+          key: 'imp', projectId, appOptions,
+          onClose: () => setImporting(false),
+          onUploaded: () => { setImporting(false); list.reload(); coverage.reload(); sourcesApi.reload(); allSourcesApi.reload() },
+        }) : null,
+      ])
+    }
+
+    function KnowledgePagesView({ projectId, filters, setFilters, tick, onCompiled, openPage }) {
+      const qs = []
+      if (filters.status) qs.push('status=' + encodeURIComponent(filters.status))
+      if (filters.pageType) qs.push('pageType=' + encodeURIComponent(filters.pageType))
+      if (filters.applicationId) qs.push('applicationId=' + encodeURIComponent(filters.applicationId))
+      if (filters.q) qs.push('q=' + encodeURIComponent(filters.q))
+      qs.push('_=' + tick)
+      const list = useApi(projectId ? '/projects/' + projectId + '/wiki/pages?' + qs.join('&') : '')
+      const shares = useApi(projectId ? '/projects/' + projectId + '/wiki/shares?_=' + tick : '')
+      const apps = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
+      const [picked, setPicked] = useState([])
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      async function run(label, task) {
+        setBusy(label)
+        setError('')
+        try {
+          await task()
+          list.reload()
+          shares.reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      function toggle(id) {
+        setPicked((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : prev.concat(id)))
+      }
+      const appOptions = ((apps.data && apps.data.applications) || []).map((item) => ({ value: item.id, label: item.name }))
+      const pages = (list.data && list.data.pages) || []
+      const incoming = (shares.data && shares.data.incoming) || []
+      const outgoing = (shares.data && shares.data.outgoing) || []
+      const isAdmin = actRole === 'admin'
+      const [page, setPage] = useState(1)
+      const pageSize = 20
+      useEffect(() => { setPage(1) }, [filters.status, filters.pageType, filters.applicationId, filters.q])
+      const paged = pages.slice((page - 1) * pageSize, page * pageSize)
+      const input = { fontSize: 12, padding: 5, borderRadius: 6, border: '1px solid ' + C.border2, background: C.bg, color: C.text }
+      const shareStatus = { proposed: '待批准', approved: '已批准', rejected: '已拒绝', withdrawn: '已撤回' }
+      const head = ['选择', '页面', '类型', '状态', '版本', '更新时间', '操作']
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, [
+        h('div', { key: 'bar', style: Object.assign({}, rowCss, { flexWrap: 'wrap' }) }, [
+          kbSelect(filters.status, setFilters('status'), KB_PAGE_STATUSES, '全部状态'),
+          kbSelect(filters.pageType, setFilters('pageType'), KB_PAGE_TYPES, '全部类型'),
+          kbSelect(filters.applicationId, setFilters('applicationId'), appOptions, '全部产品'),
+          h('input', { key: 'q', placeholder: '标题关键词', value: filters.q, onChange: (event) => setFilters('q')(event.target.value), style: Object.assign({ width: 140 }, input) }),
+          h(Btn, {
+            key: 'job', small: true, tone: 'primary', busy: busy === 'compile', disabled: !picked.length,
+            onClick: () => run('compile', async () => {
+              await api('/projects/' + projectId + '/wiki/jobs', { method: 'POST', body: { trigger: 'manual', pageIds: picked } })
+              setPicked([])
+              onCompiled()
+            }),
+          }, '增量编译' + (picked.length ? '（' + picked.length + '）' : '')),
+          h('span', { key: 'n', style: kbMuted }, '共 ' + pages.length + ' 页'),
+        ]),
+        error ? h(Notice, { key: 'e', text: error, tone: 'error' }) : null,
+        !list.data ? h(Spinner, { key: 'l' }) : !pages.length
+          ? h(Empty, { key: 'empty' }, '还没有 Wiki 页面。先在源文档视图发起编译，或等待 Agent 生成页面草稿。')
+          : h('div', { key: 'table' }, [
+              h('div', { key: 'wrap', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) },
+                h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
+                  h('thead', { key: 'h' }, h('tr', null, head.map((text) => h('th', { key: text, style: kbTh }, text)))),
+                  h('tbody', { key: 'b' }, paged.map((page) =>
+                    h('tr', { key: page.id }, [
+                      h('td', { key: 'c', style: kbTd }, h('input', {
+                        type: 'checkbox', checked: picked.includes(page.id),
+                        disabled: page.status !== 'stale' || Boolean(page.shared),
+                        onChange: () => toggle(page.id),
+                        title: page.status === 'stale' && !page.shared ? '勾选待更新页面发起增量编译' : '只有本项目的待更新页面可增量编译',
+                      })),
+                      h('td', { key: 't', style: Object.assign({}, kbTd, { minWidth: 200 }) }, [
+                        h('span', {
+                          key: 'n', style: { fontWeight: 500, cursor: 'pointer', color: C.brand },
+                          onClick: () => openPage(page.id),
+                        }, page.title),
+                        page.module ? h('div', { key: 'm', style: kbMuted }, page.module + (page.applicationName ? ' · ' + page.applicationName : '')) : null,
+                      ]),
+                      h('td', { key: 'y', style: kbTd }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
+                        h(Chip, { key: 't', tone: C.idle }, page.pageTypeLabel || kbLabel(KB_PAGE_TYPES, page.pageType)),
+                        page.shared ? h(Chip, { key: 'sh', tone: C.violet }, '跨项目') : null,
+                      ])),
+                      h('td', { key: 's', style: kbTd }, h(Chip, { tone: kbStatusTone(page.status) }, page.statusLabel || kbLabel(KB_PAGE_STATUSES, page.status))),
+                      h('td', { key: 'v', style: kbTd }, 'V' + page.version),
+                      h('td', { key: 'd', style: Object.assign({}, kbTd, kbMuted) }, fmt(page.updatedAt)),
+                      h('td', { key: 'x', style: kbTd }, h('div', { style: { display: 'flex', gap: 6 } }, [
+                        h(Btn, { key: 'view', small: true, onClick: () => openPage(page.id) }, '查看'),
+                        !page.shared && (page.status === 'draft' || page.status === 'stale')
+                          ? h(Btn, {
+                              key: 'p', small: true, tone: 'primary', busy: busy === 'pub-' + page.id,
+                              onClick: () => run('pub-' + page.id, () => api('/projects/' + projectId + '/wiki/pages/' + page.id + '/publish', { method: 'POST', body: {} })),
+                            }, '发布')
+                          : null,
+                        !page.shared && page.status !== 'archived'
+                          ? h(Btn, {
+                              key: 'a', small: true, danger: true, busy: busy === 'arc-' + page.id,
+                              onClick: () => run('arc-' + page.id, () => api('/projects/' + projectId + '/wiki/pages/' + page.id + '/archive', { method: 'POST', body: {} })),
+                            }, '归档')
+                          : null,
+                      ])),
+                    ]))),
+                ])),
+              h(Pager, { key: 'pg', page, total: pages.length, size: pageSize, onChange: setPage, alwaysShow: true }),
+            ]),
+        (incoming.length || outgoing.length) ? h(Section, { key: 'shares', title: '跨项目发布' }, [
+          incoming.length ? h('div', { key: 'in', style: { marginBottom: 6 } }, [
+            h('div', { key: 't', style: { fontSize: 11, color: C.sub, marginBottom: 4 } }, '待本项目管理员的授权'), 
+            ...incoming.map((share) => h('div', { key: share.id, style: { fontSize: 12, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '4px 0' } }, [
+              h('code', { key: 'p', style: { color: C.sub } }, share.sourceProjectId),
+              h('span', { key: 'n' }, share.pageTitle + ' · V' + share.version),
+              h(Chip, { key: 's', tone: share.status === 'approved' ? C.ok : share.status === 'proposed' ? C.warn : C.idle }, shareStatus[share.status] || share.status),
+              share.scope ? h('span', { key: 'sc', style: { color: C.sub, flex: 1 } }, share.scope) : null,
+              isAdmin && share.status === 'proposed'
+                ? h(Btn, {
+                    key: 'ok', small: true, tone: 'primary', busy: busy === 'app-' + share.id,
+                    onClick: () => run('app-' + share.id, () => api('/projects/' + projectId + '/wiki/shares/' + share.id + '/decide', { method: 'POST', body: { approve: true } })),
+                  }, '批准')
+                : null,
+              isAdmin && share.status === 'proposed'
+                ? h(Btn, {
+                    key: 'no', small: true, danger: true, busy: busy === 'rej-' + share.id,
+                    onClick: () => run('rej-' + share.id, () => api('/projects/' + projectId + '/wiki/shares/' + share.id + '/decide', { method: 'POST', body: { approve: false } })),
+                  }, '拒绝')
+                : null,
+            ])),
+          ]) : null,
+          outgoing.length ? h('div', { key: 'out' }, [
+            h('div', { key: 't', style: { fontSize: 11, color: C.sub, marginBottom: 4 } }, '本页面向其它项目发起的发布'),
+            ...outgoing.map((share) => h('div', { key: share.id, style: { fontSize: 12, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', padding: '4px 0' } }, [
+              h('code', { key: 'p', style: { color: C.sub } }, share.targetProjectId),
+              h('span', { key: 'n' }, share.pageTitle + ' · V' + share.version),
+              h(Chip, { key: 's', tone: share.status === 'approved' ? C.ok : share.status === 'proposed' ? C.warn : C.idle }, shareStatus[share.status] || share.status),
+              isAdmin && (share.status === 'proposed' || share.status === 'approved')
+                ? h(Btn, {
+                    key: 'w', small: true, danger: true, busy: busy === 'wd-' + share.id,
+                    onClick: () => run('wd-' + share.id, () => api('/projects/' + projectId + '/wiki/shares/' + share.id + '/decide', { method: 'POST', body: { approve: false } })),
+                  }, '撤回')
+                : null,
+            ])),
+          ]) : null,
+        ]) : null,
+      ])
+    }
+
+    function KnowledgeTreeView({ projectId, tick, openPage }) {
+      const tree = useApi(projectId ? '/projects/' + projectId + '/wiki/pages?tree=1&_=' + tick : '')
+      if (tree.error) return h(Notice, { text: tree.error, tone: 'error' })
+      if (!tree.data) return h(Spinner)
+      const products = tree.data.tree || []
+      if (!products.length) return h(Empty, { text: '还没有主题树。发布 Wiki 页面后按产品、模块与页面类型自动组织。' })
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, products.map((product) =>
+        h('div', {
+          key: product.applicationId || 'root',
+          style: { padding: '10px 12px', background: C.layer1, border: '1px solid ' + C.border, borderRadius: T.radius.card, boxShadow: C.shadow },
+        }, [
+          h('div', { key: 'a', style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, [
+            product.applicationName || '未关联产品',
+            product.applicationId ? h('code', { key: 'c', style: { color: C.sub, fontSize: 11, marginLeft: 8 } }, product.applicationId) : null,
+          ]),
+          ...product.modules.map((mod) => h('div', { key: mod.module || 'root', style: { marginBottom: 4, paddingLeft: 10 } }, [
+            h('div', { key: 'm', style: { fontSize: 12, color: C.sub, fontWeight: 600 } }, mod.module || '未分模块'),
+            ...mod.types.map((type) => h('div', { key: type.pageType, style: { paddingLeft: 14 } }, [
+              h('div', { key: 't', style: { fontSize: 11, color: C.sub, margin: '4px 0 2px' } }, type.pageTypeLabel || kbLabel(KB_PAGE_TYPES, type.pageType)),
+              ...type.pages.map((page) => h('div', { key: page.id, style: { fontSize: 12, display: 'flex', gap: 8, alignItems: 'center', padding: '2px 0' } }, [
+                h('span', {
+                  key: 'n', style: { cursor: 'pointer', color: C.brand, flex: 1 },
+                  onClick: () => openPage(page.id),
+                }, page.title),
+                h(Chip, { key: 's', tone: kbStatusTone(page.status) }, page.statusLabel || kbLabel(KB_PAGE_STATUSES, page.status)),
+                h('span', { key: 'v', style: { color: C.sub } }, 'V' + page.version),
+              ])),
+            ])),
+          ])),
+        ]),
+      ))
+    }
+
+    function KnowledgeGraphView({ projectId, tick, openPage }) {
+      const [seed, setSeed] = useState('')
+      const [relationFilter, setRelationFilter] = useState('')
+      const [nodeTypeFilter, setNodeTypeFilter] = useState('')
+      const path = projectId
+        ? '/projects/' + projectId + '/knowledge/graph' + (seed ? '?seed=' + encodeURIComponent(seed) + '&depth=1' : '?depth=1') + '&_=' + tick
+        : ''
+      const graph = useApi(path)
+      const ontology = useApi(projectId ? '/projects/' + projectId + '/knowledge/ontology?_=' + tick : '')
+      if (graph.error) return h(Notice, { text: graph.error, tone: 'error' })
+      if (!graph.data) return h(Spinner)
+      const nodes = graph.data.nodes || []
+      const edges = graph.data.edges || []
+      const relations = (ontology.data && ontology.data.relations) || []
+      const cqs = (ontology.data && ontology.data.cqs) || []
+      const relationOptions = [{ value: '', label: '全部关系' }].concat(relations.map((rel) => ({ value: rel.type, label: rel.label + '（' + rel.type + '）' })))
+      const nodeTypeOptions = [{ value: '', label: '全部节点类型' }].concat(Array.from(new Set(nodes.map((node) => node.type))).map((type) => ({ value: type, label: type })))
+      const cqSourceLabel = (kind) => ({ qa: '问答', gap: '缺口', page: '页面', manual: '手动' })[kind] || kind
+      const byId = new Map(nodes.map((node) => [node.id, node]))
+      if (!nodes.length) return h(Empty, { text: seed ? '该节点附近还没有图谱数据。' : '还没有图谱数据。发布 Wiki 页面或登记源文档后会自动建立节点与关系。' })
+      const shownNodes = nodeTypeFilter ? nodes.filter((node) => node.type === nodeTypeFilter) : nodes
+      const shownIds = new Set(shownNodes.map((node) => node.id))
+      const shownEdges = edges.filter((edge) =>
+        (!relationFilter || edge.relation === relationFilter) && shownIds.has(edge.from) && shownIds.has(edge.to))
+      const typeTone = (type) => (type === 'page' ? C.brand : type === 'document' ? C.violet : type === 'product' ? C.ok : type === 'module' ? C.brand : type === 'feature' ? C.warn : type === 'term' || type === 'rule' ? C.idle : type === 'role' ? C.violet : type === 'system' ? C.err : C.idle)
+      const cx = 240
+      const cy = 190
+      const radius = 150
+      const positions = new Map()
+      shownNodes.forEach((node, index) => {
+        const angle = -Math.PI / 2 + (2 * Math.PI * index) / Math.max(shownNodes.length, 1)
+        positions.set(node.id, { x: cx + radius * Math.cos(angle), y: cy + radius * Math.sin(angle) })
+      })
+      const clickNode = (node) => {
+        if (seed === node.id) {
+          if (node.type === 'page' && node.refId) openPage(node.refId)
+          else if (node.type === 'document' && node.meta && node.meta.relPath) openSourceFile(projectId, node.meta.relPath)
+          else setSeed('')
+          return
+        }
+        setSeed(node.id)
+      }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+        h('div', { key: 'bar', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
+          h('span', { key: 't', style: { fontSize: 12, color: C.sub } },
+            seed ? '「' + ((byId.get(seed) || {}).name || seed) + '」的一跳邻居（' + shownNodes.length + ' 节点）' : '全图（' + shownNodes.length + ' 节点 · ' + shownEdges.length + ' 关系）'),
+          h('span', { key: 'f1', style: { fontSize: 11, color: C.sub } }, '节点筛选'),
+          h('select', {
+            key: 's1', value: nodeTypeFilter, onChange: (ev) => setNodeTypeFilter(ev.target.value),
+            style: { fontSize: 12, padding: '4px 6px', borderRadius: 6, border: '1px solid ' + C.border2, background: C.bg, color: C.text },
+          }, nodeTypeOptions.map((opt) => h('option', { key: opt.value, value: opt.value }, opt.label))),
+          h('span', { key: 'f2', style: { fontSize: 11, color: C.sub } }, '关系筛选'),
+          h('select', {
+            key: 's2', value: relationFilter, onChange: (ev) => setRelationFilter(ev.target.value),
+            style: { fontSize: 12, padding: '4px 6px', borderRadius: 6, border: '1px solid ' + C.border2, background: C.bg, color: C.text },
+          }, relationOptions.map((opt) => h('option', { key: opt.value, value: opt.value }, opt.label))),
+          seed ? h(Btn, { key: 'b', small: true, onClick: () => setSeed('') }, '返回全图') : null,
+        ]),
+        h('svg', {
+          key: 's', viewBox: '0 0 480 380', style: { width: '100%', maxHeight: 420, border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1 },
+        }, [
+          ...shownEdges.map((edge) => {
+            const from = positions.get(edge.from)
+            const to = positions.get(edge.to)
+            if (!from || !to) return null
+            return h('line', {
+              key: edge.id, x1: from.x, y1: from.y, x2: to.x, y2: to.y,
+              stroke: C.border2, strokeWidth: 1,
+            }, h('title', null, edge.relation + (edge.evidence ? '（' + edge.evidence + '）' : '')))
+          }),
+          ...shownNodes.map((node) => {
+            const pos = positions.get(node.id)
+            const tone = typeTone(node.type)
+            return h('g', { key: node.id, style: { cursor: 'pointer' }, onClick: () => clickNode(node) }, [
+              h('circle', { cx: pos.x, cy: pos.y, r: node.id === seed ? 12 : 9, fill: tone, stroke: C.layer1, strokeWidth: 2 }),
+              h('text', {
+                x: pos.x, y: pos.y + 24, textAnchor: 'middle',
+                fontSize: 10, fill: C.sub,
+              }, (node.name || node.type).slice(0, 12)),
+              h('title', null, node.type + ' · ' + (node.name || node.refId || node.id)),
+            ])
+          }),
+        ]),
+        h('div', { key: 'hint', style: { fontSize: 11, color: C.sub } }, '点击节点查看其一跳邻居；再点一次打开页面或原文。关系词表由本体论预设类型约束，未归类关系以「related_to」登记待归类。'),
+        h('div', { key: 'cq', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) }, [
+          h('div', { key: 't', style: { padding: '8px 12px', fontSize: 12, fontWeight: 600, color: C.sub, borderBottom: '1px solid ' + C.border } },
+            '能力问题（CQ）清单 ' + (cqs.length ? '· ' + cqs.length + ' 条' : '· 暂无')),
+          cqs.length
+            ? h('table', { key: 'tb', style: { width: '100%', borderCollapse: 'collapse' } }, [
+                h('thead', { key: 'h' }, h('tr', null, ['能力问题（本体论驱动）', '来源', '状态'].map((text) => h('th', { key: text, style: kbTh }, text)))),
+                h('tbody', { key: 'b' }, cqs.map((cq) => h('tr', { key: cq.id }, [
+                  h('td', { key: 'q', style: kbTd }, h('div', { style: { fontSize: 12 } }, cq.topic)),
+                  h('td', { key: 's', style: kbTd }, h('span', { style: { fontSize: 11, color: C.sub } }, cqSourceLabel(cq.sourceKind) + (cq.sourceId ? ' · ' + cq.sourceId : ''))),
+                  h('td', { key: 'c', style: kbTd }, h(Chip, { tone: cq.status === 'open' ? C.warn : C.ok }, cq.status === 'open' ? '待解决' : '已解决')),
+                ]))),
+              ])
+            : h('div', { key: 'e', style: { padding: '8px 12px', fontSize: 11, color: C.sub } }, '问答未命中的问题、已登记缺口与发布页面会按本体论方法自动归纳为能力问题，用于指导后续资料补充。'),
+        ]),
+      ])
+    }
+
+    function KnowledgeChatPanel({ projectId, filters, tick, onChanged, onCompiled, openPage }) {
+      const conversations = useApi(projectId ? '/projects/' + projectId + '/knowledge/ask/conversations?_=' + tick : '')
+      const [conversationId, setConversationId] = useState('')
+      const detail = useApi(projectId && conversationId ? '/projects/' + projectId + '/knowledge/ask/conversations/' + conversationId + '?_=' + tick : '')
+      const [question, setQuestion] = useState('')
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      const input = { fontSize: 12, padding: 6, borderRadius: 6, border: '1px solid ' + C.border2, background: C.bg, color: C.text }
+      async function send() {
+        if (!question.trim()) return
+        setBusy('ask')
+        setError('')
+        try {
+          const result = await api('/projects/' + projectId + '/knowledge/ask', {
+            method: 'POST',
+            body: { question: question.trim(), applicationId: filters.applicationId || null, conversationId: conversationId || null },
+          })
+          setQuestion('')
+          setConversationId(result.conversationId)
+          conversations.reload()
+          onChanged()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      async function feedback(qaId, helpful) {
+        setBusy('fb-' + qaId)
+        setError('')
+        try {
+          await api('/projects/' + projectId + '/knowledge/ask/' + qaId + '/feedback', { method: 'POST', body: { helpful } })
+          detail.reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      async function gapJob(gapId) {
+        setBusy('gap-' + gapId)
+        setError('')
+        try {
+          await api('/projects/' + projectId + '/knowledge/gaps/' + gapId + '/job', { method: 'POST', body: {} })
+          onChanged()
+          onCompiled()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      const confidenceTone = (value) => (value >= 0.8 ? C.ok : value >= 0.6 ? C.warn : C.err)
+      const confidenceLabel = (value) => (value >= 0.8 ? '高' : value >= 0.6 ? '中' : '低')
+      const convRows = (conversations.data && conversations.data.conversations) || []
+      const messages = (detail.data && detail.data.conversation && detail.data.conversation.messages) || []
+      const currentTopic = detail.data && detail.data.conversation ? detail.data.conversation.topic : ''
+      const bubble = (message, index) => {
+        const mine = message.role === 'user'
+        const qa = message.qa || null
+        return h('div', { key: message.id || index, style: { display: 'flex', justifyContent: mine ? 'flex-end' : 'flex-start', marginBottom: 8 } }, [
+          h('div', {
+            key: 'b',
+            style: {
+              maxWidth: '92%', padding: '8px 10px', borderRadius: 10, fontSize: 12, lineHeight: 1.55,
+              background: mine ? C.brand : C.layer1, color: mine ? '#fff' : C.text,
+              border: mine ? 'none' : '1px solid ' + C.border,
+            },
+          }, [
+            mine ? h('div', { key: 't' }, message.content) : h('div', { key: 't' }, renderDocument(message.content)),
+            qa ? h('div', { key: 'm', style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 } }, [
+              qa.confidence != null ? h(Chip, { key: 'c', tone: confidenceTone(qa.confidence) }, '置信度 ' + confidenceLabel(qa.confidence)) : null,
+              (qa.citations || []).map((citation, cIndex) => h('div', { key: 'ci' + cIndex, style: { display: 'flex', gap: 4, alignItems: 'center', flexBasis: '100%', fontSize: 11 } }, [
+                h('code', { key: 'n', style: { color: mine ? '#fff' : C.sub } }, '[' + (cIndex + 1) + ']'),
+                citation.type === 'page'
+                  ? h(Btn, { key: 'p', small: true, onClick: () => openPage(citation.pageId) }, '《' + citation.title + '》V' + citation.version)
+                  : h('span', { key: 's', style: { color: mine ? '#fff' : C.sub } }, citation.title || citation.relPath),
+                citation.type === 'chunk'
+                  ? h(Btn, { key: 'o', small: true, onClick: () => openSourceFile(projectId, citation.relPath) }, '原文')
+                  : null,
+              ])),
+              (qa.gaps || []).map((gap) => h('div', { key: gap.id, style: { display: 'flex', gap: 6, alignItems: 'center', flexBasis: '100%', fontSize: 11 } }, [
+                h(Chip, { key: 't', tone: C.warn }, '缺口 · ' + gap.topic),
+                h(Btn, { key: 'j', small: true, busy: busy === 'gap-' + gap.id, onClick: () => gapJob(gap.id) }, '转编译任务'),
+              ])),
+              h('div', { key: 'f', style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 11 } }, [
+                h('span', { key: 'l', style: { color: mine ? '#fff' : C.sub } }, '有帮助吗？'),
+                h(Btn, {
+                  key: 'y', small: true, tone: qa.feedback === 'helpful' ? 'primary' : undefined,
+                  busy: busy === 'fb-' + qa.id, onClick: () => feedback(qa.id, true),
+                }, '有帮助'),
+                h(Btn, {
+                  key: 'n', small: true, tone: qa.feedback === 'unhelpful' ? 'primary' : undefined,
+                  busy: busy === 'fb-' + qa.id, onClick: () => feedback(qa.id, false),
+                }, '无帮助'),
+              ]),
+            ]) : null,
+          ]),
+        ])
+      }
+      return h('div', {
+        key: 'chat',
+        style: {
+          display: 'flex', flexDirection: 'column', gap: 8, width: 380, flexShrink: 0, alignSelf: 'flex-start',
+          position: 'sticky', top: 8, maxHeight: 'calc(100vh - 220px)',
+          background: C.layer1, border: '1px solid ' + C.border, borderRadius: T.radius.card, padding: 10, boxShadow: C.shadow,
+        },
+      }, [
+        h('div', { key: 'head', style: { display: 'flex', gap: 6, alignItems: 'center' } }, [
+          h('strong', { key: 't', style: { fontSize: 13, flex: 1 } }, '知识问答'),
+          h('span', { key: 'topic', style: { fontSize: 11, color: C.sub, flex: 2, textAlign: 'right', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, currentTopic || '新话题'),
+          h(Btn, {
+            key: 'new', small: true, onClick: () => { setConversationId(''); setQuestion('') },
+          }, '新话题'),
+        ]),
+        h('select', {
+          key: 'conv',
+          value: conversationId,
+          onChange: (event) => setConversationId(event.target.value),
+          style: Object.assign({}, input, { width: '100%' }),
+        }, [h('option', { key: '', value: '' }, '＋ 开始新话题')].concat(convRows.map((item) =>
+          h('option', { key: item.id, value: item.id }, (item.topic || '（无主题）') + ' · ' + item.messageCount + ' 条 · ' + fmt(item.updatedAt))))),
+        h('div', {
+          key: 'messages',
+          style: { flex: 1, overflowY: 'auto', minHeight: 260, maxHeight: '46vh', padding: '4px 2px' },
+        }, messages.length
+          ? messages.map(bubble)
+          : h(Empty, { key: 'e', text: '向知识库提问，可围绕一个主题持续追问。' })),
+        error ? h(Notice, { key: 'er', text: error, tone: 'error' }) : null,
+        h('div', { key: 'input', style: { display: 'flex', gap: 6 } }, [
+          h('input', {
+            key: 'i', placeholder: '提问（回车发送）', value: question,
+            onChange: (event) => setQuestion(event.target.value),
+            onKeyDown: (event) => { if (event.key === 'Enter') send() },
+            style: Object.assign({ flex: 1, minWidth: 0 }, input),
+          }),
+          h(Btn, { key: 'go', tone: 'primary', busy: busy === 'ask', disabled: !question.trim(), onClick: send }, '发送'),
+        ]),
+      ])
+    }
+
+    function KnowledgeAskView({ projectId, filters, setFilters, tick, onCompiled, openPage }) {
+      const history = useApi(projectId ? '/projects/' + projectId + '/knowledge/ask/history?_=' + tick : '')
+      const gaps = useApi(projectId ? '/projects/' + projectId + '/knowledge/gaps?_=' + tick : '')
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      async function gapJob(gapId) {
+        setBusy('gap-' + gapId)
+        setError('')
+        try {
+          await api('/projects/' + projectId + '/knowledge/gaps/' + gapId + '/job', { method: 'POST', body: {} })
+          gaps.reload()
+          onCompiled()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      async function feedback(qaId, helpful) {
+        setBusy('fb-' + qaId)
+        setError('')
+        try {
+          await api('/projects/' + projectId + '/knowledge/ask/' + qaId + '/feedback', { method: 'POST', body: { helpful } })
+          history.reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      const confidenceTone = (value) => (value >= 0.8 ? C.ok : value >= 0.6 ? C.warn : C.err)
+      const confidenceLabel = (value) => (value >= 0.8 ? '高' : value >= 0.6 ? '中' : '低')
+      const historyRows = (history.data && history.data.history) || []
+      const gapRows = (gaps.data && gaps.data.gaps) || []
+      const gapHead = ['缺口主题', '来源问题', '问过次数', '状态', '操作']
+      const histHead = ['问题', '置信度', '提问时间', '反馈']
+      return h('div', { style: { display: 'flex', gap: 14, alignItems: 'flex-start', flexWrap: 'wrap' } }, [
+        h('div', { key: 'left', style: { flex: 1, minWidth: 480, display: 'flex', flexDirection: 'column', gap: 12 } }, [
+          error ? h(Notice, { key: 'e', text: error, tone: 'error' }) : null,
+          h('div', { key: 'gaps', style: Object.assign({}, card, { padding: 0, overflow: 'hidden' }) }, [
+            h('div', { key: 't', style: { padding: '10px 12px', fontWeight: 600, fontSize: 13, borderBottom: '1px solid ' + C.border } }, '知识缺口（' + gapRows.length + '）'),
+            !gaps.data ? h('div', { key: 'l', style: { padding: 12 } }, h(Spinner)) : gapRows.length
+              ? h('div', { key: 'wrap', style: { overflowX: 'auto' } },
+                  h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
+                    h('thead', { key: 'h' }, h('tr', null, gapHead.map((text) => h('th', { key: text, style: kbTh }, text)))),
+                    h('tbody', { key: 'b' }, gapRows.map((gap) => h('tr', { key: gap.id }, [
+                      h('td', { key: 't', style: kbTd }, h(Chip, { tone: gap.status === 'open' ? C.warn : C.ok }, gap.topic)),
+                      h('td', { key: 'q', style: Object.assign({}, kbTd, kbMuted) }, gap.question || '—'),
+                      h('td', { key: 'n', style: Object.assign({}, kbTd, kbMuted) }, gap.askCount + ' 次'),
+                      h('td', { key: 's', style: kbTd }, h(Chip, { tone: gap.status === 'open' ? C.warn : C.idle }, gap.status === 'open' ? '未关闭' : '已关闭')),
+                      h('td', { key: 'x', style: kbTd }, gap.status === 'open'
+                        ? h(Btn, { small: true, busy: busy === 'gap-' + gap.id, onClick: () => gapJob(gap.id) }, '转编译任务')
+                        : h('span', { style: kbMuted }, '—')),
+                    ]))),
+                  ]))
+              : h('div', { key: 'e', style: { padding: '12px' } }, h(Empty, { text: '还没有知识缺口。问答未覆盖或低置信度的问题会自动归集到这里。' })),
+          ]),
+          h('div', { key: 'hist', style: Object.assign({}, card, { padding: 0, overflow: 'hidden' }) }, [
+            h('div', { key: 't', style: { padding: '10px 12px', fontWeight: 600, fontSize: 13, borderBottom: '1px solid ' + C.border } }, '问答历史（' + historyRows.length + '）'),
+            !history.data ? h('div', { key: 'l', style: { padding: 12 } }, h(Spinner)) : historyRows.length
+              ? h('div', { key: 'wrap', style: { overflowX: 'auto' } },
+                  h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
+                    h('thead', { key: 'h' }, h('tr', null, histHead.map((text) => h('th', { key: text, style: kbTh }, text)))),
+                    h('tbody', { key: 'b' }, historyRows.map((row) => h('tr', { key: row.id }, [
+                      h('td', { key: 'q', style: Object.assign({}, kbTd, { minWidth: 220 }) }, row.question),
+                      h('td', { key: 'c', style: kbTd }, h(Chip, { tone: confidenceTone(row.confidence) }, confidenceLabel(row.confidence))),
+                      h('td', { key: 'd', style: Object.assign({}, kbTd, kbMuted) }, fmt(row.createdAt)),
+                      h('td', { key: 'f', style: kbTd }, h('div', { style: { display: 'flex', gap: 6 } }, [
+                        h(Btn, {
+                          small: true, tone: row.feedback === 'helpful' ? 'primary' : undefined,
+                          busy: busy === 'fb-' + row.id, onClick: () => feedback(row.id, true),
+                        }, '有帮助'),
+                        h(Btn, {
+                          small: true, tone: row.feedback === 'unhelpful' ? 'primary' : undefined,
+                          busy: busy === 'fb-' + row.id, onClick: () => feedback(row.id, false),
+                        }, '无帮助'),
+                      ])),
+                    ]))),
+                  ]))
+              : h('div', { key: 'e', style: { padding: '12px' } }, h(Empty, { text: '还没有问答记录。' })),
+          ]),
+        ]),
+        h(KnowledgeChatPanel, { key: 'chat', projectId, filters, tick, onChanged: () => { history.reload(); gaps.reload() }, onCompiled, openPage }),
+      ])
+    }
+
+    function KnowledgeJobsView({ projectId, tick, onCompiled, openPage }) {
+      const list = useApi(projectId ? '/projects/' + projectId + '/wiki/jobs?_=' + tick : '')
+      const apps = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
+      const [applicationId, setApplicationId] = useState('')
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      const [notice, setNotice] = useState('')
+      const appOptions = ((apps.data && apps.data.applications) || []).map((item) => ({ value: item.id, label: item.name }))
+      const jobs = (list.data && list.data.jobs) || []
+      const active = jobs.some((job) => job.status === 'queued' || job.status === 'running')
+      useEffect(() => {
+        if (!active) return undefined
+        const timer = window.setInterval(() => { if (list.reload) list.reload() }, 3000)
+        return () => window.clearInterval(timer)
+      }, [active])
+      async function run(label, task) {
+        setBusy(label)
+        setError('')
+        setNotice('')
+        try {
+          await task()
+          list.reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      const stepTone = (status) => (status === 'done' ? C.ok : status === 'running' ? C.brand : status === 'failed' ? C.err : C.idle)
+      const stepLabel = (status) => ({ done: '完成', running: '进行中', failed: '失败', pending: '待开始' })[status] || status
+      const head = ['任务', '范围', '状态', '进展步骤', '创建时间', '操作']
+      const statsText = (job) => {
+        const stats = job.stats || {}
+        if (stats.gapId) return '缺口「' + (stats.topic || stats.gapId) + '」'
+        return '源文档 ' + (stats.sources != null ? stats.sources : job.sourceIds.length) + ' · 页面 ' + (stats.pages != null ? stats.pages : job.pages.length) + (stats.drafts != null ? ' · 草稿 ' + stats.drafts : '') + (stats.published != null ? ' · 已发布 ' + stats.published : '')
+      }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, [
+        h('div', { key: 'new', style: Object.assign({}, rowCss, { flexWrap: 'wrap' }) }, [
+          kbSelect(applicationId, setApplicationId, appOptions, '按产品范围（可选）'),
+          h(Btn, {
+            key: 'c', tone: 'primary', busy: busy === 'create',
+            onClick: () => run('create', async () => {
+              await api('/projects/' + projectId + '/wiki/jobs', { method: 'POST', body: { trigger: 'manual', applicationId: applicationId || null } })
+              setNotice('编译任务已创建（排队）。点击「启动」后内核按源文档结构生成页面草稿。')
+              onCompiled()
+            }),
+          }, '创建编译任务'),
+          h('span', { key: 'h', style: kbMuted }, '也可以在源文档 / Wiki 页面视图勾选范围后发起。'),
+          active ? h(Chip, { key: 'p', tone: C.brand }, '任务进行中，每 3 秒自动刷新') : null,
+        ]),
+        error ? h(Notice, { key: 'e', text: error, tone: 'error' }) : null,
+        notice ? h(Notice, { key: 'n', text: notice, tone: 'ok' }) : null,
+        !list.data ? h(Spinner, { key: 'l' }) : !jobs.length
+          ? h(Empty, { key: 'empty' }, '还没有编译任务。选择源文档或产品范围发起编译，任务草稿由人工确认后发布。')
+          : h('div', { key: 'wrap', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) },
+              h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
+                h('thead', { key: 'h' }, h('tr', null, head.map((text) => h('th', { key: text, style: kbTh }, text)))),
+                h('tbody', { key: 'b' }, jobs.map((job) => h('tr', { key: job.id }, [
+                  h('td', { key: 'i', style: kbTd }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } }, [
+                    h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, job.id),
+                    h(Chip, { key: 't', tone: C.idle }, KB_JOB_TRIGGERS[job.trigger] || job.trigger),
+                  ])),
+                  h('td', { key: 'r', style: Object.assign({}, kbTd, { minWidth: 180 }) }, h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } }, [
+                    h('span', { key: 's', style: { fontSize: T.font.meta } }, statsText(job)),
+                    job.applicationId ? h('code', { key: 'a', style: { fontSize: T.font.meta, color: C.sub } }, job.applicationId) : null,
+                    job.pages.length ? h('div', { key: 'p', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, job.pages.map((page) =>
+                      h('span', { key: page.id, style: { fontSize: 11, display: 'flex', gap: 4, alignItems: 'center' } }, [
+                        h('span', {
+                          key: 't', style: { color: page.status === 'missing' ? C.sub : C.brand, cursor: page.status === 'missing' ? 'default' : 'pointer' },
+                          onClick: () => { if (page.status !== 'missing') openPage(page.id) },
+                        }, page.title),
+                        page.status !== 'missing' ? h(Chip, { key: 's', tone: kbStatusTone(page.status) }, page.statusLabel || kbLabel(KB_PAGE_STATUSES, page.status)) : null,
+                      ]))) : null,
+                  ])),
+                  h('td', { key: 's', style: kbTd }, h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } }, [
+                    h(Chip, { key: 'st', tone: kbStatusTone(job.status) }, job.statusLabel || kbLabel(KB_JOB_STATUSES, job.status)),
+                    job.error ? h('span', { key: 'er', style: { fontSize: T.font.meta, color: C.err } }, job.error) : null,
+                  ])),
+                  h('td', { key: 'x', style: kbTd }, h('div', { key: 'steps', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                    (job.steps || []).map((step) => h('span', {
+                      key: step.seq,
+                      title: step.detail || step.name,
+                      style: { fontSize: 11, display: 'flex', gap: 4, alignItems: 'center' },
+                    }, [
+                      h('span', { key: 'd', style: { width: 7, height: 7, borderRadius: '50%', background: stepTone(step.status), display: 'inline-block' } }),
+                      h('span', { key: 'n', style: { color: C.sub } }, step.name + (step.status === 'done' ? '' : ' · ' + stepLabel(step.status))),
+                    ])))),
+                  h('td', { key: 'd', style: Object.assign({}, kbTd, kbMuted) }, job.createdAt ? fmt(job.createdAt) : '—'),
+                  h('td', { key: 'a', style: kbTd }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
+                    (job.status === 'queued' || job.status === 'failed')
+                      ? h(Btn, {
+                          key: 'st', small: true, tone: 'primary', busy: busy === 'start-' + job.id,
+                          onClick: () => run('start-' + job.id, () => api('/projects/' + projectId + '/wiki/jobs/' + job.id + '/start', { method: 'POST', body: {} })),
+                        }, '启动')
+                      : null,
+                    job.status === 'failed' && job.error !== '已取消'
+                      ? h(Btn, {
+                          key: 'rt', small: true, busy: busy === 'retry-' + job.id,
+                          onClick: () => run('retry-' + job.id, () => api('/projects/' + projectId + '/wiki/jobs/' + job.id + '/retry', { method: 'POST', body: {} })),
+                        }, '重试')
+                      : null,
+                    job.status === 'queued'
+                      ? h(Btn, {
+                          key: 'cc', small: true, danger: true, busy: busy === 'cancel-' + job.id,
+                          onClick: () => run('cancel-' + job.id, () => api('/projects/' + projectId + '/wiki/jobs/' + job.id + '/cancel', { method: 'POST', body: {} })),
+                        }, '取消')
+                      : null,
+                    job.status === 'review'
+                      ? h(Btn, {
+                          key: 'pb', small: true, tone: 'primary', busy: busy === 'pub-' + job.id,
+                          onClick: () => run('pub-' + job.id, async () => {
+                            const result = await api('/projects/' + projectId + '/wiki/jobs/' + job.id + '/publish', { method: 'POST', body: {} })
+                            setNotice('已发布 ' + (result.pages || []).length + ' 个页面。')
+                            onCompiled()
+                          }),
+                        }, '发布页面')
+                      : null,
+                  ])),
+                ]))),
+              ])),
+      ])
+    }
+
+    function KnowledgePanel({ projectId }) {
+      const [tab, setTab] = useState('sources')
+      const [filters, setFilters] = useState({ origin: '', applicationId: '', status: '', pageType: '', q: '' })
+      const [tick, setTick] = useState(0)
+      const [pageId, setPageId] = useState('')
+      const coverage = useApi(projectId ? '/projects/' + projectId + '/knowledge/coverage?_=' + tick : '')
+      const setFilter = (key) => (value) => setFilters((prev) => Object.assign({}, prev, { [key]: value }))
+      const bump = () => setTick((value) => value + 1)
+      const tabs = [
+        { key: 'sources', label: '源文档' },
+        { key: 'pages', label: 'Wiki 页面' },
+        { key: 'tree', label: '主题' },
+        { key: 'graph', label: '图谱' },
+        { key: 'ask', label: '问答' },
+        { key: 'jobs', label: '编译任务' },
+      ]
+      const stats = coverage.data || {}
+      const viewProps = { projectId, filters, setFilters: setFilter, tick, onCompiled: bump, openPage: setPageId }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, [
+        h('div', { key: 'head', style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' } }, [
+          h(SegmentedTabs, { key: 't', items: tabs, value: tab, onChange: setTab }),
+          stats.sources ? h('span', { key: 'c', style: { fontSize: 11, color: C.sub } },
+            '源文档 ' + stats.sources.total + ' · Wiki 页面 ' + (stats.pages ? stats.pages.total : 0) + ' · 缺口 ' + (stats.gaps ? stats.gaps.length : 0)) : null,
+        ]),
+        tab === 'sources' ? h(KnowledgeSourcesView, Object.assign({ key: 'sources' }, viewProps)) : null,
+        tab === 'pages' ? h(KnowledgePagesView, Object.assign({ key: 'pages' }, viewProps)) : null,
+        tab === 'tree' ? h(KnowledgeTreeView, { key: 'tree', projectId, tick, openPage: setPageId }) : null,
+        tab === 'graph' ? h(KnowledgeGraphView, { key: 'graph', projectId, tick, openPage: setPageId }) : null,
+        tab === 'ask' ? h(KnowledgeAskView, Object.assign({ key: 'ask' }, viewProps)) : null,
+        tab === 'jobs' ? h(KnowledgeJobsView, { key: 'jobs', projectId, tick, onCompiled: bump, openPage: setPageId }) : null,
+        pageId ? h(WikiPageModal, { key: 'modal', projectId, pageId, tick, onClose: () => setPageId(''), onChanged: bump }) : null,
       ])
     }
 
@@ -4482,341 +5770,45 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    const BASELINE_INSTRUCTION = '请生成当前项目的产品基线：先调用 pmdesk_query（kind=knowledge）读取全部上传材料（功能清单、操作手册）、已上线需求的文档与既有产品基线，再以 publish_baseline 提案提交 Markdown 文档，包含系统现状、功能清单、角色与流程、接口与约束、与材料的差异，以及依据材料清单。不要直接写文件，等待我确认。'
 
-    // The product baseline is knowledge the assistant distills from every upload
-    // and every shipped requirement; the card only drives the session and gates
-    // the write behind an explicit confirmation.
-    function KnowledgeBaseCard({ projectId, onChanged }) {
-      const knowledge = useApi(projectId ? '/projects/' + projectId + '/knowledge' : '')
+
+    /** 维护上传文档与产品的关联（可多选）。 */
+    function DocProductsModal({ projectId, doc, onClose, onSaved }) {
+      const appsApi = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
+      const current = useApi(projectId && doc ? '/projects/' + projectId + '/doc-products?relPath=' + encodeURIComponent(doc.relPath) : '')
       const [busy, setBusy] = useState('')
-      const [error, setError] = useState('')
-      const [notice, setNotice] = useState(null)
-      const [preview, setPreview] = useState(null)
-      const data = knowledge.data || {}
-      const stats = data.stats || {}
-      const uploads = data.uploads || []
-      const pending = (data.pending || [])[0] || null
-      const baseline = data.baseline || null
-
-      function reload() {
-        if (knowledge.reload) knowledge.reload()
-        if (onChanged) onChanged()
-      }
-
-      async function generate() {
-        setBusy('gen'); setError(''); setNotice(null)
+      const [error, setError] = useState(null)
+      const [picked, setPicked] = useState(null)
+      const products = (appsApi.data && appsApi.data.applications) || []
+      const currentIds = ((current.data && current.data.products) || []).map((item) => item.id)
+      const value = picked === null ? currentIds : picked
+      async function save() {
+        setBusy('save')
+        setError(null)
         try {
-          await api('/session/project/say', { method: 'POST', body: { projectId, text: BASELINE_INSTRUCTION } })
-          setNotice({ text: '已把生成任务发给项目助手：它会汇总上传材料与已上线需求文档，产出草稿后停在「待确认」，由你写入。', tone: 'ok' })
+          await api('/projects/' + projectId + '/doc-products', {
+            method: 'PUT',
+            body: { relPath: doc.relPath, productIds: value },
+          })
+          onSaved()
         } catch (err) {
           setError(err.message)
         } finally {
           setBusy('')
         }
       }
-
-      async function viewPending() {
-        setError('')
-        try {
-          const body = await api('/proposals/' + pending.id + '/view')
-          setPreview(body.proposal || null)
-        } catch (err) {
-          setError(err.message)
-        }
-      }
-
-      async function confirmPending() {
-        setBusy('apply'); setError(''); setNotice(null)
-        try {
-          await api('/proposals/' + pending.id + '/apply', { method: 'POST', body: {} })
-          setPreview(null)
-          setNotice({ text: '产品基线已写入知识库，后续生成会以它为对照。', tone: 'ok' })
-          reload()
-        } catch (err) {
-          setError(err.message)
-        } finally {
-          setBusy('')
-        }
-      }
-
-      async function discardPending() {
-        setBusy('discard'); setError(''); setNotice(null)
-        try {
-          await api('/proposals/' + pending.id + '/discard', { method: 'POST', body: {} })
-          setPreview(null)
-          setNotice({ text: '已放弃这份草稿，磁盘上没有写入任何内容。', tone: 'ok' })
-          reload()
-        } catch (err) {
-          setError(err.message)
-        } finally {
-          setBusy('')
-        }
-      }
-
-      function baselineUrl(item) {
-        const app = item.applicationId ? '&applicationId=' + encodeURIComponent(item.applicationId) : ''
-        return '/previews/doc?projectId=' + encodeURIComponent(projectId) + '&path=' + encodeURIComponent(item.relPath) + app
-      }
-
-      return h('div', { style: Object.assign({}, card, { display: 'flex', flexDirection: 'column', gap: 10 }) }, [
-        h('div', { key: 'head', style: Object.assign({}, rowCss, { justifyContent: 'space-between' }) }, [
-          h('div', { key: 'l', style: rowCss }, [
-            h('strong', { key: 't', style: { fontSize: T.font.sub } }, '产品基线'),
-            h(Chip, { key: 'ai', tone: C.violet }, 'AI 归纳'),
-            h('span', { key: 's', style: { fontSize: T.font.meta, color: C.sub } }, '由项目助手读取上传材料与已上线需求后归纳，确认后写入'),
-          ]),
-          h('div', { key: 'r', style: rowCss }, [
-            h(Btn, { key: 'gen', tone: 'primary', busy: busy === 'gen', onClick: generate }, '生成产品基线'),
-            h(Btn, { key: 'r', onClick: reload }, '刷新'),
-          ]),
-        ]),
-        h('div', { key: 'stats', style: Object.assign({}, rowCss, { gap: 8 }) }, [
-          h(Chip, { key: 'u', tone: C.idle }, '上传材料 ' + (stats.uploads || 0)),
-          h(Chip, { key: 'a', tone: C.idle }, '覆盖应用 ' + (stats.applications || 0)),
-          h(Chip, { key: 's', tone: C.idle }, '已上线需求 ' + (stats.shipped || 0)),
-          pending ? h(Chip, { key: 'p', tone: C.warn }, '待确认草稿 1') : null,
-        ]),
-        baseline
-          ? h('div', { key: 'latest', style: Object.assign({}, rowCss, { gap: 8, fontSize: T.font.small }) }, [
-              h('span', { key: 'l', style: { color: C.sub } }, '最新基线'),
-              h('span', { key: 'n' }, baseline.name),
-              h('span', { key: 'd', style: { color: C.sub } }, fmt(baseline.updatedAt)),
-              h(Btn, { key: 'o', small: true, onClick: () => openPreview(baselineUrl(baseline)) }, '预览'),
-            ])
-          : h('div', { key: 'none', style: { fontSize: T.font.small, color: C.sub } }, '还没有产品基线。生成后会先以草稿形式停在这里。'),
-        uploads.length
-          ? h('div', { key: 'files', style: Object.assign({}, rowCss, { gap: 6 }) },
-              uploads.slice(0, 12).map((item) => h(Chip, { key: item.relPath, tone: C.brand }, item.name))
-                .concat(uploads.length > 12 ? [h('span', { key: 'more', style: { fontSize: T.font.meta, color: C.sub } }, '等 ' + uploads.length + ' 份材料')] : []))
-          : h('div', { key: 'nofiles', style: { fontSize: T.font.small, color: C.sub } }, '还没有上传材料：可在「设置 → 项目记忆」上传功能清单、操作手册或需求规格说明书。'),
-        pending ? h('div', { key: 'pending', style: Object.assign({}, card, { padding: 10, border: '1px solid ' + C.border2, background: C.bg }) }, [
-          h('div', { key: 'h', style: Object.assign({}, rowCss, { justifyContent: 'space-between' }) }, [
-            h('span', { key: 't', style: { fontSize: T.font.small, fontWeight: 600 } }, '待确认草稿' + (pending.name ? '：' + pending.name : '')),
-            h('span', { key: 'd', style: { fontSize: T.font.meta, color: C.sub } }, fmt(pending.createdAt)),
-          ]),
-          pending.summary ? h('div', { key: 's', style: { fontSize: T.font.meta, color: C.sub, marginTop: 4 } }, pending.summary) : null,
-          h('pre', { key: 'c', style: { whiteSpace: 'pre-wrap', fontSize: T.font.meta, lineHeight: 1.55, background: C.layer1, padding: 8, borderRadius: 6, maxHeight: 160, overflow: 'auto', margin: '6px 0' } }, pending.contentPreview || ''),
-          (pending.basis || []).length
-            ? h('div', { key: 'b', style: { fontSize: T.font.meta, color: C.sub, marginBottom: 6 } }, '依据：' + pending.basis.join('、'))
-            : null,
-          h('div', { key: 'a', style: rowCss }, [
-            h(Btn, { key: 'v', small: true, onClick: viewPending }, '预览全文'),
-            h(Btn, { key: 'ok', small: true, tone: 'primary', busy: busy === 'apply', onClick: confirmPending }, '确认写入'),
-            h(Btn, { key: 'no', small: true, onClick: discardPending, busy: busy === 'discard' }, '放弃'),
-          ]),
-        ]) : null,
-        notice ? h(Notice, { key: 'ok', text: notice.text, tone: notice.tone }) : null,
-        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError('') }) : null,
-        preview ? h(Modal, {
-          key: 'preview',
-          title: '产品基线草稿',
-          wide: true,
-          onClose: () => setPreview(null),
-          footer: [
-            h(Btn, { key: 'no', onClick: discardPending, busy: busy === 'discard' }, '放弃草稿'),
-            h(Btn, { key: 'ok', tone: 'primary', busy: busy === 'apply', onClick: confirmPending }, '确认写入'),
-          ],
-        }, h('pre', { style: { whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: 1.6, background: C.bg, padding: 10, borderRadius: 6, maxHeight: '60vh', overflow: 'auto' } },
-          (preview.payload && preview.payload.content) || '（草稿正文为空）')) : null,
-      ])
-    }
-
-    function DeliverablesPanel({ projectId }) {
-      const [pageSize, setPageSize] = useState(function () {
-        try {
-          const saved = Number(window.localStorage.getItem('pmdesk.deliverablesPageSize'))
-          if ([10, 20, 50, 100].includes(saved)) return saved
-        } catch (error) { /* localStorage may be unavailable */ }
-        return 20
-      })
-      const [category, setCategory] = useState('all')
-      const [draftKeyword, setDraftKeyword] = useState('')
-      const [keyword, setKeyword] = useState('')
-      const [iterationId, setIterationId] = useState('')
-      const [pm, setPm] = useState('')
-      const [from, setFrom] = useState('')
-      const [to, setTo] = useState('')
-      const [page, setPage] = useState(1)
-      const [detail, setDetail] = useState(null)
-      const [error, setError] = useState('')
-      const [busy, setBusy] = useState('')
-      const query = '?limit=' + pageSize + '&offset=' + ((page - 1) * pageSize) +
-        '&category=' + encodeURIComponent(category) +
-        (keyword ? '&keyword=' + encodeURIComponent(keyword) : '') +
-        (iterationId ? '&iterationId=' + encodeURIComponent(iterationId) : '') +
-        (pm ? '&pm=' + encodeURIComponent(pm) : '') +
-        (from ? '&from=' + encodeURIComponent(from) : '') +
-        (to ? '&to=' + encodeURIComponent(to) : '')
-      const list = useApi(projectId ? '/projects/' + projectId + '/deliverables' + query : '')
-      useEffect(() => { setPage(1) }, [category, keyword, iterationId, pm, from, to, pageSize])
-      function changePageSize(size) {
-        setPageSize(size)
-        try { window.localStorage.setItem('pmdesk.deliverablesPageSize', String(size)) } catch (error) { /* ignore */ }
-      }
-      const data = list.data || {}
-      const items = data.items || []
-      const counts = data.counts || {}
-      const tabs = data.categories || [
-        { key: 'all', label: '全部' }, { key: 'flowchart', label: '流程图' }, { key: 'prototype', label: '原型' },
-        { key: 'spec', label: '需求规格说明书' }, { key: 'feature-list', label: '功能清单' },
-        { key: 'manual', label: '操作手册' }, { key: 'other', label: '其它' },
-      ]
-      const options = data.options || {}
-      const hasFilters = Boolean(keyword || iterationId || pm || from || to)
-
-      async function open(item) {
-        setError('')
-        try {
-          setDetail(await api('/projects/' + projectId + '/deliverables/' + item.kind + '/' + item.id))
-        } catch (err) {
-          setError(err.message)
-        }
-      }
-      function docFilePath(item) {
-        const app = item.doc.applicationId ? '&applicationId=' + encodeURIComponent(item.doc.applicationId) : ''
-        return '/previews/doc?projectId=' + encodeURIComponent(projectId) + '&path=' + encodeURIComponent(item.doc.relPath) + app
-      }
-      const HTML_KINDS = { spec: 1, 'iteration-spec': 1, flowchart: 1, prototype: 1, analysis: 1 }
-      function preview(item) {
-        if (item.doc) {
-          if (!item.doc.previewable) return word(item)
-          return openPreview(docFilePath(item))
-        }
-        if (HTML_KINDS[item.kind]) return openPreview(previewPathOf(item.kind, { id: item.id }))
-        return open(item)
-      }
-      async function word(item) {
-        setError('')
-        try {
-          if (item.doc) return await downloadFile('/projects/' + projectId + '/docs/file?path=' + encodeURIComponent(item.doc.relPath) + (item.doc.applicationId ? '&applicationId=' + encodeURIComponent(item.doc.applicationId) : ''), item.title + '.' + item.format)
-          if (item.kind === 'spec' || item.kind === 'iteration-spec') {
-            return await downloadFile('/projects/' + projectId + '/deliverables/' + item.kind + '/' + item.id + '/word', item.title + '.docx')
-          }
-          return setError('该产物没有 Word 版本，可在详情中导出 HTML / Markdown / JSON。')
-        } catch (err) {
-          setError(err.message)
-        }
-      }
-      async function exportItem(item, format) {
-        setBusy(item.kind + '-' + item.id + '-' + format)
-        setError('')
-        try {
-          const body = await api('/projects/' + projectId + '/deliverables/' + item.kind + '/' + item.id + '/export', { method: 'POST', body: { format } })
-          await downloadFile('/projects/' + projectId + '/exports/' + body.exportId + '/download', body.fileName)
-          if (list.reload) list.reload()
-        } catch (err) {
-          setError(err.message)
-        } finally {
-          setBusy('')
-        }
-      }
-      function clearFilters() {
-        setDraftKeyword(''); setKeyword(''); setIterationId(''); setPm(''); setFrom(''); setTo('')
-      }
-
-      const th = { textAlign: 'left', fontWeight: 500, fontSize: T.font.meta, color: C.sub, padding: '0 10px', height: 36, borderBottom: '1px solid ' + C.border, whiteSpace: 'nowrap' }
-      const td = { fontSize: T.font.small, padding: '10px', borderBottom: '1px solid ' + C.border, verticalAlign: 'top' }
-      const muted = { fontSize: T.font.meta, color: C.sub }
-      const head = ['类型', '产物', '所属需求', '迭代', '产品经理', '版本/状态', '创建时间', '更新时间', '操作']
-
-      function row(item) {
-        const stamp = item.stale ? ' · 待更新' : ''
-        return h('tr', { key: item.kind + ':' + item.id }, [
-          h('td', { key: 'k', style: td }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
-            h(Chip, { key: 'c', tone: C.idle }, item.kindLabel || item.kind),
-            item.doc ? h(Chip, { key: 'd', tone: C.brand }, '上传') : null,
-          ])),
-          h('td', { key: 't', style: Object.assign({}, td, { minWidth: 220 }) }, [
-            h('div', { key: 'n', style: { fontWeight: 500 } }, item.title || '未命名产物'),
-            item.doc ? h('div', { key: 's', style: muted }, (item.doc.applicationName || '全局') + ' · ' + item.doc.sectionLabel + (item.doc.previewable ? '' : ' · 不可预览')) : null,
-          ]),
-          h('td', { key: 'r', style: td }, item.requirementCode
-            ? h('div', null, [
-                h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.brand } }, item.requirementCode),
-                h('div', { key: 't', style: muted }, item.requirementTitle || ''),
-              ])
-            : h('span', { style: muted }, '—')),
-          h('td', { key: 'i', style: td }, item.iterationName || h('span', { style: muted }, '—')),
-          h('td', { key: 'p', style: td }, item.productManager || h('span', { style: muted }, '—')),
-          h('td', { key: 'v', style: td }, item.version ? 'V' + item.version + ' · ' + (item.status || '') + stamp : (item.status || '—')),
-          h('td', { key: 'ca', style: Object.assign({}, td, muted) }, item.createdAt ? fmt(item.createdAt) : '—'),
-          h('td', { key: 'ua', style: Object.assign({}, td, muted) }, item.updatedAt ? fmt(item.updatedAt) : '—'),
-          h('td', { key: 'x', style: td }, h('div', { style: { display: 'flex', gap: 6 } }, [
-            h(Btn, { key: 'p', small: true, onClick: () => preview(item) }, item.doc && !item.doc.previewable ? '下载' : '预览'),
-            h(Btn, { key: 'w', small: true, onClick: () => word(item) }, 'Word'),
-          ])),
-        ])
-      }
-
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } }, [
-        h(KnowledgeBaseCard, { key: 'kb', projectId, onChanged: () => { if (list.reload) list.reload() } }),
-        h('div', { key: 'tabs', style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
-          tabs.map((tab) => h('button', {
-            key: tab.key,
-            type: 'button',
-            onClick: () => setCategory(tab.key),
-            style: {
-              fontSize: T.font.body,
-              height: 30,
-              padding: '0 12px',
-              borderRadius: T.radius.pill,
-              border: '1px solid ' + (category === tab.key ? 'transparent' : C.border2),
-              background: category === tab.key ? C.text : C.layer1,
-              color: category === tab.key ? C.onPrimary : C.text,
-              cursor: 'pointer',
-            },
-          }, tab.label + ' ' + (counts[tab.key] ?? 0)))
-            .concat([h('span', { key: 'sp', style: { flex: 1 } }),
-              h(Btn, { key: 'r', small: true, onClick: () => list.reload() }, '刷新')])),
-        h('div', { key: 'bar', style: Object.assign({}, rowCss, { flexWrap: 'wrap' }) }, [
-          h('input', {
-            key: 'k',
-            placeholder: '搜索需求编号/标题/产物，回车查询',
-            value: draftKeyword,
-            onChange: (e) => setDraftKeyword(e.target.value),
-            onKeyDown: (e) => { if (e.key === 'Enter') setKeyword(draftKeyword.trim()) },
-            style: Object.assign({ width: 240 }, inputCss),
-          }),
-          h(Btn, { key: 'q', small: true, onClick: () => setKeyword(draftKeyword.trim()) }, '搜索'),
-          h('select', { key: 'i', value: iterationId, onChange: (e) => setIterationId(e.target.value), style: inputCss },
-            [h('option', { key: 'all', value: '' }, '全部迭代')].concat((options.iterations || []).map((it) =>
-              h('option', { key: it.id, value: it.id }, it.name)))),
-          h('select', { key: 'p', value: pm, onChange: (e) => setPm(e.target.value), style: inputCss },
-            [h('option', { key: 'all', value: '' }, '全部产品经理')].concat((options.productManagers || []).map((name) =>
-              h('option', { key: name, value: name }, name)))),
-          h('input', { key: 'f', type: 'date', value: from, onChange: (e) => setFrom(e.target.value), style: inputCss }),
-          h('span', { key: 'dash', style: muted }, '至'),
-          h('input', { key: 't', type: 'date', value: to, onChange: (e) => setTo(e.target.value), style: inputCss }),
-          h('span', { key: 'n', style: muted }, '共 ' + (data.total || 0) + ' 项'),
-          hasFilters ? h(Btn, { key: 'c', small: true, onClick: clearFilters }, '清空筛选') : null,
-        ]),
-        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError('') }) : null,
-        !list.data ? h(Spinner, { key: 'l' }) : items.length === 0
-          ? h(Empty, { key: 'empty', text: hasFilters ? '没有匹配的产物，可清空筛选后重试。' : '暂无产物：生成需求文档或在项目记忆中上传文档后会出现在这里。' })
-          : h('div', { key: 'table' }, [
-              h('div', { key: 'wrap', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) },
-                h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
-                  h('thead', { key: 'h' }, h('tr', null, head.map((text) => h('th', { key: text, style: th }, text)))),
-                  h('tbody', { key: 'b' }, items.map(row)),
-                ])),
-              h(Pager, {
-                key: 'pg', page, total: data.total || 0, size: pageSize,
-                onChange: setPage, alwaysShow: true,
-                sizeOptions: [10, 20, 50, 100], onSizeChange: changePageSize,
-              }),
-            ]),
-        detail ? h(Modal, {
-          key: 'detail',
-          title: (detail.item?.title || '交付物') + ' · ' + (detail.item?.kindLabel || ''),
-          onClose: () => setDetail(null),
-          wide: true,
-          footer: detail.item && detail.item.kind !== 'export' ? [
-            h(Btn, { key: 'h', busy: busy === detail.item.kind + '-' + detail.item.id + '-html', onClick: () => exportItem(detail.item, 'html') }, '导出 HTML'),
-            h(Btn, { key: 'm', busy: busy === detail.item.kind + '-' + detail.item.id + '-markdown', onClick: () => exportItem(detail.item, 'markdown') }, '导出 Markdown'),
-            h(Btn, { key: 'j', busy: busy === detail.item.kind + '-' + detail.item.id + '-json', onClick: () => exportItem(detail.item, 'json') }, '导出 JSON'),
-          ] : null,
-        }, h(DeliverablePreview, { detail, projectId })) : null,
+      return h(Modal, {
+        title: '关联产品 · ' + doc.name,
+        onClose,
+        footer: h(Btn, { key: 's', small: true, tone: 'primary', busy: busy === 'save', onClick: save }, '保存'),
+      }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError(null) }) : null,
+        h('div', { key: 'h', style: { fontSize: 12, color: C.sub, marginBottom: 4 } }, doc.relPath),
+        h('div', { key: 't', style: { fontSize: 12, color: C.sub, marginBottom: 10 } },
+          '整理记忆时，助手会优先读取与本产品关联的上传文档；一个文档可关联多个产品。'),
+        products.length
+          ? h(ProductPickChips, { key: 'p', products, value, onChange: setPicked })
+          : h('div', { key: 'n', style: { fontSize: 12, color: C.sub } }, '项目还没有产品，先在「项目记忆」页登记产品。'),
       ])
     }
 
@@ -5238,17 +6230,40 @@ window.__ModuleLoader__.load({
     }
 
     function AuditsPanel({ projectId }) {
-      const data = useApi(projectId ? '/projects/' + projectId + '/audits?limit=100' : '')
+      const [pageSize, setPageSize] = useState(function () {
+        try {
+          const saved = Number(window.localStorage.getItem('pmdesk.auditsPageSize'))
+          if ([10, 20, 50, 100].includes(saved)) return saved
+        } catch (error) { /* ignore */ }
+        return 20
+      })
+      const [action, setAction] = useState('')
+      const [draftAction, setDraftAction] = useState('')
+      const [page, setPage] = useState(1)
+      const query = '?limit=' + pageSize + '&offset=' + ((page - 1) * pageSize)
+        + (action ? '&action=' + encodeURIComponent(action) : '')
+      const data = useApi(projectId ? '/projects/' + projectId + '/audits' + query : '')
+      useEffect(() => { setPage(1) }, [action, pageSize])
       if (!projectId) return h(Empty, { text: '先选择一个项目。' })
       if (!data.data) return data.error ? h(Notice, { text: data.error, tone: 'error' }) : h(Spinner)
       const rows = data.data.audits || []
+      const total = Number(data.data.total) || 0
       return h('div', { style: card }, [
-        h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', marginBottom: T.space.md } }, [
+        h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: T.space.md } }, [
           h('strong', { key: 't', style: { fontSize: T.font.sub } }, '审计记录'),
-          h('span', { key: 'c', style: { marginLeft: 8, fontSize: T.font.meta, color: C.sub } }, '最近 ' + rows.length + ' 条'),
+          h('span', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, '共 ' + total + ' 条'),
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          h('input', {
+            key: 'f', value: draftAction, placeholder: '动作过滤（精确匹配）',
+            onChange: (event) => setDraftAction(event.target.value),
+            onKeyDown: (event) => { if (event.key === 'Enter') setAction(String(draftAction).trim()) },
+            style: { width: 220, padding: '6px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 12 },
+          }),
+          h(Btn, { key: 'q', small: true, onClick: () => setAction(String(draftAction).trim()) }, '筛选'),
+          action ? h(Btn, { key: 'cl', small: true, onClick: () => { setDraftAction(''); setAction('') } }, '清除') : null,
         ]),
         rows.length === 0
-          ? h(Empty, { key: 'e', text: '还没有审计记录。' })
+          ? h(Empty, { key: 'e', text: action ? '没有匹配的审计记录。' : '还没有审计记录。' })
           : h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column' } },
               rows.map((row) =>
                 h('div', {
@@ -5261,6 +6276,15 @@ window.__ModuleLoader__.load({
                     (row.objectType || '') + (row.objectId ? ' · ' + row.objectId : '')),
                   h('code', { key: 'u', style: { fontSize: T.font.meta, color: C.sub } }, row.userId || ''),
                 ]))),
+        h(Pager, {
+          key: 'pg', total, size: pageSize, page,
+          onChange: setPage,
+          sizeOptions: [10, 20, 50, 100],
+          onSizeChange: (size) => {
+            setPageSize(size)
+            try { window.localStorage.setItem('pmdesk.auditsPageSize', String(size)) } catch (error) { /* ignore */ }
+          },
+        }),
       ])
     }
 
@@ -5302,17 +6326,479 @@ window.__ModuleLoader__.load({
     }
     const UPLOAD_ACCEPT = '.md,.markdown,.txt,.html,.htm,.json,.csv,.doc,.pdf,.docx,.xlsx,.png,.jpg,.jpeg,.gif,.webp'
 
+    /** 记忆卡通用片段：状态、契约说明、待确认记忆与来源补充入口。 */
+    const MEMORY_STATUS_LABEL = { active: '当前', stale: '待更新', missing: '未生成' }
+    const MEMORY_STATUS_TONE = (status) => (status === 'active' ? C.ok : status === 'stale' ? C.warn : C.idle)
+
+    /** 关联产品多选：一组可切换的产品 chip。 */
+    function ProductPickChips({ products, value, onChange }) {
+      const toggle = (id) => {
+        const next = value.includes(id) ? value.filter((item) => item !== id) : value.concat([id])
+        onChange(next)
+      }
+      return h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+        products.map((product) => {
+          const on = value.includes(product.id)
+          return h('button', {
+            key: product.id,
+            type: 'button',
+            onClick: () => toggle(product.id),
+            style: {
+              fontSize: 12,
+              padding: '3px 10px',
+              borderRadius: T.radius.pill,
+              cursor: 'pointer',
+              border: '1px solid ' + (on ? 'transparent' : C.border2),
+              background: on ? C.brand : C.layer1,
+              color: on ? C.onPrimary : C.text,
+            },
+          }, product.name)
+        }))
+    }
+
+    /** 待确认记忆弹框：查看会话生成的提案，逐条或批量采纳/拒绝。 */
+    function ConfirmMemoryModal({ projectId, applicationId, kind, label, items, onReload, onClose }) {
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState(null)
+      const [expanded, setExpanded] = useState('')
+      const scoped = items.filter((item) => item.kind === kind)
+      const pending = scoped.filter((item) => item.status === 'pending')
+      const decided = scoped.filter((item) => item.status !== 'pending')
+      const statusLabel = { applied: '已采纳', discarded: '已拒绝', failed: '失败', superseded: '已作废' }
+
+      async function decide(ids, decision) {
+        if (!ids.length) return
+        const key = ids.length === 1 ? ids[0] + '-' + decision : 'all-' + decision
+        setBusy(key)
+        setError(null)
+        try {
+          const result = await api('/projects/' + projectId + '/memory/proposals/decide', {
+            method: 'POST',
+            body: { ids, decision },
+          })
+          const done = decision === 'apply' ? result.applied : result.discarded
+          const failed = result.results.filter((row) => !row.ok)
+          if (failed.length) {
+            setError((decision === 'apply' ? '采纳' : '拒绝') + '成功 ' + done + ' 条，失败 ' + failed.length + ' 条：' + failed.map((row) => row.error).join('；'))
+          }
+          onReload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      function itemCard(item) {
+        const open = expanded === item.id
+        return h('div', { key: item.id, style: { border: '1px solid ' + C.border, borderRadius: T.radius.box, padding: '10px 12px', background: C.layer1 } }, [
+          h('div', { key: 'r1', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
+            h('strong', { key: 's', style: { fontSize: 13, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.summary || '（无摘要）'),
+            h(Chip, { key: 'src', tone: item.source === 'agent' ? C.brand : C.idle }, item.source === 'agent' ? '会话' : '页面'),
+            h('span', { key: 't', style: { fontSize: T.font.meta, color: C.sub } }, fmt(item.createdAt)),
+          ]),
+          h('div', { key: 'r2', style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 } }, [
+            h(Btn, { key: 'x', small: true, onClick: () => setExpanded(open ? '' : item.id) }, open ? '收起内容' : '查看内容'),
+            h('span', { key: 'sp', style: { flex: 1 } }),
+            h(Btn, {
+              key: 'd', small: true, busy: busy === item.id + '-discard',
+              onClick: () => decide([item.id], 'discard'),
+            }, '拒绝'),
+            h(Btn, {
+              key: 'a', small: true, tone: 'primary', busy: busy === item.id + '-apply',
+              onClick: () => decide([item.id], 'apply'),
+            }, '采纳'),
+          ]),
+          open
+            ? h('div', { key: 'body', style: { marginTop: 8 } }, [
+                h('pre', { key: 'c', style: { whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: 1.6, background: C.bg, padding: 10, borderRadius: 6, maxHeight: 300, overflow: 'auto' } },
+                  item.content || '（正文为空）'),
+                item.basis && item.basis.length
+                  ? h('div', { key: 'b', style: { marginTop: 6, fontSize: 11, color: C.sub } },
+                      '依据：' + item.basis.map((entry) => (typeof entry === 'string' ? entry : entry.name || entry.title || JSON.stringify(entry))).join('、'))
+                  : null,
+              ])
+            : null,
+        ])
+      }
+
+      return h(Modal, { title: '待确认记忆 · ' + label, onClose, wide: true }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError(null) }) : null,
+        h('div', { key: 'hint', style: { fontSize: 12, color: C.sub, marginBottom: 10, lineHeight: 1.6 } },
+          '会话生成的记忆提案在这里确认：采纳后写入工作区对应 Markdown 文件并成为正式版本；拒绝仅标记，不写文件。'),
+        pending.length
+          ? h('div', { key: 'p', style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+              h('div', { key: 'bar', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
+                h('strong', { key: 't', style: { fontSize: 13, flex: 1 } }, '待确认（' + pending.length + '）'),
+                h(Btn, { key: 'ra', small: true, busy: busy === 'all-discard', onClick: () => decide(pending.map((item) => item.id), 'discard') }, '全部拒绝'),
+                h(Btn, { key: 'aa', small: true, tone: 'primary', busy: busy === 'all-apply', onClick: () => decide(pending.map((item) => item.id), 'apply') }, '全部采纳'),
+              ]),
+              pending.map(itemCard),
+            ])
+          : h(Empty, { key: 'np', text: '当前没有待确认的提案。' }),
+        decided.length
+          ? h('div', { key: 'd', style: { marginTop: 14, display: 'flex', flexDirection: 'column', gap: 6 } }, [
+              h('strong', { key: 't', style: { fontSize: 13, marginBottom: 2 } }, '已处理（' + decided.length + '）'),
+              decided.map((item) => h('div', { key: item.id, style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: C.sub } }, [
+                h(Chip, { key: 's', tone: item.status === 'applied' ? C.ok : C.idle }, statusLabel[item.status] || item.status),
+                h('span', { key: 'm', style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.summary || '（无摘要）'),
+                h('span', { key: 't', style: { fontSize: T.font.meta } }, fmt(item.createdAt)),
+              ])),
+            ])
+          : null,
+      ])
+    }
+
+    /** 事实来源一行：无来源提示待核实，有来源展示出处与证据类型。 */
+    function FactSourceLine({ source }) {
+      if (!source) return h('span', { style: { fontSize: 11, color: C.warn } }, '无来源（待核实）')
+      const part = source.relPath || source.url || source.sessionId || source.type
+      const pos = [
+        source.heading,
+        source.quote ? '「' + String(source.quote).slice(0, 40) + '」' : '',
+        source.evidence ? '证据：' + source.evidence : '',
+      ].filter(Boolean).join(' ')
+      return h('span', { style: { fontSize: 11, color: C.sub } }, '来源：' + part + (pos ? ' ' + pos : ''))
+    }
+
+    function FactItemCard({ item, busy, onDecide, onHistory }) {
+      const scopeLabel = { user: '用户级', project: '项目级', product: '产品级' }
+      return h('div', { style: { border: '1px solid ' + C.border, borderRadius: T.radius.box, padding: '10px 12px', background: C.layer1 } }, [
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, [
+          h('strong', { style: { fontSize: 13, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.subject || '事实'),
+          h(Chip, { tone: C.idle }, scopeLabel[item.scope] || item.scope),
+          h(Chip, { tone: C.brand }, item.kindLabel || item.kind),
+          h(Chip, { tone: C.warn }, item.factTypeLabel || item.factType),
+        ]),
+        h('div', { style: { fontSize: 12, marginTop: 6, lineHeight: 1.6 } }, item.statement),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, flexWrap: 'wrap' } }, [
+          h(FactSourceLine, { source: item.source }),
+          h('span', { style: { flex: 1 } }),
+          h('span', { style: { fontSize: T.font.meta, color: C.sub } }, fmt(item.createdAt)),
+          onHistory ? h(Btn, { small: true, onClick: () => onHistory(item) }, '历史') : null,
+          h(Btn, { small: true, busy: busy === item.id + '-reject', onClick: () => onDecide([item.id], 'reject') }, '拒绝'),
+          h(Btn, { small: true, tone: 'primary', busy: busy === item.id + '-adopt', onClick: () => onDecide([item.id], 'adopt') }, '采纳'),
+        ]),
+      ])
+    }
+
+    /** 事实托盘：会话提取的候选事实，逐条或批量采纳/拒绝。 */
+    function FactTrayModal({ projectId, applicationId, onReload, onClose }) {
+      const scope = applicationId ? 'product' : 'project'
+      const factsApi = useApi('/projects/' + projectId + '/memory/facts?status=proposed&limit=300')
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState(null)
+      const [historyFact, setHistoryFact] = useState(null)
+      const items = ((factsApi.data && factsApi.data.items) || []).filter((item) => item.scope === scope)
+
+      async function decide(ids, decision) {
+        if (!ids.length) return
+        const key = ids.length === 1 ? ids[0] + '-' + decision : 'all-' + decision
+        setBusy(key)
+        setError(null)
+        try {
+          await api('/projects/' + projectId + '/memory/facts/decide', { method: 'POST', body: { ids, decision } })
+          onReload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      return h(Modal, { title: '待确认事实 · ' + (applicationId ? '产品级' : '项目级'), onClose, wide: true }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError(null) }) : null,
+        h('div', { key: 'hint', style: { fontSize: 12, color: C.sub, marginBottom: 10, lineHeight: 1.6 } },
+          '助手在会话中提取的事实先进入托盘：采纳后写入事实文档的机器区并生效，拒绝只标记不写文件；同一主题的不同陈述会进入冲突组。'),
+        items.length
+          ? h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+              h('div', { key: 'bar', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
+                h('strong', { key: 't', style: { fontSize: 13, flex: 1 } }, '待确认（' + items.length + '）'),
+                h(Btn, { key: 'ra', small: true, busy: busy === 'all-reject', onClick: () => decide(items.map((item) => item.id), 'reject') }, '全部拒绝'),
+                h(Btn, { key: 'aa', small: true, tone: 'primary', busy: busy === 'all-adopt', onClick: () => decide(items.map((item) => item.id), 'adopt') }, '全部采纳'),
+              ]),
+              items.map((item) => h(FactItemCard, {
+                key: item.id, item, busy, onDecide: decide,
+                onHistory: () => setHistoryFact(item),
+              })),
+            ])
+          : h(Empty, { key: 'np', text: '当前没有待确认的事实。' }),
+        historyFact
+          ? h(FactHistoryModal, {
+              key: 'fh',
+              path: '/projects/' + projectId + '/memory/facts/' + encodeURIComponent(historyFact.id) + '/history',
+              onClose: () => setHistoryFact(null),
+            })
+          : null,
+      ])
+    }
+
+    /** 冲突视图：同一主题的不同陈述分组，逐条采纳或拒绝。 */
+    function FactConflictsModal({ projectId, applicationId, onReload, onClose }) {
+      const scope = applicationId ? 'product' : 'project'
+      const conflictsApi = useApi('/projects/' + projectId + '/memory/facts/conflicts')
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState(null)
+      const [historyFact, setHistoryFact] = useState(null)
+      const groups = ((conflictsApi.data && conflictsApi.data.conflicts) || [])
+        .map((group) => ({ ...group, items: (group.items || []).filter((item) => item.scope === scope) }))
+        .filter((group) => group.items.length > 1)
+
+      async function decide(ids, decision) {
+        if (!ids.length) return
+        const key = ids.length === 1 ? ids[0] + '-' + decision : 'all-' + decision
+        setBusy(key)
+        setError(null)
+        try {
+          await api('/projects/' + projectId + '/memory/facts/decide', { method: 'POST', body: { ids, decision } })
+          onReload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      return h(Modal, { title: '事实冲突', onClose, wide: true }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError(null) }) : null,
+        h('div', { key: 'hint', style: { fontSize: 12, color: C.sub, marginBottom: 10, lineHeight: 1.6 } },
+          '同一主题存在多条不同陈述：采纳一条生效，其余建议拒绝；也可全部拒绝等待重新提取。'),
+        groups.length
+          ? h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+              groups.map((group) => h('div', {
+                key: group.group,
+                style: { border: '1px solid ' + C.warn, borderRadius: T.radius.box, padding: '10px 12px', background: C.layer1, display: 'flex', flexDirection: 'column', gap: 8 },
+              }, [
+                h('div', { key: 'h', style: { fontSize: 12, color: C.sub } },
+                  '冲突组 · ' + (group.items[0].subject || '无主题') + (group.items[0].predicate ? ' ' + group.items[0].predicate : '')),
+                group.items.map((item) => h(FactItemCard, {
+                  key: item.id, item, busy, onDecide: decide,
+                  onHistory: () => setHistoryFact(item),
+                })),
+              ])))
+          : h(Empty, { key: 'nc', text: '当前没有冲突。' }),
+        historyFact
+          ? h(FactHistoryModal, {
+              key: 'fh',
+              path: '/projects/' + projectId + '/memory/facts/' + encodeURIComponent(historyFact.id) + '/history',
+              onClose: () => setHistoryFact(null),
+            })
+          : null,
+      ])
+    }
+
+    /** 事实版本历史：字段级变更按编辑事件分组，最新在前。 */
+    function FactHistoryModal({ path, onClose }) {
+      const data = useApi(path)
+      const history = data.data || null
+      const fact = history ? history.fact : null
+      const events = history ? history.events : []
+      return h(Modal, { title: '事实历史', onClose, wide: true }, [
+        data.error ? h(Notice, { key: 'e', text: data.error, tone: 'error' }) : null,
+        !history
+          ? h('div', { key: 'l', style: { fontSize: 12, color: C.sub, padding: '10px 0' } }, '加载中…')
+          : h('div', { key: 'b', style: { display: 'flex', flexDirection: 'column', gap: 10 } }, [
+              fact ? h('div', { key: 'f', style: { border: '1px solid ' + C.border, borderRadius: T.radius.box, padding: '10px 12px', background: C.layer1 } }, [
+                h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, [
+                  h('strong', { key: 's', style: { fontSize: 13, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, fact.subject || '事实'),
+                  h(Chip, { key: 'st', tone: C.idle }, fact.statusLabel || fact.status),
+                  h(Chip, { key: 'k', tone: C.brand }, fact.kindLabel || fact.kind),
+                  h(Chip, { key: 't', tone: C.warn }, fact.factTypeLabel || fact.factType),
+                ]),
+                h('div', { key: 's2', style: { fontSize: 12, marginTop: 6, lineHeight: 1.6 } }, fact.statement),
+                h('div', { key: 'src', style: { marginTop: 4 } }, h(FactSourceLine, { source: fact.source })),
+              ]) : null,
+              events.length
+                ? events.map((event) => h('div', {
+                    key: event.id,
+                    style: { border: '1px solid ' + C.border, borderRadius: T.radius.box, padding: '8px 10px', background: C.layer1 },
+                  }, [
+                    h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11, color: C.sub, marginBottom: 4 } }, [
+                      h('strong', { key: 't', style: { color: C.text, fontSize: 12, fontWeight: 500 } }, fmt(event.createdAt)),
+                      event.actorId ? h('span', { key: 'a' }, event.actorId) : null,
+                    ]),
+                    event.changes.map((change, index) => h('div', { key: index, style: { fontSize: 12, lineHeight: 1.6, marginTop: 2, minWidth: 0, overflowWrap: 'anywhere' } }, [
+                      h('span', { key: 'l', style: { color: C.sub } }, change.label + '：'),
+                      h('span', { key: 'b', style: { color: C.warn, textDecoration: 'line-through' } }, String(change.before ?? '（空）')),
+                      ' → ',
+                      h('span', { key: 'a', style: { color: C.ok } }, String(change.after ?? '（空）')),
+                    ])),
+                  ]))
+                : h(Empty, { key: 'ne', text: '还没有变更记录。' }),
+            ]),
+      ])
+    }
+
+    /** 事实与功能索引的一致性检查：展示漂移清单，修复以事实为准。 */
+    function FactConsistencyModal({ projectId, onReload, onClose }) {
+      const data = useApi('/projects/' + projectId + '/memory/consistency')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(null)
+      const items = (data.data && data.data.items) || []
+      const canFix = actRole === 'pm' || actRole === 'admin'
+      const typeLabel = {
+        fact_missing_feature: '已实现事实缺少功能条目',
+        feature_fact_superseded: '功能条目来源事实已失效',
+        feature_fact_stale: '功能条目落后于来源事实',
+        feature_evidence_missing: '已实现功能缺少来源证据',
+      }
+      async function fix() {
+        setBusy(true)
+        setError(null)
+        try {
+          await api('/projects/' + projectId + '/memory/consistency', { method: 'POST', body: {} })
+          data.reload()
+          if (onReload) onReload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy(false)
+        }
+      }
+      return h(Modal, { title: '一致性检查', onClose, wide: true }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError(null) }) : null,
+        h('div', { key: 'hint', style: { fontSize: 12, color: C.sub, marginBottom: 10, lineHeight: 1.6 } },
+          '核对已确认事实与产品功能索引是否一致；修复时以事实为准：失效事实停用对应功能条目，已实现事实重建缺失条目。'),
+        data.error
+          ? h(Notice, { key: 'de', text: data.error, tone: 'error' })
+          : items.length
+            ? h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 10 } },
+                items.map((item, index) => h('div', {
+                  key: index,
+                  style: { border: '1px solid ' + C.warn, borderRadius: T.radius.box, padding: '8px 10px', background: C.layer1, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+                }, [
+                  h(Chip, { key: 't', tone: C.warn }, typeLabel[item.type] || item.type),
+                  h('span', { key: 'n', style: { flex: 1, fontSize: 12, minWidth: 0 } }, item.name || item.featureId || item.factId || ''),
+                  h('span', { key: 'd', style: { fontSize: 11, color: C.sub, flexBasis: '100%' } }, item.detail || ''),
+                ])))
+            : h(Empty, { key: 'ok', text: '事实与功能索引一致。' }),
+        items.length
+          ? h('div', { key: 'ops', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
+              canFix
+                ? h(Btn, { key: 'fix', small: true, tone: 'primary', busy, onClick: fix }, '修复以上问题（以事实为准）')
+                : h('span', { key: 'hint', style: { fontSize: 11, color: C.sub } }, '当前角色只可查看，修复需要产品经理或管理员。'),
+            ])
+          : null,
+      ])
+    }
+
+    /** 项目级上传前的关联产品选择。 */
+    function UploadPickModal({ projectId, pick, products, onClose, onUploaded }) {
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState(null)
+      const [productIds, setProductIds] = useState([])
+      const sectionLabel = { functions: '功能清单', manual: '操作手册', spec: '需求规格说明书', design: '设计文档/截图' }
+
+      async function upload() {
+        setBusy('upload')
+        setError(null)
+        try {
+          const body = { section: pick.kind, name: pick.file.name, contentBase64: pick.base64, productIds }
+          const result = await api('/projects/' + projectId + '/docs/upload', { method: 'POST', body })
+          onUploaded(result.doc)
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      return h(Modal, {
+        title: '上传' + (sectionLabel[pick.kind] || '') + ' · 关联产品',
+        onClose,
+        footer: h(Btn, { key: 'u', small: true, tone: 'primary', busy: busy === 'upload', onClick: upload }, '上传'),
+      }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError(null) }) : null,
+        h('div', { key: 'f', style: { fontSize: 12, color: C.text, marginBottom: 10 } },
+          pick.file.name + '（' + Math.round(pick.file.size / 1024) + ' KB）'),
+        h('label', { key: 'l', style: { display: 'block', fontSize: 12, color: C.sub, marginBottom: 6 } }, '关联产品（可多选；不选表示仅项目级）'),
+        products.length
+          ? h(ProductPickChips, { key: 'p', products, value: productIds, onChange: setProductIds })
+          : h('div', { key: 'n', style: { fontSize: 12, color: C.sub } }, '项目还没有产品，先按项目级保存。'),
+      ])
+    }
+
     /** 一类记忆的卡片组：状态、契约说明与来源补充入口；查看始终走独立预览页。 */
     function MemoryPanel({ projectId, applicationId }) {
       const query = applicationId ? '?applicationId=' + encodeURIComponent(applicationId) : ''
       const data = useApi(projectId ? '/projects/' + projectId + '/memory' + query : '')
+      const proposalApi = useApi(projectId ? '/projects/' + projectId + '/memory/proposals' + (query ? query + '&' : '?') + 'status=all&limit=200' : '')
+      const appsApi = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
+      const factsApi = useApi(projectId ? '/projects/' + projectId + '/memory/facts' + (query ? query + '&' : '?') + 'status=proposed&limit=300' : '')
+      const conflictsApi = useApi(projectId ? '/projects/' + projectId + '/memory/facts/conflicts' : '')
+      const factsDocApi = useApi(projectId ? '/projects/' + projectId + '/memory/facts/doc' + query : '')
       const [busy, setBusy] = useState('')
       const [notice, setNotice] = useState(null)
       const [linkDoc, setLinkDoc] = useState(null)
       const [linkDraft, setLinkDraft] = useState('')
+      const [linkProducts, setLinkProducts] = useState([])
+      const [uploadPick, setUploadPick] = useState(null)
+      const [confirmDoc, setConfirmDoc] = useState(null)
+      const [followup, setFollowup] = useState('')
+      const [factsModal, setFactsModal] = useState(null)
+      const [importBusy, setImportBusy] = useState(false)
+      const [importManualBusy, setImportManualBusy] = useState(false)
       const docs = (data.data && data.data.memory) || []
-      const toneOf = (status) => (status === 'active' ? C.ok : status === 'stale' ? C.warn : C.idle)
-      const labelOf = (status) => (status === 'active' ? '当前' : status === 'stale' ? '待更新' : '未生成')
+      const proposals = (proposalApi.data && proposalApi.data.items) || []
+      const products = (appsApi.data && appsApi.data.applications) || []
+      const factScope = applicationId ? 'product' : 'project'
+      const proposedFacts = ((factsApi.data && factsApi.data.items) || []).filter((item) => item.scope === factScope)
+      const conflictGroups = ((conflictsApi.data && conflictsApi.data.conflicts) || []).filter((group) => (group.items || []).some((item) => item.scope === factScope))
+      const factDoc = factsDocApi.data || null
+      const pendingByKind = {}
+      for (const item of proposals) {
+        if (item.status !== 'pending' || !item.kind) continue
+        pendingByKind[item.kind] = (pendingByKind[item.kind] || 0) + 1
+      }
+
+      function reloadFacts() {
+        factsApi.reload()
+        conflictsApi.reload()
+        factsDocApi.reload()
+        data.reload()
+      }
+
+      async function importExternalFacts() {
+        setImportBusy(true)
+        try {
+          const result = await api('/projects/' + projectId + '/memory/facts/doc/import-external' + query, { method: 'POST', body: {} })
+          setNotice({ text: '已导入 ' + result.imported + ' 条候选事实，请在事实托盘确认。', tone: 'ok' })
+          reloadFacts()
+        } catch (error) {
+          setNotice({ text: error.message, tone: 'error' })
+        } finally {
+          setImportBusy(false)
+        }
+      }
+
+      async function importManualFacts() {
+        setImportManualBusy(true)
+        try {
+          const result = await api('/projects/' + projectId + '/memory/facts/doc/import-manual' + query, { method: 'POST', body: {} })
+          setNotice({
+            text: result.imported
+              ? '已导入 ' + result.imported + ' 条人工区候选事实，请在事实托盘确认。'
+              : (result.message || '人工区没有可导入的内容。'),
+            tone: result.imported ? 'ok' : 'warn',
+          })
+          reloadFacts()
+        } catch (error) {
+          setNotice({ text: error.message, tone: 'error' })
+        } finally {
+          setImportManualBusy(false)
+        }
+      }
+
+      async function checkFollowup() {
+        try {
+          const fresh = await api('/projects/' + projectId + '/memory' + query)
+          const memory = (fresh && fresh.memory) || []
+          const left = memory.filter((doc) => doc.status === 'missing' || doc.status === 'stale')
+          setFollowup(left.length ? left.map((doc) => doc.label).join('、') : '')
+        } catch {
+          /* 刷新失败时保留原提示 */
+        }
+      }
 
       async function refreshMemory() {
         setBusy('refresh')
@@ -5324,6 +6810,7 @@ window.__ModuleLoader__.load({
           })
           await api('/session/project/say', { method: 'POST', body: { projectId, text: res.prompt } })
           setNotice({ text: '已在项目会话中发起整理；助手生成提案后需在工作台确认，确认后才写入文件。', tone: 'ok' })
+          setFollowup('')
           data.reload()
         } catch (error) {
           setNotice({ text: error.message, tone: 'error' })
@@ -5340,21 +6827,31 @@ window.__ModuleLoader__.load({
           const file = input.files && input.files[0]
           if (!file) return
           if (file.size > 50 * 1024 * 1024) { setNotice({ text: '文件超过 50 MB 上限。', tone: 'error' }); return }
-          setBusy('upload-' + kind)
           try {
             const bytes = new Uint8Array(await file.arrayBuffer())
             let binary = ''
             for (let offset = 0; offset < bytes.length; offset += 0x8000) {
               binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000))
             }
-            const body = { section: kind, name: file.name, contentBase64: btoa(binary) }
-            if (applicationId) body.applicationId = applicationId
-            const result = await api('/projects/' + projectId + '/docs/upload', { method: 'POST', body })
-            setNotice({ text: '已上传到知识库：' + result.doc.name, tone: 'ok' })
+            const base64 = btoa(binary)
+            if (applicationId) {
+              setBusy('upload-' + kind)
+              try {
+                const result = await api('/projects/' + projectId + '/docs/upload', {
+                  method: 'POST',
+                  body: { section: kind, name: file.name, contentBase64: base64, applicationId },
+                })
+                setNotice({ text: '已上传到知识库：' + result.doc.name, tone: 'ok' })
+              } catch (error) {
+                setNotice({ text: error.message, tone: 'error' })
+              } finally {
+                setBusy('')
+              }
+            } else {
+              setUploadPick({ kind, file, base64 })
+            }
           } catch (error) {
             setNotice({ text: error.message, tone: 'error' })
-          } finally {
-            setBusy('')
           }
         }
         input.click()
@@ -5367,11 +6864,12 @@ window.__ModuleLoader__.load({
         try {
           await api('/projects/' + projectId + '/doc-links', {
             method: 'POST',
-            body: { url, applicationId: applicationId || null },
+            body: { url, applicationId: applicationId || null, productIds: linkProducts },
           })
           setNotice({ text: '已登记设计规范来源链接，整理时供技能读取。', tone: 'ok' })
           setLinkDoc(null)
           setLinkDraft('')
+          setLinkProducts([])
         } catch (error) {
           setNotice({ text: error.message, tone: 'error' })
         } finally {
@@ -5396,9 +6894,17 @@ window.__ModuleLoader__.load({
       const viewUrl = (kind) => '/previews/memory?projectId=' + encodeURIComponent(projectId)
         + '&kind=' + encodeURIComponent(kind)
         + (applicationId ? '&applicationId=' + encodeURIComponent(applicationId) : '')
+      const columns = applicationId ? 'repeat(2, minmax(0, 1fr))' : 'repeat(3, minmax(0, 1fr))'
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
         notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
         data.error ? h(Notice, { key: 'e', text: data.error, tone: 'error' }) : null,
+        followup
+          ? h('div', { key: 'fu', style: Object.assign({}, card, { padding: '10px 14px', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', borderLeft: '3px solid ' + C.warn }) }, [
+              h('span', { key: 't', style: { flex: 1, fontSize: 13 } }, followup + ' 仍待整理。'),
+              h(Btn, { key: 'go', small: true, tone: 'primary', busy: busy === 'refresh', onClick: refreshMemory }, '继续整理'),
+              h(Btn, { key: 'x', small: true, onClick: () => setFollowup('') }, '关闭'),
+            ])
+          : null,
         h('div', { key: 'head', style: Object.assign({}, card, { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }) }, [
           h('strong', { key: 't', style: { fontSize: T.font.sub } }, applicationId ? '产品记忆' : '项目记忆'),
           h('span', { key: 's', style: { flex: 1, fontSize: T.font.meta, color: C.sub } },
@@ -5407,66 +6913,156 @@ window.__ModuleLoader__.load({
               : '项目画像 · 产品基线 · 设计规范，需求分析与迭代管理时由助手按索引读取。'),
           h(Btn, { key: 'r', small: true, busy: busy === 'refresh', onClick: refreshMemory }, '立即整理'),
         ]),
-        h('div', { key: 'rows', style: { display: 'flex', flexDirection: 'column', gap: T.space.md } },
+        h('div', { key: 'facts', style: Object.assign({}, card, { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '10px 14px' }) }, [
+          h('strong', { key: 't', style: { fontSize: T.font.sub } }, '记忆事实'),
+          h('span', { key: 's', style: { flex: 1, fontSize: T.font.meta, color: C.sub } },
+            '会话提取的候选事实在此确认；采纳后写入事实文档机器区，人工区永远保留。'
+            + (factDoc && factDoc.counts ? '已确认 ' + factDoc.counts.confirmed + ' 条' + (factDoc.doc ? ' · 文档 V' + factDoc.doc.version + ' · ' + fmtShort(factDoc.doc.updatedAt) : '') : '')),
+          h(Btn, {
+            key: 'doc', small: true, disabled: !(factDoc && factDoc.doc),
+            onClick: () => openPreview('/previews/memory?projectId=' + encodeURIComponent(projectId) + '&kind=facts' + (applicationId ? '&applicationId=' + encodeURIComponent(applicationId) : '')),
+          }, '查看事实文档'),
+          h(Btn, { key: 'c', small: true, disabled: conflictGroups.length === 0, onClick: () => setFactsModal('conflicts') }, '冲突（' + conflictGroups.length + '）'),
+          h(Btn, { key: 'tray', small: true, tone: 'primary', disabled: proposedFacts.length === 0, onClick: () => setFactsModal('tray') }, '待确认事实（' + proposedFacts.length + '）'),
+          h(Btn, {
+            key: 'manual', small: true, busy: importManualBusy,
+            disabled: !(factDoc && factDoc.doc),
+            title: '把事实文档人工区的内容导入为候选事实',
+            onClick: importManualFacts,
+          }, '导入人工区'),
+          h(Btn, { key: 'check', small: true, title: '核对已确认事实与产品功能索引', onClick: () => setFactsModal('consistency') }, '一致性检查'),
+        ]),
+        factDoc && factDoc.externallyModified
+          ? h('div', { key: 'ext', style: Object.assign({}, card, { padding: '10px 14px', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', borderLeft: '3px solid ' + C.warn }) }, [
+              h('span', { key: 't', style: { flex: 1, fontSize: 13 } }, '事实文档在系统外被修改，未覆盖；可把外部内容导入为候选事实再确认。'),
+              h(Btn, { key: 'imp', small: true, tone: 'primary', busy: importBusy, onClick: importExternalFacts }, '导入为候选事实'),
+            ])
+          : null,
+        h('div', { key: 'rows', style: { display: 'grid', gridTemplateColumns: columns, gap: T.space.md, alignItems: 'stretch' } },
           docs.map((doc) => {
             const contract = MEMORY_CONTRACTS[doc.kind] || {}
             const desc = applicationId ? (contract.product || '') : (contract.project || '')
             const actions = sourceActions(doc)
-            return h('div', { key: doc.kind, style: Object.assign({}, card, { padding: '10px 12px' }) }, [
+            const pending = pendingByKind[doc.kind] || 0
+            const clickable = doc.status !== 'missing' && Boolean(doc.relPath)
+            return h('div', {
+              key: doc.kind,
+              onClick: clickable ? () => openPreview(viewUrl(doc.kind)) : undefined,
+              style: Object.assign({}, card, {
+                padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0,
+                ...(clickable ? { cursor: 'pointer' } : {}),
+              }),
+            }, [
               h('div', { key: 'r1', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
-                h('span', { key: 'k', style: { width: 76, fontSize: 12, color: C.text } }, doc.label),
-                h(Chip, { key: 'st', tone: toneOf(doc.status) }, labelOf(doc.status)),
+                h('strong', { key: 'k', style: { fontSize: 13, color: C.text } }, doc.label),
+                h(Chip, { key: 'st', tone: MEMORY_STATUS_TONE(doc.status) }, MEMORY_STATUS_LABEL[doc.status] || doc.status),
                 doc.fallback ? h(Chip, { key: 'fb', tone: C.warn }, '沿用项目级兜底') : null,
-                h('span', { key: 'v', style: { fontSize: 11, color: C.sub } },
-                  doc.version ? 'V' + doc.version + (doc.confirmedAt ? ' · ' + String(doc.confirmedAt).slice(0, 10) : '') : '尚未生成'),
-                h('span', { key: 'sp', style: { flex: 1 } }),
-                doc.status !== 'missing' && doc.relPath
-                  ? h(Btn, { key: 'view', small: true, onClick: () => openPreview(viewUrl(doc.kind)) }, '查看')
-                  : null,
               ]),
-              h('div', { key: 'd', style: { fontSize: 12, color: C.sub, marginTop: 6, lineHeight: 1.6 } }, desc),
+              h('div', { key: 'v', style: { fontSize: 11, color: C.sub } },
+                doc.version
+                  ? 'V' + doc.version + ' · 更新于 ' + fmtShort(doc.updatedAt || doc.confirmedAt)
+                  : '尚未生成'),
+              h('div', { key: 'd', style: { fontSize: 12, color: C.sub, lineHeight: 1.6, flex: 1 } }, desc),
+              doc.status === 'missing' && doc.materials
+                ? h('div', { key: 'mat', style: { fontSize: 12, color: C.brand, lineHeight: 1.6, flex: 1 } },
+                    '已上传 ' + doc.materials + ' 份材料，点「立即整理」生成提案')
+                : null,
+              h('div', { key: 'ops', style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }, onClick: (event) => event.stopPropagation() }, [
+                doc.status !== 'missing' && doc.relPath
+                  ? h(Btn, { key: 'view', small: true, onClick: () => openPreview(viewUrl(doc.kind)) }, '查看详情')
+                  : null,
+                h(Btn, {
+                  key: 'cf', small: true, disabled: pending === 0,
+                  onClick: () => setConfirmDoc(doc.kind),
+                }, '待确认记忆（' + pending + '）'),
+              ]),
               actions.length
-                ? h('div', { key: 'src', style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 8 } }, [
-                    h('span', { key: 'hint', style: { fontSize: 11, color: C.sub } },
+                ? h('div', { key: 'src', style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }, onClick: (event) => event.stopPropagation() }, [
+                    h('span', { key: 'hint', style: { fontSize: 11, color: C.sub, flexBasis: '100%' } },
                       '补充来源（上传材料存入知识库，整理时由 ' + contract.skill + ' 技能读取）：'),
                     actions.map((action) => action.key === 'link'
-                      ? h(Btn, { key: action.key, small: true, busy: busy === 'link', onClick: () => { setLinkDoc(doc.kind); setLinkDraft('') } }, action.label)
+                      ? h(Btn, { key: action.key, small: true, busy: busy === 'link', onClick: () => { setLinkDoc(doc.kind); setLinkDraft(''); setLinkProducts(applicationId ? [applicationId] : []) } }, action.label)
                       : h(Btn, { key: action.key, small: true, busy: busy === 'upload-' + action.key, onClick: () => pickUpload(action.key) }, action.label)),
                   ])
                 : null,
               linkDoc === doc.kind
-                ? h('div', { key: 'lk', style: { display: 'flex', gap: 6, marginTop: 8, alignItems: 'center' } }, [
+                ? h('div', { key: 'lk', style: { display: 'flex', flexDirection: 'column', gap: 6 }, onClick: (event) => event.stopPropagation() }, [
                     h('input', {
                       key: 'i', value: linkDraft, placeholder: 'https:// 设计规范文档或页面地址',
                       onChange: (event) => setLinkDraft(event.target.value),
-                      style: { flex: 1, padding: '6px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 12 },
+                      style: { width: '100%', padding: '6px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 12, boxSizing: 'border-box' },
                     }),
-                    h(Btn, { key: 's', small: true, tone: 'primary', busy: busy === 'link', onClick: saveLink }, '保存'),
-                    h(Btn, { key: 'c', small: true, onClick: () => setLinkDoc(null) }, '取消'),
+                    !applicationId && products.length
+                      ? h('div', { key: 'pp', style: { display: 'flex', flexDirection: 'column', gap: 4 } }, [
+                          h('span', { key: 'l', style: { fontSize: 11, color: C.sub } }, '关联产品（可多选，不选表示仅项目级）'),
+                          h(ProductPickChips, { key: 'c', products, value: linkProducts, onChange: setLinkProducts }),
+                        ])
+                      : null,
+                    h('div', { key: 'b', style: { display: 'flex', gap: 6 } }, [
+                      h(Btn, { key: 's', small: true, tone: 'primary', busy: busy === 'link', onClick: saveLink }, '保存'),
+                      h(Btn, { key: 'c', small: true, onClick: () => setLinkDoc(null) }, '取消'),
+                    ]),
                   ])
                 : null,
             ])
           })),
+        uploadPick
+          ? h(UploadPickModal, {
+              key: 'up', projectId, pick: uploadPick, products,
+              onClose: () => setUploadPick(null),
+              onUploaded: (doc) => {
+                setUploadPick(null)
+                setNotice({ text: '已上传到知识库：' + doc.name, tone: 'ok' })
+              },
+            })
+          : null,
+        confirmDoc
+          ? h(ConfirmMemoryModal, {
+              key: 'cf', projectId, applicationId, kind: confirmDoc,
+              label: ((docs.find((doc) => doc.kind === confirmDoc) || {}).label || confirmDoc),
+              items: proposals,
+              onReload: () => { proposalApi.reload(); data.reload(); checkFollowup() },
+              onClose: () => setConfirmDoc(null),
+            })
+          : null,
+        factsModal === 'tray'
+          ? h(FactTrayModal, { key: 'ft', projectId, applicationId, onReload: reloadFacts, onClose: () => setFactsModal(null) })
+          : null,
+        factsModal === 'conflicts'
+          ? h(FactConflictsModal, { key: 'fc', projectId, applicationId, onReload: reloadFacts, onClose: () => setFactsModal(null) })
+          : null,
+        factsModal === 'consistency'
+          ? h(FactConsistencyModal, { key: 'fk', projectId, onReload: reloadFacts, onClose: () => setFactsModal(null) })
+          : null,
       ])
     }
 
-    /** 新建产品弹框：产品名称、类型、简介。 */
-    function NewProductModal({ projectId, typeOptions, onClose, onCreated }) {
-      const [draft, setDraft] = useState({ name: '', type: '', description: '' })
+    /** 新建/编辑产品弹框：产品名称、类型、简介。 */
+    function NewProductModal({ projectId, typeOptions, application, onClose, onSaved }) {
+      const [draft, setDraft] = useState({
+        name: application ? (application.name || '') : '',
+        type: application ? (application.type || '') : '',
+        description: application ? (application.description || '') : '',
+      })
       const [busy, setBusy] = useState('')
       const [error, setError] = useState(null)
       const fieldStyle = { width: '100%', padding: '7px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 13, marginBottom: 10, boxSizing: 'border-box' }
-      async function create() {
+      async function save() {
         const clean = String(draft.name || '').trim()
         if (!clean) { setError('产品名称不能为空。'); return }
-        setBusy('create')
+        setBusy('save')
         setError(null)
         try {
-          const created = await api('/projects/' + projectId + '/applications', {
-            method: 'POST',
-            body: { name: clean, type: draft.type, description: draft.description },
-          })
-          onCreated(created.application)
+          const saved = application
+            ? await api('/applications/' + application.id, {
+                method: 'PATCH',
+                body: { name: clean, type: draft.type, description: draft.description },
+              })
+            : await api('/projects/' + projectId + '/applications', {
+                method: 'POST',
+                body: { name: clean, type: draft.type, description: draft.description },
+              })
+          onSaved(saved.application)
         } catch (err) {
           setError(err.message)
         } finally {
@@ -5474,12 +7070,13 @@ window.__ModuleLoader__.load({
         }
       }
       return h(Modal, {
-        title: '新建产品',
+        title: application ? '编辑产品' : '新建产品',
         onClose,
-        footer: h(Btn, { key: 'c', small: true, tone: 'primary', busy: busy === 'create', onClick: create }, '创建'),
+        footer: h(Btn, { key: 'c', small: true, tone: 'primary', busy: busy === 'save', onClick: save }, application ? '保存' : '创建'),
       }, [
         error ? h(Notice, { key: 'e', text: error, tone: 'error' }) : null,
-        h('label', { key: 'ln', style: { display: 'block', fontSize: 12, color: C.sub, marginBottom: 4 } }, '产品名称 *（编号自动分配）'),
+        h('label', { key: 'ln', style: { display: 'block', fontSize: 12, color: C.sub, marginBottom: 4 } },
+          application ? '产品名称 *' : '产品名称 *（编号自动分配）'),
         h('input', {
           key: 'n', value: draft.name, placeholder: '例如：收银对账中心',
           onChange: (event) => setDraft((prev) => ({ ...prev, name: event.target.value })),
@@ -5506,38 +7103,16 @@ window.__ModuleLoader__.load({
       const list = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
       const [selected, setSelected] = useState('')
       const [showNew, setShowNew] = useState(false)
-      const [edit, setEdit] = useState(null)
-      const [busy, setBusy] = useState('')
+      const [editTarget, setEditTarget] = useState(null)
       const [notice, setNotice] = useState(null)
       const canManage = actRole === 'pm' || actRole === 'admin'
       const applications = (list.data && list.data.applications) || []
       const typeOptions = (list.data && list.data.types) || []
       const current = applications.find((item) => item.id === selected) || null
       const typeLabel = (value) => (typeOptions.find((item) => item.value === value) || {}).label || '未设置类型'
-      const fieldStyle = { width: '100%', padding: '7px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 13, boxSizing: 'border-box' }
 
       function selectRow(app) {
         setSelected(app.id)
-        setEdit({ name: app.name, type: app.type || '', description: app.description || '' })
-      }
-
-      async function saveEdit() {
-        if (!current || !edit) return
-        const clean = String(edit.name || '').trim()
-        if (!clean) { setNotice({ text: '产品名称不能为空。', tone: 'error' }); return }
-        setBusy('save')
-        try {
-          await api('/applications/' + current.id, {
-            method: 'PATCH',
-            body: { name: clean, type: edit.type, description: edit.description },
-          })
-          setNotice({ text: '产品信息已保存。', tone: 'ok' })
-          list.reload()
-        } catch (error) {
-          setNotice({ text: error.message, tone: 'error' })
-        } finally {
-          setBusy('')
-        }
       }
 
       function summary(entry, kind) {
@@ -5572,7 +7147,15 @@ window.__ModuleLoader__.load({
                     borderColor: selected === app.id ? C.brand : C.border,
                   }),
                 }, [
-                  h('div', { key: 't', style: { fontSize: 13, fontWeight: 600, color: C.text } }, app.name),
+                  h('div', { key: 'r1', style: { display: 'flex', alignItems: 'center', gap: 6 } }, [
+                    h('div', { key: 't', style: { fontSize: 13, fontWeight: 600, color: C.text, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, app.name),
+                    canManage
+                      ? h(Btn, {
+                          key: 'e', small: true,
+                          onClick: (event) => { event.stopPropagation(); setEditTarget(app) },
+                        }, '编辑')
+                      : null,
+                  ]),
                   h('div', { key: 's', style: { fontSize: 11, color: C.sub, margin: '2px 0 4px' } },
                     app.code + (app.typeLabel ? ' · ' + app.typeLabel : '') + (app.status === 'disabled' ? ' · 已停用' : '')),
                   h('div', { key: 'd', style: { fontSize: 11, color: C.sub } }, '基线 ' + summary(app, 'baseline')),
@@ -5585,31 +7168,13 @@ window.__ModuleLoader__.load({
                         h('strong', { key: 'n', style: { fontSize: T.font.sub } }, current.name),
                         h('span', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, current.code),
                         h(Chip, { key: 't', tone: C.idle }, typeLabel(current.type)),
+                        h('span', { key: 'sp', style: { flex: 1 } }),
+                        canManage
+                          ? h(Btn, { key: 'e', small: true, onClick: () => setEditTarget(current) }, '编辑')
+                          : null,
                       ]),
                       h('div', { key: 'd', style: { fontSize: 12, color: C.sub, marginTop: 6, whiteSpace: 'pre-wrap' } },
                         current.description || '暂无产品简介。'),
-                      canManage && edit
-                        ? h('div', { key: 'edit', style: { display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 150px', gap: 8, marginTop: 12 } }, [
-                            h('input', {
-                              key: 'en', value: edit.name, placeholder: '产品名称 *',
-                              onChange: (event) => setEdit((prev) => ({ ...prev, name: event.target.value })),
-                              style: fieldStyle,
-                            }),
-                            h('select', {
-                              key: 'et', value: edit.type,
-                              onChange: (event) => setEdit((prev) => ({ ...prev, type: event.target.value })),
-                              style: fieldStyle,
-                            }, [h('option', { key: '', value: '' }, '未设置类型')]
-                              .concat(typeOptions.map((item) => h('option', { key: item.value, value: item.value }, item.label)))),
-                            h('textarea', {
-                              key: 'ed', rows: 2, value: edit.description, placeholder: '产品简介',
-                              onChange: (event) => setEdit((prev) => ({ ...prev, description: event.target.value })),
-                              style: Object.assign({ gridColumn: '1 / -1', resize: 'vertical' }, fieldStyle),
-                            }),
-                            h('div', { key: 'ea', style: { gridColumn: '1 / -1', display: 'flex', justifyContent: 'flex-end' } },
-                              h(Btn, { small: true, tone: 'primary', busy: busy === 'save', onClick: saveEdit }, '保存产品信息')),
-                          ])
-                        : null,
                     ]),
                     h(MemoryPanel, { key: 'memory', projectId, applicationId: current.id }),
                   ])
@@ -5621,11 +7186,21 @@ window.__ModuleLoader__.load({
         showNew
           ? h(NewProductModal, {
               key: 'new-modal', projectId, typeOptions, onClose: () => setShowNew(false),
-              onCreated: (app) => {
+              onSaved: (app) => {
                 setShowNew(false)
                 setSelected(app.id)
-                setEdit({ name: app.name, type: app.type || '', description: app.description || '' })
-                setNotice({ text: '已创建产品 ' + app.code + '，并初始化产品基线与设计规范目录。', tone: 'ok' })
+                setNotice({ text: '已创建产品 ' + app.code + '，并初始化产品记忆目录。', tone: 'ok' })
+                list.reload()
+              },
+            })
+          : null,
+        editTarget
+          ? h(NewProductModal, {
+              key: 'edit-modal', projectId, typeOptions, application: editTarget,
+              onClose: () => setEditTarget(null),
+              onSaved: () => {
+                setEditTarget(null)
+                setNotice({ text: '产品信息已保存。', tone: 'ok' })
                 list.reload()
               },
             })
@@ -5635,10 +7210,117 @@ window.__ModuleLoader__.load({
 
     function VersionPanel() {
       const data = useApi('/version')
+      const updateSettings = useApi('/settings/global/sections/update')
+      const [checking, setChecking] = useState(false)
+      const [remoteNotice, setRemoteNotice] = useState(null)
+      const [configDraft, setConfigDraft] = useState(null)
+      const [saving, setSaving] = useState(false)
+      const [configNotice, setConfigNotice] = useState(null)
       if (!data.data) return data.error ? h(Notice, { text: data.error, tone: 'error' }) : h(Spinner)
       const info = data.data
+      const remote = info.remote
+      const configValues = configDraft || (updateSettings.data && updateSettings.data.values) || {}
+      const stateLabel = { same: '已一致', outdated: '落后于远端', ahead: '领先远端', unknown: '无法判断' }
+      const stateTone = { same: C.ok, outdated: C.warn, ahead: C.sub, unknown: C.idle }
       const statusLabel = { linked: '已链接本地源码', different: '已安装（与源码目录不同）', missing: '未在 DSH 中安装' }
       const statusTone = { linked: C.ok, different: C.warn, missing: C.err }
+
+      async function checkRemote() {
+        setChecking(true)
+        setRemoteNotice(null)
+        try {
+          await api('/version?checkRemote=1')
+          data.reload()
+        } catch (error) {
+          setRemoteNotice({ text: error.message, tone: 'error' })
+        } finally {
+          setChecking(false)
+        }
+      }
+      function setConfig(key, value) {
+        setConfigDraft(Object.assign({}, configValues, { [key]: value }))
+      }
+      async function saveConfig() {
+        setSaving(true)
+        setConfigNotice(null)
+        try {
+          await api('/settings/global', { method: 'PUT', body: { values: configValues } })
+          setConfigDraft(null)
+          setConfigNotice({ text: '已保存，下次远端检查将使用新地址。', tone: 'ok' })
+          updateSettings.reload()
+        } catch (error) {
+          setConfigNotice({ text: error.message, tone: 'error' })
+        } finally {
+          setSaving(false)
+        }
+      }
+      const remoteCard = h('div', { key: 'remote', style: card }, [
+        h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
+          h('strong', { key: 't', style: { fontSize: T.font.sub } }, '远端仓库比对'),
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          h(Btn, { key: 'r', small: true, busy: checking, onClick: checkRemote }, '检查远端版本'),
+        ]),
+        h('div', { key: 'hint', style: { fontSize: T.font.meta, color: C.sub, margin: '6px 0 12px' } },
+          '与 git 仓库上的插件版本号比对：仓库地址在下方「远端仓库配置」维护，检查结果缓存 5 分钟。'),
+        remoteNotice ? h(Notice, { key: 'rn', text: remoteNotice.text, tone: remoteNotice.tone }) : null,
+        !remote
+          ? h('div', { key: 'none', style: { fontSize: T.font.small, color: C.sub } },
+              '尚未检查远端仓库，点击右上角「检查远端版本」开始比对。')
+          : !remote.ok
+            ? h(Notice, { key: 'fail', text: '远端检查失败：' + remote.error, tone: 'error' })
+            : h('div', { key: 'ok', style: { display: 'flex', flexDirection: 'column', gap: 10 } }, [
+                h('div', { key: 'meta', style: { display: 'grid', gridTemplateColumns: '120px 1fr', gap: '4px 12px', fontSize: T.font.small } }, [
+                  h('span', { key: 'a', style: { color: C.sub } }, '检查时间'),
+                  h('span', { key: 'b' }, fmt(remote.checkedAt)),
+                  h('span', { key: 'c', style: { color: C.sub } }, '仓库地址'),
+                  h('code', { key: 'd', style: { fontSize: T.font.meta, wordBreak: 'break-all' } }, remote.url),
+                  h('span', { key: 'e', style: { color: C.sub } }, '分支'),
+                  h('span', { key: 'f' }, remote.branch),
+                ]),
+                remote.apiVersion && remote.apiVersion.remote > remote.apiVersion.local
+                  ? h(Notice, {
+                      key: 'av',
+                      text: '远端接口契约已更新（v' + remote.apiVersion.remote + ' > 本地 v' + remote.apiVersion.local + '），旧版插件会提示「接口不存在」，请升级内核、Agent、工作台三个包。',
+                      tone: 'warn',
+                    })
+                  : h('div', { key: 'av', style: { fontSize: T.font.small, color: C.sub } },
+                      '接口契约：本地 v' + info.apiVersion + '，远端 v' + (remote.apiVersion ? remote.apiVersion.remote : '—')),
+                remote.outdated
+                  ? h(Notice, { key: 'out', text: '远端仓库有新版本，请在本机源码目录拉取更新后重启 DSH。', tone: 'warn' })
+                  : null,
+                h('table', { key: 'tbl', style: { width: '100%', borderCollapse: 'collapse' } }, [
+                  h('thead', { key: 'th' }, h('tr', null, ['插件包', '本地', '远端', '状态'].map((text) =>
+                    h('th', { key: text, style: { textAlign: 'left', fontWeight: 500, fontSize: T.font.meta, color: C.sub, padding: '8px 10px', borderBottom: '1px solid ' + C.border } }, text)))),
+                  h('tbody', { key: 'tb' }, (remote.bundles || []).map((bundle) =>
+                    h('tr', { key: bundle.name }, [
+                      h('td', { key: 'n', style: { padding: '8px 10px', fontSize: T.font.small } }, bundle.name),
+                      h('td', { key: 'l', style: { padding: '8px 10px', fontSize: T.font.small } }, bundle.localVersion || '—'),
+                      h('td', { key: 'r', style: { padding: '8px 10px', fontSize: T.font.small } }, bundle.remoteVersion || '—'),
+                      h('td', { key: 's', style: { padding: '8px 10px' } }, h(Chip, { tone: stateTone[bundle.state] || C.idle }, stateLabel[bundle.state] || bundle.state)),
+                    ]))),
+                ]),
+              ]),
+      ])
+
+      const configCard = h('div', { key: 'config', style: card }, [
+        h('strong', { key: 't', style: { fontSize: T.font.sub } }, '远端仓库配置'),
+        h('div', { key: 'hint', style: { fontSize: T.font.meta, color: C.sub, margin: '6px 0 12px' } },
+          '比对与更新的仓库来源，默认使用 GitHub 直连地址。全局配置仅管理员可修改。'),
+        configNotice ? h(Notice, { key: 'cn', text: configNotice.text, tone: configNotice.tone }) : null,
+        ['update.remoteUrl', 'update.remoteBranch'].map((key) =>
+          h('div', { key, style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '6px 0' } }, [
+            h('div', { key: 'l', style: { fontSize: T.font.small, color: C.sub } }, key),
+            h('input', {
+              key: 'i', type: 'text', value: configValues[key] == null ? '' : String(configValues[key]),
+              onChange: (event) => setConfig(key, event.target.value), style: inputCss,
+            }),
+          ])),
+        h('div', { key: 'actions', style: { display: 'flex', gap: 8, marginTop: 8 } }, [
+          h(Btn, { key: 's', primary: true, busy: saving, onClick: saveConfig }, '保存配置'),
+          h(Btn, { key: 'r', onClick: () => { setConfigDraft(null); setConfigNotice(null); updateSettings.reload() } }, '重新读取'),
+        ]),
+      ])
+
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
         h('div', { key: 'head', style: card }, [
           h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 8 } }, [
@@ -5662,6 +7344,8 @@ window.__ModuleLoader__.load({
             h('code', { key: 'h2', style: { fontSize: T.font.meta, wordBreak: 'break-all' } }, info.sourceRoot || '—'),
           ]),
         ]),
+        remoteCard,
+        configCard,
         h('div', { key: 'bundles', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) },
           h('table', { style: { width: '100%', borderCollapse: 'collapse' } }, [
             h('thead', { key: 'h' }, h('tr', null, ['插件包', '版本', '入口更新时间', 'DSH 安装状态', '安装路径'].map((text) =>
@@ -5707,12 +7391,313 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    /** 用户级记忆：跨项目的偏好与术语，仅当前用户可见；可确认、删除与导出。 */
+    function UserMemoryPanel() {
+      const data = useApi('/memory/user')
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState(null)
+      const [historyId, setHistoryId] = useState(null)
+      const items = (data.data && data.data.facts && data.data.facts.items) || []
+      const proposed = items.filter((item) => item.status === 'proposed')
+      const confirmed = items.filter((item) => item.status === 'confirmed')
+
+      async function decide(ids, decision) {
+        if (!ids.length) return
+        setBusy('decide')
+        setError(null)
+        try {
+          await api('/memory/user/decide', { method: 'POST', body: { ids, decision } })
+          data.reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      async function remove(id) {
+        setBusy('remove-' + id)
+        setError(null)
+        try {
+          await api('/memory/user/' + id, { method: 'DELETE' })
+          data.reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      async function exportMem(format) {
+        setBusy('export')
+        setError(null)
+        try {
+          const result = await api('/memory/user/export?format=' + format)
+          const blob = new Blob([result.content], { type: format === 'md' ? 'text/markdown' : 'application/json' })
+          const url = URL.createObjectURL(blob)
+          const anchor = document.createElement('a')
+          anchor.href = url
+          anchor.download = '用户级记忆.' + (format === 'md' ? 'md' : 'json')
+          document.body.appendChild(anchor)
+          anchor.click()
+          anchor.remove()
+          URL.revokeObjectURL(url)
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError(null) }) : null,
+        h('div', { key: 'head', style: Object.assign({}, card, { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }) }, [
+          h('strong', { key: 't', style: { fontSize: T.font.sub, flex: 1 } }, '用户级记忆'),
+          h(Btn, { key: 'ej', small: true, busy: busy === 'export', onClick: () => exportMem('json') }, '导出 JSON'),
+          h(Btn, { key: 'em', small: true, busy: busy === 'export', onClick: () => exportMem('md') }, '导出 Markdown'),
+        ]),
+        h('div', { key: 'hint', style: { fontSize: 12, color: C.sub, lineHeight: 1.6 } },
+          '跨项目的工作偏好与通用术语：仅当前用户可见，不包含任何项目级或产品级内容；删除后停止在后续会话中引用。'),
+        proposed.length
+          ? h('div', { key: 'p', style: Object.assign({}, card, { display: 'flex', flexDirection: 'column', gap: 8 }) }, [
+              h('strong', { key: 't', style: { fontSize: 13 } }, '待确认（' + proposed.length + '）'),
+              proposed.map((item) => h('div', { key: item.id, style: { border: '1px solid ' + C.border, borderRadius: T.radius.box, padding: '10px 12px', background: C.layer1 } }, [
+                h('div', { key: 's', style: { fontSize: 12, lineHeight: 1.6 } }, item.statement),
+                h('div', { key: 'ops', style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 } }, [
+                  h(Chip, { key: 'k', tone: C.brand }, item.kindLabel || item.kind),
+                  h(FactSourceLine, { key: 'src', source: item.source }),
+                  h('span', { key: 'sp', style: { flex: 1 } }),
+                  h(Btn, { key: 'r', small: true, busy: busy === 'decide', onClick: () => decide([item.id], 'reject') }, '拒绝'),
+                  h(Btn, { key: 'a', small: true, tone: 'primary', busy: busy === 'decide', onClick: () => decide([item.id], 'adopt') }, '采纳'),
+                ]),
+              ])),
+            ])
+          : null,
+        confirmed.length
+          ? h('div', { key: 'c', style: Object.assign({}, card, { display: 'flex', flexDirection: 'column', gap: 8 }) }, [
+              h('strong', { key: 't', style: { fontSize: 13 } }, '已确认（' + confirmed.length + '）'),
+              confirmed.map((item) => h('div', { key: item.id, style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
+                h('span', { key: 's', style: { flex: 1, fontSize: 12, lineHeight: 1.6, minWidth: 0 } }, item.statement),
+                h(FactSourceLine, { key: 'src', source: item.source }),
+                h(Btn, { key: 'h', small: true, onClick: () => setHistoryId(item.id) }, '历史'),
+                h(Btn, { key: 'd', small: true, busy: busy === 'remove-' + item.id, onClick: () => remove(item.id) }, '删除'),
+              ])),
+            ])
+          : h(Empty, { key: 'nc', text: '还没有已确认的用户级记忆。' }),
+        historyId
+          ? h(FactHistoryModal, {
+              key: 'fh',
+              path: '/memory/user/' + encodeURIComponent(historyId) + '/history',
+              onClose: () => setHistoryId(null),
+            })
+          : null,
+      ])
+    }
+
+    /** 组织记忆：显式发布 + 双人审批（产品经理发起、管理员审批）；个人记忆绝不自动升级。 */
+    function OrgMemoryPanel() {
+      const factsApi = useApi('/memory/org')
+      const publishesApi = useApi('/memory/org/publishes?status=proposed&limit=100')
+      const suggestionsApi = useApi('/memory/org/suggestions')
+      const mineApi = useApi('/memory/user')
+      const [busy, setBusy] = useState('')
+      const [notice, setNotice] = useState(null)
+      const [picked, setPicked] = useState({})
+      const [note, setNote] = useState('')
+      const [rejecting, setRejecting] = useState(null)
+      const [rejectReason, setRejectReason] = useState('')
+      const canManage = actRole === 'pm' || actRole === 'admin'
+      const isAdmin = actRole === 'admin'
+      const orgFacts = (factsApi.data && factsApi.data.facts) || []
+      const publishes = (publishesApi.data && publishesApi.data.items) || []
+      const proposed = publishes.filter((item) => item.status === 'proposed')
+      const suggestions = (suggestionsApi.data && suggestionsApi.data.suggestions) || []
+      const mine = ((mineApi.data && mineApi.data.facts && mineApi.data.facts.items) || []).filter((item) => item.status === 'confirmed')
+
+      function reload() {
+        factsApi.reload()
+        publishesApi.reload()
+        suggestionsApi.reload()
+        mineApi.reload()
+      }
+
+      async function publish(ids, publishNote) {
+        if (!ids.length) return
+        setBusy('publish')
+        setNotice(null)
+        try {
+          const result = await api('/memory/org/publish', { method: 'POST', body: { factIds: ids, note: publishNote } })
+          setPicked({})
+          setNote('')
+          const skippedText = (result.skipped || []).map((item) => item.reason).join('；')
+          setNotice({
+            text: '已提交 ' + result.published + ' 条，等待管理员审批' + (skippedText ? '；跳过：' + skippedText : '。'),
+            tone: result.published ? 'ok' : 'warn',
+          })
+          reload()
+        } catch (err) {
+          setNotice({ text: err.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      async function decide(row, decision) {
+        setBusy('decide-' + row.id)
+        setNotice(null)
+        try {
+          await api('/memory/org/publishes/' + row.id + '/decide', {
+            method: 'POST',
+            body: { decision, reason: decision === 'reject' ? String(rejectReason).trim() : '' },
+          })
+          setRejecting(null)
+          setRejectReason('')
+          reload()
+        } catch (err) {
+          setNotice({ text: err.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      async function withdraw(row) {
+        setBusy('withdraw-' + row.id)
+        setNotice(null)
+        try {
+          await api('/memory/org/withdraw', { method: 'POST', body: { ids: [row.id] } })
+          reload()
+        } catch (err) {
+          setNotice({ text: err.message, tone: 'error' })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      function togglePicked(id) {
+        setPicked((prev) => Object.assign({}, prev, { [id]: !prev[id] }))
+      }
+
+      const pickedIds = Object.keys(picked).filter((id) => picked[id])
+      const roleLabel = { pm: '产品经理', admin: '组织管理员', tech: '技术负责人', test: '测试负责人', implement: '实施负责人', developer: '研发人员' }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
+        notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
+        h('div', { key: 'intro', style: Object.assign({}, card) }, [
+          h('div', { key: 't', style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } }, [
+            h('strong', { key: 'n', style: { fontSize: T.font.sub } }, '组织记忆'),
+            h('span', { key: 'd', style: { fontSize: T.font.meta, color: C.sub } }, '跨项目共享的组织或团队级规范'),
+          ]),
+          h('div', { key: 'h', style: { fontSize: T.font.meta, color: C.sub, marginTop: 6, lineHeight: 1.6 } },
+            '组织记忆必须显式发布：产品经理从已确认事实中发起，组织管理员审批后对授权成员可见。个人记忆不会自动升级为组织记忆，系统只提示可发布。'),
+        ]),
+        canManage
+          ? h('div', { key: 'publish', style: Object.assign({}, card, { display: 'flex', flexDirection: 'column', gap: 10 }) }, [
+              h('strong', { key: 't', style: { fontSize: 13 } }, '发起发布'),
+              suggestions.length
+                ? h('div', { key: 'sug', style: { display: 'flex', flexDirection: 'column', gap: 6 } }, [
+                    h('span', { key: 'l', style: { fontSize: 11, color: C.sub } }, '相似的个人记忆（建议发布）'),
+                    suggestions.map((group) => h('div', {
+                      key: group.subject,
+                      style: { border: '1px solid ' + C.border, borderRadius: T.radius.box, padding: '8px 10px', background: C.layer1, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+                    }, [
+                      h('span', { key: 's', style: { flex: 1, fontSize: 12, minWidth: 0 } },
+                        group.subject + ' ' + group.predicate + ' · ' + group.count + ' 条相似陈述'),
+                      h(Btn, {
+                        key: 'p', small: true, tone: 'primary', busy: busy === 'publish',
+                        onClick: () => publish(group.items.map((item) => item.id), ''),
+                      }, '发布该组'),
+                    ])),
+                  ])
+                : null,
+              mine.length
+                ? h('div', { key: 'mine', style: { display: 'flex', flexDirection: 'column', gap: 6 } }, [
+                    h('span', { key: 'l', style: { fontSize: 11, color: C.sub } }, '从我的已确认事实中选择'),
+                    mine.slice(0, 30).map((item) => h('label', {
+                      key: item.id,
+                      style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' },
+                    }, [
+                      h('input', {
+                        key: 'c', type: 'checkbox', checked: Boolean(picked[item.id]),
+                        onChange: () => togglePicked(item.id),
+                      }),
+                      h('span', { key: 's', style: { flex: 1, minWidth: 0 } }, item.statement),
+                      h(Chip, { key: 'k', tone: C.brand }, item.kindLabel || item.kind),
+                    ])),
+                    h('input', {
+                      key: 'note', value: note, placeholder: '发布说明（可选，如适用范围）',
+                      onChange: (event) => setNote(event.target.value),
+                      style: { width: '100%', padding: '6px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 12, boxSizing: 'border-box' },
+                    }),
+                    h('div', { key: 'b' }, [
+                      h(Btn, {
+                        key: 'p', small: true, tone: 'primary', disabled: pickedIds.length === 0,
+                        busy: busy === 'publish',
+                        onClick: () => publish(pickedIds, String(note).trim()),
+                      }, '发布所选（' + pickedIds.length + '）'),
+                    ]),
+                  ])
+                : h('div', { key: 'nm', style: { fontSize: 12, color: C.sub } }, '还没有可发布的已确认事实。'),
+            ])
+          : null,
+        canManage && proposed.length
+          ? h('div', { key: 'pending', style: Object.assign({}, card, { display: 'flex', flexDirection: 'column', gap: 8 }) }, [
+              h('strong', { key: 't', style: { fontSize: 13 } }, '待审批（' + proposed.length + '）'),
+              proposed.map((row) => h('div', {
+                key: row.id,
+                style: { border: '1px solid ' + C.warn, borderRadius: T.radius.box, padding: '8px 10px', background: C.layer1, display: 'flex', flexDirection: 'column', gap: 6 },
+              }, [
+                h('div', { key: 's', style: { fontSize: 12, lineHeight: 1.6, minWidth: 0, overflowWrap: 'anywhere' } }, row.statement),
+                h('div', { key: 'm', style: { fontSize: 11, color: C.sub } },
+                  (roleLabel[row.publishedByRole] || row.publishedByRole || '—') + ' 发起 · ' + fmt(row.createdAt) + (row.note ? ' · ' + row.note : '')),
+                isAdmin
+                  ? rejecting === row.id
+                    ? h('div', { key: 'rj', style: { display: 'flex', flexDirection: 'column', gap: 6 } }, [
+                        h('input', {
+                          key: 'i', value: rejectReason, placeholder: '驳回原因',
+                          onChange: (event) => setRejectReason(event.target.value),
+                          style: { width: '100%', padding: '6px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 12, boxSizing: 'border-box' },
+                        }),
+                        h('div', { key: 'b', style: { display: 'flex', gap: 6 } }, [
+                          h(Btn, { key: 'ok', small: true, busy: busy === 'decide-' + row.id, onClick: () => decide(row, 'reject') }, '确认驳回'),
+                          h(Btn, { key: 'x', small: true, onClick: () => setRejecting(null) }, '取消'),
+                        ]),
+                      ])
+                    : h('div', { key: 'ops', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
+                        h(Btn, { key: 'a', small: true, tone: 'primary', busy: busy === 'decide-' + row.id, onClick: () => decide(row, 'approve') }, '审批通过'),
+                        h(Btn, { key: 'r', small: true, onClick: () => { setRejecting(row.id); setRejectReason('') } }, '驳回'),
+                        h(Btn, { key: 'w', small: true, busy: busy === 'withdraw-' + row.id, onClick: () => withdraw(row) }, '撤回'),
+                      ])
+                  : h('span', { key: 'w', style: { fontSize: 11, color: C.sub } }, '等待组织管理员审批'),
+              ])),
+            ])
+          : null,
+        h('div', { key: 'org', style: Object.assign({}, card, { display: 'flex', flexDirection: 'column', gap: 8 }) }, [
+          h('strong', { key: 't', style: { fontSize: 13 } }, '已发布组织记忆（' + orgFacts.length + '）'),
+          factsApi.error
+            ? h(Notice, { key: 'e', text: factsApi.error, tone: 'error' })
+            : orgFacts.length
+              ? orgFacts.map((row) => h('div', {
+                  key: row.id,
+                  style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 0', borderBottom: '1px solid ' + C.border },
+                }, [
+                  h('span', { key: 's', style: { flex: 1, fontSize: 12, lineHeight: 1.6, minWidth: 0 } }, row.statement),
+                  h('span', { key: 'd', style: { fontSize: 11, color: C.sub } }, row.decidedAt ? fmt(row.decidedAt) : ''),
+                  isAdmin
+                    ? h(Btn, { key: 'w', small: true, busy: busy === 'withdraw-' + row.id, onClick: () => withdraw(row) }, '撤回')
+                    : null,
+                ]))
+              : h(Empty, { key: 'ne', text: '还没有已发布的组织记忆。' }),
+        ]),
+      ])
+    }
+
     function SettingsHome({ projectId, onRefresh }) {
       const [tab, setTab] = useState('project')
       const tabs = [
         { key: 'project', label: '项目信息' },
         { key: 'people', label: '人员与角色' },
         { key: 'apps', label: '项目记忆' },
+        { key: 'user-memory', label: '用户记忆' },
+        { key: 'org-memory', label: '组织记忆' },
         { key: 'skills', label: '技能管理' },
         { key: 'model', label: '模型与凭据' },
         { key: 'audit', label: '审计' },
@@ -5722,6 +7707,10 @@ window.__ModuleLoader__.load({
         ? h(ProjectInfoPanel, { key: 'p', projectId, onSaved: onRefresh })
         : tab === 'apps'
           ? h(ProjectMemoryPanel, { key: 'apps', projectId })
+        : tab === 'user-memory'
+          ? h(UserMemoryPanel, { key: 'um' })
+        : tab === 'org-memory'
+          ? h(OrgMemoryPanel, { key: 'org' })
         : tab === 'skills'
           ? h(SkillsPanel, { key: 's', projectId })
           : tab === 'about'
@@ -6073,6 +8062,115 @@ window.__ModuleLoader__.load({
     }
 
     // Requirement detail: what the requirement accumulated, with click-to-edit fields.
+    /** 上线回写：已上线需求自动生成记忆事实与功能索引增量提案，确认后生效。 */
+    function LaunchWritebackCard({ projectId, requirementId, canEdit }) {
+      const url = '/projects/' + projectId + '/memory/writebacks?requirementId=' + encodeURIComponent(requirementId)
+      const data = useApi(url)
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState(null)
+      const [reason, setReason] = useState('')
+      const list = (data.data && data.data.writebacks) || []
+      const open = list.find((item) => item.status === 'proposed') || null
+      const latest = list[0] || null
+
+      async function generate() {
+        setBusy('generate')
+        setError(null)
+        try {
+          await api('/projects/' + projectId + '/memory/writebacks', { method: 'POST', body: { requirementId } })
+          data.reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      async function decide(decision) {
+        setBusy('decide')
+        setError(null)
+        try {
+          await api('/projects/' + projectId + '/memory/writebacks/' + open.id + '/decide', {
+            method: 'POST',
+            body: { decision, reason: decision === 'reject' ? String(reason).trim() : '' },
+          })
+          setReason('')
+          data.reload()
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const statusChip = { proposed: [C.warn, '待确认'], confirmed: [C.ok, '已回写'], rejected: [C.idle, '已拒绝'] }[open ? open.status : (latest ? latest.status : '')] || [C.idle, '—']
+      return h('section', { style: cardStyle }, [
+        h('div', { key: 'h', style: { display: 'flex', alignItems: 'baseline', gap: T.space.sm, flexWrap: 'wrap', marginBottom: T.space.sm } }, [
+          h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: 0 } }, '上线回写'),
+          h('span', { key: 'sp', style: { flex: 1 } }),
+          h(Btn, { key: 'rf', small: true, title: '刷新', onClick: () => data.reload() }, '刷新'),
+        ]),
+        error ? h('div', { key: 'e', style: { fontSize: T.font.meta, color: C.err, marginBottom: 6 } }, error) : null,
+        open
+          ? h('div', { key: 'open', style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 } }, [
+              h('div', { key: 'h2', style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, [
+                h(Chip, { key: 's', tone: statusChip[0] }, statusChip[1]),
+                h('span', { key: 'v', style: { fontSize: T.font.meta, color: C.sub } }, '分析 V' + (open.version || '—') + ' · ' + fmt(open.createdAt)),
+              ]),
+              h('div', { key: 'n', style: { fontSize: T.font.small, color: C.sub, lineHeight: 1.6 } },
+                '提案包含 ' + open.facts.length + ' 条事实、' + open.features.length + ' 项功能增量；确认后新功能进入已实现集合。'),
+              h('div', { key: 'facts', style: { display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 140, overflow: 'auto', minWidth: 0 } },
+                open.facts.slice(0, 8).map((fact) => h('div', { key: fact.id, style: { fontSize: T.font.small, lineHeight: 1.5, minWidth: 0, overflowWrap: 'anywhere' } },
+                  '· ' + fact.statement)),
+                open.facts.length > 8
+                  ? h('div', { key: 'more', style: { fontSize: T.font.meta, color: C.sub } }, '…共 ' + open.facts.length + ' 条')
+                  : null),
+              open.features.length
+                ? h('div', { key: 'feat', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                    open.features.map((feature, index) => h(Chip, {
+                      key: index,
+                      tone: feature.changeType === 'new' ? C.brand : C.idle,
+                    }, (feature.changeType === 'new' ? '新增 · ' : '更新 · ') + feature.name)))
+                : null,
+              canEdit
+                ? h('div', { key: 'ops', style: { display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 } }, [
+                    h('input', {
+                      key: 'r', value: reason, placeholder: '拒绝原因（确认回写时留空）',
+                      onChange: (event) => setReason(event.target.value),
+                      style: { width: '100%', padding: '6px 10px', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.layer1, color: C.text, fontSize: 12, boxSizing: 'border-box' },
+                    }),
+                    h('div', { key: 'b', style: { display: 'flex', gap: 6 } }, [
+                      h(Btn, { key: 'c', small: true, tone: 'primary', busy: busy === 'decide', onClick: () => decide('confirm') }, '确认回写'),
+                      h(Btn, { key: 'x', small: true, busy: busy === 'decide', onClick: () => decide('reject') }, '拒绝'),
+                    ]),
+                  ])
+                : null,
+            ])
+          : h('div', { key: 'np', style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 } }, [
+              latest && latest.status === 'confirmed'
+                ? h('div', { key: 'c', style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, [
+                    h(Chip, { key: 's', tone: C.ok }, '已回写'),
+                    h('span', { key: 'd', style: { fontSize: T.font.meta, color: C.sub } },
+                      latest.decidedAt ? '于 ' + fmt(latest.decidedAt) + ' 写入记忆与功能索引' : ''),
+                  ])
+                : null,
+              latest && latest.status === 'rejected'
+                ? h('div', { key: 'r', style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, [
+                    h(Chip, { key: 's', tone: C.idle }, '已拒绝'),
+                    h('span', { key: 'd', style: { fontSize: T.font.meta, color: C.sub, minWidth: 0, overflowWrap: 'anywhere' } }, latest.reason || ''),
+                  ])
+                : null,
+              h('div', { key: 'b', style: { fontSize: T.font.small, color: C.sub, lineHeight: 1.6 } },
+                '需求上线后自动生成记忆事实与功能索引增量提案；确认后新功能进入已实现集合，供后续分析复用。'),
+              canEdit
+                ? h(Btn, {
+                    key: 'g', small: true, busy: busy === 'generate', onClick: generate,
+                  }, latest ? '再次生成提案' : '生成回写提案')
+                : null,
+            ]),
+      ])
+    }
+
     function DossierPage({ requirementId, onBack, onManage }) {
       const data = useApi(requirementId ? '/requirements/' + requirementId + '/dossier' : '')
       const usersApi = useApi(requirementId ? '/users' : '')
@@ -6452,6 +8550,43 @@ window.__ModuleLoader__.load({
                   ])
                 : null,
             ]),
+            h('section', { key: 'track', style: cardStyle }, [
+              h('div', { key: 'h', style: { display: 'flex', alignItems: 'baseline', gap: T.space.sm, flexWrap: 'wrap', marginBottom: T.space.sm } }, [
+                h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: 0 } }, '需求追踪'),
+                h('span', { key: 'm', style: { fontSize: T.font.meta, color: C.sub } }, '里程碑计划与实际时间'),
+              ]),
+              h('div', { key: 'ms', style: { overflowX: 'auto', minWidth: 0 } }, [
+                h('table', { key: 't', style: { width: '100%', borderCollapse: 'collapse', fontSize: T.font.small } }, [
+                  h('thead', { key: 'h' }, h('tr', { key: 'r' }, [
+                    h('th', { key: 'n', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '节点'),
+                    h('th', { key: 'p', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '计划'),
+                    h('th', { key: 'a', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '实际'),
+                    h('th', { key: 's', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '状态'),
+                  ])),
+                  h('tbody', { key: 'b' }, milestoneFields.length
+                    ? milestoneFields.map((field) => h('tr', { key: field.key }, [
+                        h('td', { key: 'n', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border, color: field.overdue ? C.err : C.text } }, field.label),
+                        h('td', { key: 'p', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border, color: C.sub } }, field.plan || '—'),
+                        h('td', { key: 'a', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border, minWidth: 120 } },
+                          canEdit
+                            ? h(InlineField, {
+                                compact: true,
+                                label: field.label,
+                                type: 'date',
+                                value: field.actual || '',
+                                hint: field.auto ? '由状态推进自动记录' : '',
+                                onSave: (v) => saveMilestone(field.key, v),
+                              })
+                            : h('span', { style: { color: field.overdue ? C.err : C.text } }, field.actual || '—')),
+                        h('td', { key: 's', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border } },
+                          h(Chip, {
+                            tone: field.actual ? C.ok : field.overdue ? C.err : C.idle,
+                          }, field.actual ? '已完成' : field.overdue ? '已逾期' : field.auto ? '自动记录' : '未开始')),
+                      ]))
+                    : h('tr', { key: 'e' }, h('td', { colSpan: 4, style: { padding: '10px 8px', color: C.sub } }, '还没有时间节点。'))),
+                ]),
+              ]),
+            ]),
           ]),
           h('div', {
             key: 'rail',
@@ -6578,46 +8713,19 @@ window.__ModuleLoader__.load({
                   onSave: (v) => saveRoles(roleKey, v),
                 })),
             ]),
-            h('section', { key: 'track', style: cardStyle }, [
-              h('div', { key: 'h', style: { display: 'flex', alignItems: 'baseline', gap: T.space.sm, flexWrap: 'wrap', marginBottom: T.space.sm } }, [
-                h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: 0 } }, '需求追踪'),
-                h('span', { key: 'm', style: { fontSize: T.font.meta, color: C.sub } }, '里程碑与状态事件'),
-              ]),
-              h('div', { key: 'ms', style: { overflowX: 'auto', minWidth: 0 } }, [
-                h('table', { key: 't', style: { width: '100%', borderCollapse: 'collapse', fontSize: T.font.small } }, [
-                  h('thead', { key: 'h' }, h('tr', { key: 'r' }, [
-                    h('th', { key: 'n', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '节点'),
-                    h('th', { key: 'p', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '计划'),
-                    h('th', { key: 'a', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '实际'),
-                    h('th', { key: 's', style: { textAlign: 'left', padding: '6px 8px', color: C.sub, fontWeight: 500, borderBottom: '1px solid ' + C.border } }, '状态'),
-                  ])),
-                  h('tbody', { key: 'b' }, milestoneFields.length
-                    ? milestoneFields.map((field) => h('tr', { key: field.key }, [
-                        h('td', { key: 'n', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border, color: field.overdue ? C.err : C.text } }, field.label),
-                        h('td', { key: 'p', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border, color: C.sub } }, field.plan || '—'),
-                        h('td', { key: 'a', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border, minWidth: 120 } },
-                          canEdit
-                            ? h(InlineField, {
-                                compact: true,
-                                label: field.label,
-                                type: 'date',
-                                value: field.actual || '',
-                                hint: field.auto ? '由状态推进自动记录' : '',
-                                onSave: (v) => saveMilestone(field.key, v),
-                              })
-                            : h('span', { style: { color: field.overdue ? C.err : C.text } }, field.actual || '—')),
-                        h('td', { key: 's', style: { padding: '6px 8px', borderBottom: '1px solid ' + C.border } },
-                          h(Chip, {
-                            tone: field.actual ? C.ok : field.overdue ? C.err : C.idle,
-                          }, field.actual ? '已完成' : field.overdue ? '已逾期' : field.auto ? '自动记录' : '未开始')),
-                      ]))
-                    : h('tr', { key: 'e' }, h('td', { colSpan: 4, style: { padding: '10px 8px', color: C.sub } }, '还没有时间节点。'))),
-                ]),
-              ]),
-              groupLabel('events', '状态事件'),
+            r.status === '全国推广中'
+              ? h(LaunchWritebackCard, {
+                  key: 'wb',
+                  projectId: (d.project && d.project.id) || r.project_id,
+                  requirementId,
+                  canEdit,
+                })
+              : null,
+            h('section', { key: 'events', style: cardStyle }, [
+              h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: '0 0 ' + T.space.xs + 'px' } }, '状态事件'),
               h('div', {
-                key: 'events',
-                style: { display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 260, overflow: 'auto', minWidth: 0 },
+                key: 'list',
+                style: { display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 320, overflow: 'auto', minWidth: 0 },
               }, events.length
                 ? events.map((event) => h('div', {
                     key: event.id,
@@ -6744,7 +8852,7 @@ window.__ModuleLoader__.load({
         { key: 'deliverables', label: '知识库' },
         { key: 'settings', label: '设置' },
       ]
-      const dataDir = health.data && health.data.dataDir ? health.data.dataDir : 'C:\\Users\\5\\.dsh\\pmdesk'
+      const dataDir = health.data && health.data.dataDir ? health.data.dataDir : '未获取'
       const version = health.data && health.data.version ? health.data.version : 1
 
       const refreshIcon = h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' }, [
@@ -6761,7 +8869,7 @@ window.__ModuleLoader__.load({
             : section === 'iterations'
               ? h(IterationsPanel, { key: 'it', projectId, onOpenIteration: (id) => setView({ mode: 'iteration', id }), onOpenPlan: (id) => setView({ mode: 'iteration-plan', id }) })
               : section === 'deliverables'
-                ? h(DeliverablesPanel, { key: 'dl', projectId })
+                ? h(KnowledgePanel, { key: 'kb', projectId })
                 : h(SettingsHome, { key: 'st', projectId, onRefresh: refreshAll })
 
       const body = view && view.mode === 'iteration-plan'
@@ -6799,6 +8907,38 @@ window.__ModuleLoader__.load({
             ])
 
       const bodyHidden = Boolean(view && view.mode === 'manage')
+
+      const gate = health.loading
+        ? null
+        : health.error
+          ? { reason: '无法连接内核', detail: health.error }
+          : health.data && typeof health.data.apiVersion === 'number' && health.data.apiVersion >= MIN_API_VERSION
+            ? null
+            : {
+                reason: '内核接口版本过低',
+                detail: health.data && health.data.apiVersion
+                  ? '内核接口版本 ' + health.data.apiVersion + '，工作台需要 ≥ ' + MIN_API_VERSION
+                  : '内核未返回 apiVersion 契约号',
+              }
+      if (gate) {
+        return h('div', { style: { height: '100%', minHeight: 0, overflow: 'auto', background: C.bg, color: C.text, fontSize: T.font.body, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: T.space.xl + 'px' } }, [
+          h('div', { style: Object.assign({}, card, { maxWidth: 560, width: '100%', padding: '24px 28px' }) }, [
+            h('h2', { style: { fontSize: T.font.page, fontWeight: 600, margin: '0 0 6px' } }, '插件需要升级'),
+            h('div', { style: { fontSize: 13, color: C.sub, lineHeight: 1.7, marginBottom: 14 } },
+              gate.reason + '：' + gate.detail + '。内核、Agent、工作台三个包必须来自同一版本；只升级其中一个会出现「接口不存在」。'),
+            h('strong', { style: { fontSize: 13, display: 'block', marginBottom: 6 } }, '升级步骤'),
+            h('ol', { style: { margin: '0 0 16px', paddingLeft: 20, fontSize: 13, color: C.text, lineHeight: 1.9 } }, [
+              h('li', { key: '1' }, '取得与工作台同版本的 pmdesk 三件套插件包（或最新发布包）。'),
+              h('li', { key: '2' }, '在 DSH 中卸载旧版 pmdesk 内核、Agent、工作台三个包并安装新版，然后重启 DSH。'),
+              h('li', { key: '3' }, '重新打开本页，接口契约一致后自动进入工作台。'),
+            ]),
+            h('div', { key: 'ops', style: { display: 'flex', gap: 8 } }, [
+              h(Btn, { key: 'r', tone: 'primary', onClick: () => health.reload() }, '重新检测'),
+            ]),
+          ]),
+        ])
+      }
+
       return h('div', { ref: rootRef, style: { height: fitHeight || '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: C.bg, color: C.text, fontSize: T.font.body } }, [
         h('header', {
           key: 'head',

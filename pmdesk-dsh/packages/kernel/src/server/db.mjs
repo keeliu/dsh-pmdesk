@@ -715,6 +715,16 @@ CREATE TABLE IF NOT EXISTS project_memory_docs (
 );
 CREATE INDEX IF NOT EXISTS project_memory_docs_lookup
   ON project_memory_docs (project_id, kind, status);
+CREATE TABLE IF NOT EXISTS doc_products (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  application_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (project_id, rel_path, application_id)
+);
+CREATE INDEX IF NOT EXISTS doc_products_lookup
+  ON doc_products (project_id, rel_path);
 `
 
 db.exec(KERNEL_TABLES)
@@ -734,6 +744,7 @@ const KERNEL_COLUMNS = [
   ['proposals', 'session_id', 'TEXT'],
   ['proposals', 'call_id', 'TEXT'],
   ['proposals', 'source', "TEXT DEFAULT 'page'"],
+  ['proposals', 'project_id', 'TEXT'],
   ['proposals', 'decided_by', 'TEXT'],
   ['proposals', 'decided_at', 'TEXT'],
   ['projects', 'type', "TEXT DEFAULT 'product'"],
@@ -806,6 +817,23 @@ for (const [table, column, type] of KERNEL_COLUMNS) {
     // column already present
   }
 }
+
+// Memory proposals become project-scoped: requirement-bound rows take the
+// requirement's project, project-only rows (create_project / memory docs)
+// carry the project id in their payload.
+db.exec(`
+UPDATE proposals SET project_id = (
+  SELECT r.project_id FROM requirements r WHERE r.id = proposals.requirement_id
+) WHERE project_id IS NULL AND requirement_id IS NOT NULL;
+UPDATE proposals SET project_id = json_extract(payload_json, '$.projectId')
+  WHERE project_id IS NULL
+  AND json_extract(payload_json, '$.projectId') IS NOT NULL
+  AND json_extract(payload_json, '$.projectId') != '';
+`)
+db.exec(`
+CREATE INDEX IF NOT EXISTS proposals_project_status
+  ON proposals (project_id, status);
+`)
 
 // Application-level memory: NULL keeps the project-level row, each application
 // gets its own baseline / design-spec row.
@@ -901,6 +929,388 @@ if (proposalRequirementColumn && proposalRequirementColumn.notnull) {
     FROM proposals_legacy_notnull
   `)
   db.exec('DROP TABLE proposals_legacy_notnull')
+}
+
+// 2026-12-11-mem-project-memory: fact-level memory (user/project/product scope),
+// the feature index built from confirmed baselines, and integration links.
+db.exec(`
+CREATE TABLE IF NOT EXISTS memory_facts (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL,
+  user_id TEXT,
+  project_id TEXT,
+  application_id TEXT,
+  kind TEXT NOT NULL,
+  fact_type TEXT NOT NULL,
+  subject TEXT,
+  predicate TEXT,
+  object TEXT,
+  statement TEXT NOT NULL,
+  source_json TEXT NOT NULL,
+  confidence REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'proposed',
+  freshness TEXT NOT NULL DEFAULT 'fresh',
+  conflict_group TEXT,
+  content_hash TEXT,
+  valid_from TEXT,
+  superseded_by TEXT,
+  confirmed_by TEXT,
+  confirmed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_facts_scope ON memory_facts(scope, status);
+CREATE INDEX IF NOT EXISTS idx_memory_facts_project ON memory_facts(project_id, status, kind);
+CREATE INDEX IF NOT EXISTS idx_memory_facts_user ON memory_facts(user_id, scope, status);
+CREATE INDEX IF NOT EXISTS idx_memory_facts_conflict ON memory_facts(conflict_group);
+CREATE TABLE IF NOT EXISTS memory_fact_history (
+  id TEXT PRIMARY KEY,
+  fact_id TEXT NOT NULL,
+  field TEXT NOT NULL,
+  before TEXT,
+  after TEXT,
+  actor_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_fact_history_fact ON memory_fact_history(fact_id, created_at);
+CREATE TABLE IF NOT EXISTS application_features (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  application_id TEXT NOT NULL,
+  module TEXT,
+  name TEXT NOT NULL,
+  description TEXT,
+  status TEXT NOT NULL DEFAULT 'implemented',
+  source_ref TEXT NOT NULL,
+  fact_id TEXT,
+  baseline_version INTEGER,
+  content_hash TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_application_features_app ON application_features(project_id, application_id, status);
+CREATE TABLE IF NOT EXISTS application_links (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  from_application_id TEXT NOT NULL,
+  to_application_id TEXT,
+  to_system_name TEXT,
+  direction TEXT NOT NULL,
+  kind TEXT,
+  detail TEXT,
+  source_ref TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'confirmed',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_application_links_app ON application_links(project_id, from_application_id);
+`)
+try {
+  db.exec("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('2026-12-11-mem-project-memory', datetime('now'))")
+  // product-scope fact docs live next to the project-scope one; give memory docs an application binding
+  const memoryColumns = tableColumns('project_memory_docs').map(row => row.name)
+  if (!memoryColumns.includes('application_id')) {
+    db.exec('ALTER TABLE project_memory_docs ADD COLUMN application_id TEXT')
+    db.exec('CREATE INDEX IF NOT EXISTS idx_project_memory_docs_app ON project_memory_docs(project_id, kind, application_id)')
+  }
+} catch {
+  // migration table is created with the kernel tables above; ignore races
+}
+
+// 2026-12-11-mem-p1p2: launch write-back proposals (P1) and explicitly
+// published org/team memory with dual approval (P2).
+db.exec(`
+CREATE TABLE IF NOT EXISTS memory_writebacks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  requirement_id TEXT NOT NULL,
+  requirement_code TEXT,
+  version INTEGER,
+  status TEXT NOT NULL DEFAULT 'proposed',
+  facts_json TEXT NOT NULL DEFAULT '[]',
+  features_json TEXT NOT NULL DEFAULT '[]',
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  decided_by TEXT,
+  decided_at TEXT,
+  reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_memory_writebacks_req ON memory_writebacks(requirement_id, status);
+CREATE TABLE IF NOT EXISTS memory_org_publishes (
+  id TEXT PRIMARY KEY,
+  project_id TEXT,
+  fact_id TEXT NOT NULL,
+  statement TEXT NOT NULL,
+  published_by TEXT,
+  published_by_role TEXT,
+  approved_by TEXT,
+  approved_by_role TEXT,
+  status TEXT NOT NULL DEFAULT 'proposed',
+  note TEXT,
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_memory_org_publishes_status ON memory_org_publishes(status, created_at);
+`)
+try {
+  db.exec("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('2026-12-11-mem-p1p2', datetime('now'))")
+} catch {
+  // ignore races
+}
+
+// 2026-12-11-mem-knowledge-base: source document index, chunks + FTS5 trigram
+// full-text search, Wiki pages/jobs/history, QA ledger, knowledge graph, gap
+// ledger and cross-project shares. Chunk and page FTS live in the same database
+// as the kernel (design decision: no standalone search service).
+db.exec(`
+CREATE TABLE IF NOT EXISTS knowledge_sources (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  application_id TEXT,
+  origin TEXT NOT NULL,
+  section TEXT,
+  rel_path TEXT NOT NULL,
+  title TEXT,
+  ext TEXT,
+  bytes INTEGER,
+  content_hash TEXT NOT NULL,
+  extract_status TEXT NOT NULL DEFAULT 'pending',
+  extract_error TEXT,
+  indexed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_sources_project ON knowledge_sources(project_id, origin, extract_status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_sources_rel ON knowledge_sources(project_id, rel_path);
+CREATE TABLE IF NOT EXISTS knowledge_chunks (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL,
+  ord INTEGER NOT NULL,
+  heading TEXT,
+  text TEXT NOT NULL,
+  tokens INTEGER NOT NULL DEFAULT 0,
+  content_hash TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_source ON knowledge_chunks(source_id, ord);
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
+  text, heading, source_id UNINDEXED, chunk_id UNINDEXED,
+  tokenize = 'trigram'
+);
+CREATE TABLE IF NOT EXISTS wiki_pages (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  application_id TEXT,
+  parent_id TEXT,
+  slug TEXT NOT NULL,
+  title TEXT NOT NULL,
+  page_type TEXT NOT NULL,
+  module TEXT,
+  status TEXT NOT NULL DEFAULT 'draft',
+  version INTEGER NOT NULL DEFAULT 1,
+  summary TEXT,
+  content_md TEXT NOT NULL,
+  citations_json TEXT NOT NULL DEFAULT '[]',
+  source_hashes_json TEXT NOT NULL DEFAULT '{}',
+  compiled_by TEXT,
+  compiled_at TEXT,
+  published_by TEXT,
+  published_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_pages_project ON wiki_pages(project_id, status, page_type);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_pages_slug ON wiki_pages(project_id, slug);
+CREATE VIRTUAL TABLE IF NOT EXISTS wiki_pages_fts USING fts5(
+  title, summary, content_md, page_id UNINDEXED,
+  tokenize = 'trigram'
+);
+CREATE TABLE IF NOT EXISTS wiki_links (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  from_page_id TEXT NOT NULL,
+  to_page_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'related',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_links_from ON wiki_links(from_page_id);
+CREATE INDEX IF NOT EXISTS idx_wiki_links_to ON wiki_links(to_page_id);
+CREATE TABLE IF NOT EXISTS wiki_page_history (
+  id TEXT PRIMARY KEY,
+  page_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  content_md TEXT NOT NULL,
+  citations_json TEXT NOT NULL DEFAULT '[]',
+  source_hashes_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL,
+  actor_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_page_history ON wiki_page_history(page_id, version);
+CREATE TABLE IF NOT EXISTS wiki_jobs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  source_ids_json TEXT NOT NULL DEFAULT '[]',
+  page_ids_json TEXT NOT NULL DEFAULT '[]',
+  application_id TEXT,
+  status TEXT NOT NULL DEFAULT 'queued',
+  stats_json TEXT,
+  error TEXT,
+  session_id TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_jobs_project ON wiki_jobs(project_id, status, created_at);
+CREATE TABLE IF NOT EXISTS knowledge_qa (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  application_id TEXT,
+  question TEXT NOT NULL,
+  answer TEXT,
+  citations_json TEXT NOT NULL DEFAULT '[]',
+  confidence REAL NOT NULL DEFAULT 0,
+  gaps_json TEXT NOT NULL DEFAULT '[]',
+  feedback TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_qa_project ON knowledge_qa(project_id, created_at);
+CREATE TABLE IF NOT EXISTS knowledge_gaps (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  application_id TEXT,
+  topic TEXT,
+  question TEXT NOT NULL,
+  source_qa_id TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  ask_count INTEGER NOT NULL DEFAULT 1,
+  closed_by_page_id TEXT,
+  closed_by_source_id TEXT,
+  created_at TEXT NOT NULL,
+  closed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_gaps_project ON knowledge_gaps(project_id, status);
+CREATE TABLE IF NOT EXISTS kg_nodes (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  type TEXT NOT NULL,
+  name TEXT NOT NULL,
+  ref_id TEXT,
+  meta_json TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_kg_nodes_uniq ON kg_nodes(project_id, type, name);
+CREATE TABLE IF NOT EXISTS kg_edges (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  from_node TEXT NOT NULL,
+  to_node TEXT NOT NULL,
+  relation TEXT NOT NULL,
+  evidence TEXT,
+  confidence REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_kg_edges_uniq ON kg_edges(project_id, from_node, to_node, relation);
+CREATE TABLE IF NOT EXISTS wiki_page_shares (
+  id TEXT PRIMARY KEY,
+  source_project_id TEXT NOT NULL,
+  page_id TEXT NOT NULL,
+  target_project_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'proposed',
+  scope TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_page_shares_page ON wiki_page_shares(page_id, status);
+`)
+try {
+  db.exec("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('2026-12-11-mem-knowledge-base', datetime('now'))")
+} catch {
+  // ignore races
+}
+
+// 2026-12-14-kb-ux-qa-ontology: conversational QA sessions, job step ledger,
+// lightweight ontology (entity/relation controlled vocabularies) and competency
+// question (CQ) ledger. Same database, no new runtime dependencies.
+db.exec(`
+CREATE TABLE IF NOT EXISTS knowledge_ask_conversations (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  topic TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ask_conversations_project ON knowledge_ask_conversations(project_id, updated_at);
+CREATE TABLE IF NOT EXISTS knowledge_ask_messages (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  qa_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ask_messages_conv ON knowledge_ask_messages(conversation_id, created_at);
+CREATE TABLE IF NOT EXISTS wiki_job_steps (
+  id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  detail TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_job_steps_job ON wiki_job_steps(job_id, seq);
+CREATE TABLE IF NOT EXISTS ontology_types (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  type TEXT NOT NULL,
+  label TEXT NOT NULL,
+  page_type TEXT,
+  preset INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ontology_types_uniq ON ontology_types(kind, type);
+CREATE TABLE IF NOT EXISTS ontology_cqs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  topic TEXT NOT NULL,
+  source_kind TEXT NOT NULL,
+  source_id TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ontology_cqs_project ON ontology_cqs(project_id, status);
+`)
+const qaColumns = tableColumns('knowledge_qa')
+if (!qaColumns.includes('conversation_id')) {
+  db.exec('ALTER TABLE knowledge_qa ADD COLUMN conversation_id TEXT')
+}
+// Preset PM-domain ontology: entity types (mapped to the twelve wiki page
+// types where applicable) and controlled relation types for the knowledge graph.
+const ONTOLOGY_ENTITIES = [
+  ['product', '产品', 'overview'], ['application', '应用', 'overview'], ['module', '模块', 'module'],
+  ['feature', '功能', 'feature'], ['process', '流程', 'process'], ['rule', '规则', 'rule'],
+  ['integration', '集成系统', 'integration'], ['term', '术语', 'term'], ['role', '角色', 'role'],
+  ['design_spec', '设计规范', 'design-spec'], ['faq', '常见问题', 'faq'], ['decision', '决策', 'decision'],
+  ['unverified', '待核实', 'unverified'], ['document', '文档', null], ['requirement', '需求', null],
+  ['page', '页面', null],
+]
+const ONTOLOGY_RELATIONS = [
+  ['contains', '包含'], ['belongs_to', '属于'], ['depends_on', '依赖'], ['integrates_with', '集成'],
+  ['implements', '实现'], ['flows_to', '流转到'], ['precedes', '前置'], ['executed_by', '由…执行'],
+  ['mentions', '提及'], ['defines', '定义'], ['conflicts_with', '冲突'], ['derived_from', '派生'],
+  ['references', '引用'], ['related_to', '相关'],
+]
+const ontologyInsert = db.prepare('INSERT OR IGNORE INTO ontology_types (id, kind, type, label, page_type, preset, created_at) VALUES (?,?,?,?,?,1,?)')
+const ontologyStamp = new Date().toISOString()
+for (const [type, label, pageType] of ONTOLOGY_ENTITIES) ontologyInsert.run(`ONT-E-${type}`, 'entity', type, label, pageType, ontologyStamp)
+for (const [type, label] of ONTOLOGY_RELATIONS) ontologyInsert.run(`ONT-R-${type}`, 'relation', type, label, null, ontologyStamp)
+try {
+  db.exec("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('2026-12-14-kb-ux-qa-ontology', datetime('now'))")
+} catch {
+  // ignore races
 }
 
 export function tableColumns(table) {

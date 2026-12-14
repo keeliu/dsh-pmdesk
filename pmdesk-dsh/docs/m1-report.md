@@ -79,11 +79,11 @@
 
 ```powershell
 # 单测
-cd D:\pmdesk\pmdesk-dsh\packages\kernel
+cd <repo>\pmdesk-dsh\packages\kernel
 node --test "test/*.test.mjs"
 
 # 开发服务器（无需重启 DSH，直接跑内核最新代码）
-cd D:\pmdesk\pmdesk-dsh
+cd <repo>\pmdesk-dsh
 node scripts/serve.mjs --port 4311
 
 # 端到端（默认打宿主 53855，可覆盖）

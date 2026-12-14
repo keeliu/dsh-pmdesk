@@ -23,8 +23,8 @@ Spike `@local/pmdesk-spike-env`（`pmdesk-dsh/spikes/w0-env`），`GET /pmdesk-s
 
 | 探测项 | 结果 |
 | --- | --- |
-| 宿主 Node | `v24.21.0`，win32/x64，`execPath = D:\Program Files\dsh-zm\DeepSeek Harness.exe` |
-| 宿主 cwd | `C:\Users\5\.dsh\profiles\desktop` |
+| 宿主 Node | `v24.21.0`，win32/x64，`execPath = <DSH 安装目录>\DeepSeek Harness.exe` |
+| 宿主 cwd | `~/.dsh/profiles/desktop` |
 | `import('node:sqlite')` | 成功，`DatabaseSync` 建表/插入/查询往返正常（1ms），`PRAGMA journal_mode = WAL` 可设 |
 | `ctx.storage.backend.names()` | 仅 `['json']`，`hasKv = true`，KV 单元 `setGlobal/loadAll/close` 往返成功 |
 | 第三方依赖 | `import { z } from 'zod'` 在 bundle 内直接失败（`Cannot find package 'zod'`），bundle 内 `pnpm install` 后成功 |

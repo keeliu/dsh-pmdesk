@@ -1,5 +1,5 @@
 /**
- * Settings center: nineteen keys across eight sections, stored as
+ * Settings center: twenty-one keys across nine sections, stored as
  * `<scope>::<key>` in the legacy `settings` table so the old web app keeps
  * working. Reads fall back from project scope to global scope to defaults.
  */
@@ -14,6 +14,7 @@ export const SETTINGS_SECTIONS = [
   { id: 'model', label: '模型与凭据' },
   { id: 'audit', label: '审计' },
   { id: 'outputs', label: '输出策略' },
+  { id: 'update', label: '版本与更新' },
   { id: 'danger', label: '危险操作' },
 ]
 
@@ -34,6 +35,8 @@ export const SETTING_DEFAULTS = {
   'outputs.syncOnConfirm': true,
   'outputs.keepHistory': true,
   'outputs.autoPreview': true,
+  'update.remoteUrl': 'https://github.com/keeliu/dsh-pmdesk.git',
+  'update.remoteBranch': 'main',
   'danger.allowReopen': true,
   'danger.allowArchive': true,
   'danger.confirmText': '确认执行',

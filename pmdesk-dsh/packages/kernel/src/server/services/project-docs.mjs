@@ -5,9 +5,11 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { all, get } from '../db.mjs'
+import crypto from 'node:crypto'
+import { all, get, now, run, uid, logEvent } from '../db.mjs'
 import { APPLICATIONS_DIR } from './applications.mjs'
 import { projectWorkspaceRoot } from './workspace.mjs'
+import { registerKnowledgeSource } from './knowledge-base.mjs'
 
 export const DOC_SECTIONS = {
   baseline: '产品基线',
@@ -348,7 +350,7 @@ function safeDocName(value) {
 }
 
 /** Store an uploaded file in one section; an older file with the same name is kept under .history. */
-export function saveProjectDoc(projectId, { section, applicationId, name, contentBase64 } = {}) {
+export function saveProjectDoc(projectId, { section, applicationId, name, contentBase64, productIds = [] } = {}) {
   if (!ALL_DOC_SECTIONS[section]) fail(400, `未知文档区：${section}`, 'DOC_SECTION_INVALID', { sections: Object.keys(ALL_DOC_SECTIONS) })
   const resolved = docDirs(projectId, applicationId)
   const fileName = safeDocName(name)
@@ -375,6 +377,21 @@ export function saveProjectDoc(projectId, { section, applicationId, name, conten
   }
   fs.writeFileSync(target, body)
   const relPath = path.relative(resolved.workspace, target).split(path.sep).join('/')
+  const linked = associateDocProducts(projectId, relPath, resolved.application ? [resolved.application.id] : productIds)
+  try {
+    registerKnowledgeSource(projectId, {
+      origin: 'upload',
+      section,
+      applicationId: resolved.application ? resolved.application.id : null,
+      relPath,
+      title: fileName,
+      ext,
+      bytes: body.length,
+      contentHash: crypto.createHash('sha256').update(body).digest('hex'),
+    })
+  } catch (error) {
+    logEvent({ projectId, requirementId: null, type: 'knowledge-register-failed', message: `源文档登记失败：${error.message}` })
+  }
   return {
     relPath,
     name: fileName,
@@ -382,6 +399,7 @@ export function saveProjectDoc(projectId, { section, applicationId, name, conten
     applicationId: resolved.application ? resolved.application.id : null,
     applicationName: resolved.application ? resolved.application.name : '',
     bytes: body.length,
+    productIds: linked,
     backup: backup ? path.relative(resolved.workspace, backup).split(path.sep).join('/') : null,
   }
 }
@@ -391,7 +409,7 @@ export function saveProjectDoc(projectId, { section, applicationId, name, conten
  * assets is excluded from every listing, so the link list never masquerades
  * as the spec itself; sessions read it with their file tools.
  */
-export function registerDocLink(projectId, { applicationId, url, title } = {}) {
+export function registerDocLink(projectId, { applicationId, url, title, productIds = [] } = {}) {
   const resolved = docDirs(projectId, applicationId)
   const raw = String(url || '').trim()
   if (!raw || !/^https?:\/\//i.test(raw)) fail(400, '链接必须是 http(s) 地址', 'DOC_LINK_INVALID')
@@ -400,12 +418,83 @@ export function registerDocLink(projectId, { applicationId, url, title } = {}) {
   const file = path.join(dir, 'links.md')
   const label = String(title || '').trim().slice(0, 120) || raw
   fs.appendFileSync(file, `- ${label}：${raw}（登记于 ${new Date().toISOString().slice(0, 10)}）\n`)
+  const relPath = path.relative(resolved.workspace, file).split(path.sep).join('/')
+  const linked = associateDocProducts(projectId, relPath, resolved.application ? [resolved.application.id] : productIds)
+  try {
+    registerKnowledgeSource(projectId, {
+      origin: 'link',
+      section: 'design',
+      applicationId: resolved.application ? resolved.application.id : null,
+      relPath,
+      title: '登记链接',
+      ext: '.md',
+      contentHash: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
+    })
+  } catch (error) {
+    logEvent({ projectId, requirementId: null, type: 'knowledge-register-failed', message: `链接登记失败：${error.message}` })
+  }
   return {
-    relPath: path.relative(resolved.workspace, file).split(path.sep).join('/'),
+    relPath,
     applicationId: resolved.application ? resolved.application.id : null,
     url: raw,
     title: label,
+    productIds: linked,
   }
+}
+
+// --- doc-product association -------------------------------------------------
+
+function validProductIds(projectId, productIds) {
+  if (!Array.isArray(productIds) || productIds.length === 0) return []
+  const seen = new Set()
+  const valid = []
+  for (const raw of productIds) {
+    const id = String(raw).trim()
+    if (!id || seen.has(id)) continue
+    const row = get('SELECT id FROM applications WHERE project_id = ? AND id = ?', projectId, id)
+    if (!row) continue
+    seen.add(id)
+    valid.push(id)
+  }
+  return valid
+}
+
+/** Add association rows for a doc path; invalid or duplicate product ids are ignored. */
+export function associateDocProducts(projectId, relPath, productIds) {
+  const ids = validProductIds(projectId, productIds)
+  if (!relPath) return []
+  for (const applicationId of ids) {
+    run(
+      'INSERT OR IGNORE INTO doc_products (id, project_id, rel_path, application_id, created_at) VALUES (?,?,?,?,?)',
+      uid('DP-'), projectId, relPath, applicationId, now(),
+    )
+  }
+  return ids
+}
+
+export function listDocProducts(projectId, relPath) {
+  if (!relPath) fail(400, '缺少文档路径', 'DOC_PRODUCTS_PATH_REQUIRED')
+  const rows = all(
+    `SELECT dp.application_id, a.name FROM doc_products dp
+       JOIN applications a ON a.id = dp.application_id
+      WHERE dp.project_id = ? AND dp.rel_path = ?
+      ORDER BY dp.created_at ASC`,
+    projectId, relPath,
+  )
+  return { relPath, products: rows.map((row) => ({ id: row.application_id, name: row.name })) }
+}
+
+export function replaceDocProducts(projectId, { relPath = '', productIds = [] } = {}) {
+  if (!relPath) fail(400, '缺少文档路径', 'DOC_PRODUCTS_PATH_REQUIRED')
+  const ids = validProductIds(projectId, productIds)
+  run('DELETE FROM doc_products WHERE project_id = ? AND rel_path = ?', projectId, relPath)
+  for (const applicationId of ids) {
+    run(
+      'INSERT OR IGNORE INTO doc_products (id, project_id, rel_path, application_id, created_at) VALUES (?,?,?,?,?)',
+      uid('DP-'), projectId, relPath, applicationId, now(),
+    )
+  }
+  return listDocProducts(projectId, relPath)
 }
 
 /** Matched application rows for a requirement's involved apps (by id, code or name). */

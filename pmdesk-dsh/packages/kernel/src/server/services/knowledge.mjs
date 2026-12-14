@@ -6,6 +6,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { inflateSync } from 'node:zlib'
 import { unzipSync, strFromU8 } from 'fflate'
 import { all, get, parseJson, logEvent } from '../db.mjs'
 import { recordAudit, requireAction } from '../core.mjs'
@@ -14,9 +15,15 @@ import { listUploadedDocs, saveProjectDoc } from './project-docs.mjs'
 
 const SHIPPED_STATUSES = ['全国推广中', '已关闭']
 const TEXT_EXT = new Set(['.md', '.markdown', '.txt', '.html', '.htm', '.json', '.csv'])
+const EXTRACTABLE_EXT = new Set([...TEXT_EXT, '.docx', '.xlsx', '.pdf'])
 const FILE_TEXT_LIMIT = 70000
 const TOTAL_TEXT_LIMIT = 200000
 export const BASELINE_PREFIX = '产品基线-'
+
+/** Whether a document body can be turned into plain text at all. */
+export function canExtractText(ext) {
+  return EXTRACTABLE_EXT.has(String(ext || '').toLowerCase())
+}
 
 function fail(status, message, code, details) {
   const error = new Error(message)
@@ -81,6 +88,62 @@ function xlsxText(buffer) {
   return lines.join('\n')
 }
 
+/**
+ * Minimal PDF text-layer extraction with node builtins: walks content streams,
+ * inflates FlateDecode and pulls text from Tj/TJ operators. CID/embedded-font
+ * PDFs (typical for Chinese scans) yield nothing useful and are reported as
+ * having no text layer; the knowledge base then falls back to its OCR path.
+ */
+function pdfStreamText(raw, dictHint) {
+  if (dictHint && dictHint.includes('/FlateDecode')) {
+    try {
+      raw = Buffer.from(inflateSync(raw))
+    } catch {
+      return ''
+    }
+  }
+  const content = raw.toString('latin1')
+  const parts = []
+  const re = /BT([\s\S]*?)ET/g
+  for (const block of content.matchAll(re)) {
+    for (const op of block[1].matchAll(/\((?:[^()\\]|\\.)*\)\s*Tj|\[((?:[^\[\]\\]|\\.)*)\]\s*TJ/g)) {
+      let piece = op[0]
+      if (piece.endsWith('Tj')) {
+        piece = piece.slice(0, -2)
+      } else {
+        const inner = op[1] || ''
+        piece = (inner.match(/\((?:[^()\\]|\\.)*\)/g) || []).join('')
+      }
+      const decoded = piece.replace(/\\([()\\nrtbf])/g, (_, c) => (c === 'n' ? '\n' : c === 'r' ? '' : c === 't' ? '\t' : c)).replace(/[()]/g, '')
+      if (decoded.trim()) parts.push(decoded)
+    }
+  }
+  return parts.join(' ')
+}
+
+function pdfText(buffer) {
+  const view = Buffer.from(buffer)
+  const header = view.subarray(0, 5).toString()
+  if (header !== '%PDF-') return { text: '', error: '不是有效的 PDF 文件' }
+  const chunks = []
+  let offset = 0
+  while (offset < view.length) {
+    const start = view.indexOf('stream', offset)
+    if (start === -1) break
+    let bodyStart = start + 6
+    if (view[bodyStart] === 0x0d) bodyStart += 1
+    if (view[bodyStart] === 0x0a) bodyStart += 1
+    const end = view.indexOf('endstream', bodyStart)
+    if (end === -1) break
+    const dictHint = view.subarray(Math.max(0, start - 400), start).toString('latin1')
+    chunks.push(pdfStreamText(view.subarray(bodyStart, end), dictHint))
+    offset = end + 9
+  }
+  const text = chunks.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+  if (text.replace(/\s/g, '').length < 40) return { text: '', error: 'PDF 无可提取文本层' }
+  return { text, error: null }
+}
+
 /** Best-effort plain text for one document; failures are reported, never thrown. */
 export function extractDocumentText(absolute, ext, { limit = FILE_TEXT_LIMIT } = {}) {
   try {
@@ -92,6 +155,10 @@ export function extractDocumentText(absolute, ext, { limit = FILE_TEXT_LIMIT } =
       text = docxText(fs.readFileSync(absolute))
     } else if (ext === '.xlsx') {
       text = xlsxText(fs.readFileSync(absolute))
+    } else if (ext === '.pdf') {
+      const extracted = pdfText(fs.readFileSync(absolute))
+      if (extracted.error) return { text: '', truncated: false, error: extracted.error }
+      text = extracted.text
     } else {
       return { text: '', truncated: false, error: '该类型不支持提取正文' }
     }
@@ -171,18 +238,33 @@ function latestBaseline(projectId) {
  */
 export function knowledgeSnapshot(projectId, { text = false, totalLimit = TOTAL_TEXT_LIMIT } = {}) {
   const workspace = get('SELECT workspace_path FROM projects WHERE id = ?', projectId)?.workspace_path || ''
-  const uploads = (workspace ? listUploadedDocs(projectId) : []).map((item) => ({
-    name: item.name,
-    relPath: item.relPath,
-    section: item.section,
-    sectionLabel: item.sectionLabel,
-    applicationId: item.applicationId,
-    applicationName: item.applicationName,
-    ext: item.ext,
-    bytes: item.bytes,
-    updatedAt: item.updatedAt,
-    previewable: item.previewable,
-  }))
+  const associations = new Map()
+  for (const row of all(
+    `SELECT dp.rel_path, dp.application_id, a.name FROM doc_products dp
+       JOIN applications a ON a.id = dp.application_id WHERE dp.project_id = ? ORDER BY dp.created_at ASC`,
+    projectId,
+  )) {
+    if (!associations.has(row.rel_path)) associations.set(row.rel_path, [])
+    associations.get(row.rel_path).push({ id: row.application_id, name: row.name })
+  }
+  const uploads = (workspace ? listUploadedDocs(projectId) : []).map((item) => {
+    const products = associations.get(item.relPath) || []
+    return {
+      name: item.name,
+      relPath: item.relPath,
+      section: item.section,
+      sectionLabel: item.sectionLabel,
+      applicationId: item.applicationId,
+      applicationName: item.applicationName,
+      productIds: products.map((entry) => entry.id),
+      productNames: products.map((entry) => entry.name),
+      ext: item.ext,
+      bytes: item.bytes,
+      updatedAt: item.updatedAt,
+      previewable: item.previewable,
+      readable: canExtractText(item.ext),
+    }
+  })
   const uploadedApplications = new Set(uploads.map((item) => item.applicationId).filter(Boolean))
   const rows = all('SELECT * FROM requirements WHERE project_id = ? ORDER BY COALESCE(code, title)', projectId)
   const shippedRows = rows.filter((row) => shippedInfo(row).shipped)
@@ -193,7 +275,14 @@ export function knowledgeSnapshot(projectId, { text = false, totalLimit = TOTAL_
   if (text) {
     let budget = Math.min(Math.max(Number(totalLimit) || TOTAL_TEXT_LIMIT, 10000), TOTAL_TEXT_LIMIT)
     for (const item of uploads) {
-      if (budget <= 0 || !item.previewable && !['.docx', '.xlsx'].includes(item.ext)) continue
+      if (budget <= 0) {
+        item.extractError = '超出提取预算'
+        continue
+      }
+      if (!canExtractText(item.ext)) {
+        item.extractError = '该类型不支持提取正文'
+        continue
+      }
       const extracted = extractDocumentText(path.join(workspace, item.relPath), item.ext, { limit: Math.min(FILE_TEXT_LIMIT, budget) })
       budget -= extracted.text.length
       item.text = extracted.text
@@ -225,6 +314,33 @@ export function knowledgeSnapshot(projectId, { text = false, totalLimit = TOTAL_
       pending: pending.length,
     },
     truncated,
+  }
+}
+
+/**
+ * Read one uploaded document's extracted text. Shared by the workbench memory
+ * page and the agent deep-read tool; path stays inside the workspace root.
+ */
+export function readDocContent(projectId, relPath, { limit = FILE_TEXT_LIMIT } = {}) {
+  const workspace = get('SELECT workspace_path FROM projects WHERE id = ?', projectId)?.workspace_path || ''
+  const clean = String(relPath || '')
+  const absolute = path.resolve(workspace, clean)
+  const relative = path.relative(workspace, absolute)
+  if (!workspace || !clean || relative.startsWith('..') || path.isAbsolute(relative)) {
+    return { relPath: clean, name: '', ext: '', text: '', truncated: false, error: '路径无效' }
+  }
+  if (!fs.existsSync(absolute)) {
+    return { relPath: clean, name: '', ext: '', text: '', truncated: false, error: '文档不存在' }
+  }
+  const ext = path.extname(absolute).toLowerCase()
+  const extracted = extractDocumentText(absolute, ext, { limit })
+  return {
+    relPath: relative.split(path.sep).join('/'),
+    name: path.basename(relative),
+    ext,
+    text: extracted.text,
+    truncated: extracted.truncated,
+    error: extracted.error,
   }
 }
 

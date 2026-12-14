@@ -140,7 +140,7 @@
 
 ## 5. 数据模型与存储位置
 
-- 结构化：`output_files`（3.1）存于插件数据目录 `C:\Users\5\.dsh\pmdesk\workbench.db`。
+- 结构化：`output_files`（3.1）存于插件数据目录 `~/.dsh/pmdesk/workbench.db`。
 - 文件：全部位于项目 `workspace_path` 下（2.1），**插件不把产物写进数据目录**（技能物化目录除外）。
 - `syncRequirementOutputs` 改造：按 2.1 目录与 2.2 命名写文件；HTML/MD/JSON 同步；docx/pdf 按需导出。
 

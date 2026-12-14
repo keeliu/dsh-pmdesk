@@ -5,8 +5,11 @@ import { api, seedProject, seedRequirement, seedUser, store } from './helpers.mj
 const pm = seedUser({ id: 'U-PM', role: 'pm', name: '林产品' })
 const lead = seedUser({ id: 'U-DEV', role: 'developer', name: '陈研发', title: '研发' })
 
+let codeSeq = 0
+
 function project(name) {
-  return seedProject({ name: name || '二期项目', code: 'TWO' + Math.floor(Math.random() * 900 + 100) })
+  codeSeq += 1
+  return seedProject({ name: name || '二期项目', code: `TWO${codeSeq}` })
 }
 
 function call(method, pathname, body, role = 'pm') {

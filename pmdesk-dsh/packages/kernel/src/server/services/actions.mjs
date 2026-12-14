@@ -544,6 +544,52 @@ function assertAnalysisVersion(payload, analysis) {
 }
 
 const FLOWCHART_HTML_LIMIT = 2 * 1024 * 1024
+const PROTOTYPE_HTML_LIMIT = 200 * 1024
+
+/**
+ * Prototype pages are served with inline scripts allowed (see the
+ * prototype-preview CSP), so everything that could leave the page — script
+ * src, frames, external URLs, event handlers, meta refresh — is stripped;
+ * inline scripts, inline styles and data: images stay.
+ */
+function sanitizePrototypeHtml(raw, pageName) {
+  const html = String(raw || '').trim()
+  if (!html) return ''
+  if (Buffer.byteLength(html) > PROTOTYPE_HTML_LIMIT) {
+    throw new ProposalError(`原型页面「${pageName}」HTML 超过 200 KB 上限`, {
+      code: 'PROTOTYPE_HTML_INVALID',
+      details: { page: pageName, issue: 'too-large', limit: PROTOTYPE_HTML_LIMIT, bytes: Buffer.byteLength(html) },
+    })
+  }
+  const cleaned = html
+    .replace(/<script\b[^>]*\bsrc\s*=[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<script\b[^>]*\bsrc\s*=[^>]*\/?>/gi, '')
+    .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?\s*refresh[^>]*>/gi, '')
+    .replace(/<(iframe|object|embed|base|link)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<(iframe|object|embed|base|link)\b[^>]*\/?>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\ssrcset\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(xlink:href|href|src|action|poster)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"')
+    .replace(/(xlink:href|href|src|action|poster)\s*=\s*javascript:[^\s>]+/gi, '$1="#"')
+    .replace(/(xlink:href|href|src|action|poster)\s*=\s*(["'])\s*(?:https?:)?\/\/[^"']*\2/gi, '$1="#"')
+    .replace(/(xlink:href|href|src|action|poster)\s*=\s*(?:https?:)?\/\/[^\s>]+/gi, '$1="#"')
+    .replace(/@import\b[^;]*;?/gi, '')
+    .replace(/url\(\s*(["']?)\s*(?:https?:)?\/\/[^)'"]*\1\s*\)/gi, 'none')
+  const issues = []
+  if (/<script\b[^>]*\bsrc\s*=/i.test(cleaned)) issues.push('脚本引用外部资源')
+  if (/(?:xlink:href|href|src|action|poster)\s*=\s*(["']?)\s*(?:https?:)?\/\//i.test(cleaned)) issues.push('存在外部资源引用')
+  if (/@import\b/i.test(cleaned)) issues.push('样式含 @import')
+  if (/<iframe\b|<object\b|<embed\b|<base\b|<link\b/i.test(cleaned)) issues.push('存在嵌入或外链元素')
+  if (!/<html\b/i.test(cleaned) && !/<body\b/i.test(cleaned)) issues.push('缺少文档结构')
+  if (!/<(div|section|main|article|form|ul|table)\b/i.test(cleaned)) issues.push('缺少页面容器元素')
+  if (issues.length) {
+    throw new ProposalError(`原型页面「${pageName}」HTML 未通过自包含校验：${issues.join('；')}`, {
+      code: 'PROTOTYPE_HTML_INVALID',
+      details: { page: pageName, issues },
+    })
+  }
+  return cleaned
+}
 
 /**
  * Skill-authored chart HTML is stored and served as-is, so scripts, embedded
@@ -817,6 +863,9 @@ function normalizePrototypePages(raw, { requireModule = true, analysis: analysis
     }
     if (requireModule && !page.module) {
       throw new ProposalError(`原型页面「${page.name}」缺少所属模块（module）`, { code: 'PROTOTYPE_MODULE_REQUIRED' })
+    }
+    if (typeof page.html === 'string' && page.html.trim()) {
+      page.html = sanitizePrototypeHtml(page.html, page.name)
     }
   }
   return pages
@@ -1115,7 +1164,7 @@ function buildSpecContent({ req, analysis, prototype, version, analysisVersion, 
         const image = inlinePrototypeThumbnail(req.project_id, prototype.id, index)
         return `<figure class="page-card">${
           image ? `<img src="${image}" alt="${escapeHtml(title)}">` : '<div class="thumb-missing">暂无缩略图</div>'
-        }<figcaption><strong>${escapeHtml(title)}</strong><div class="page-meta">${module ? `<span>模块：${escapeHtml(module)}</span>` : ''}</div></figcaption></figure>`
+        }<figcaption><strong>${escapeHtml(title)}</strong><div class="page-meta">${module ? `<span>模块：${escapeHtml(module)}</span>` : ''}</div><a href="/previews/artifact/prototype/${escapeHtml(prototype.id)}?page=${index}" target="_blank" rel="noopener">打开交互原型</a></figcaption></figure>`
       }).join('')
     }</div>`).join('')
     : '<p>原型页面待补充</p>'

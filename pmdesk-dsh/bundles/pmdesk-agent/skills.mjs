@@ -122,8 +122,8 @@ export const SKILLS = [
     name: 'prd-prototype',
     label: '界面原型',
     stages: ['prototype'],
-    description: '按分析结果把每个功能落到具体页面，标注所属应用与模块，覆盖默认、空、错误、成功等状态。',
-    whenToUse: '功能清单已稳定，需要出可点击原型或按意见改稿时。',
+    description: '按分析结果把每个功能落到具体页面，生成可预览、可交互的系统界面原型，标注所属应用与模块，覆盖默认、空、错误、成功等状态。',
+    whenToUse: '功能清单已稳定，需要出可交互预览的原型或按意见改稿时。',
     content: `${base}\n${readSkill('prd-prototype')}`,
   },
   {
@@ -141,5 +141,13 @@ export const SKILLS = [
     description: '对澄清、分析、图表、原型与说明书做一致性检查，覆盖章节契约、应用覆盖、追踪闭环与术语一致；说明书发布前必须提交质检报告。',
     whenToUse: '提交评审前、说明书发布前，或用户问「能不能过评审」时。',
     content: `${base}\n${readSkill('prd-quality')}`,
+  },
+  {
+    name: 'pmdesk-wiki',
+    label: 'Wiki 编译',
+    stages: [],
+    description: '把已登记源文档编成结构化 Wiki 页面（12 类页面类型），草稿经提案发布；问答只引用已发布页面，源文档过期时增量重编。',
+    whenToUse: '需要编译 Wiki 页面、补引用、处理问答缺口或维护编译任务时。',
+    content: `${base}\n${readSkill('pmdesk-wiki')}`,
   },
 ]

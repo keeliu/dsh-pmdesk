@@ -79,7 +79,7 @@
 
 ## 3. 安装状态（需用户重启 DSH）
 
-- `C:\Users\5\.dsh\profiles\desktop\cordis.patch.yml` 已移除 pmdesk 三个 bundle 与 spike-ui 的 `disabled` 项。
+- `~/.dsh/profiles/desktop/cordis.patch.yml` 已移除 pmdesk 三个 bundle 与 spike-ui 的 `disabled` 项。
 - `desktop/package.json` 的 `dsh.profile.bundles` 已加入 `@local/pmdesk-kernel`、`@local/pmdesk-agent`、`@local/pmdesk-workbench`。
 - 两个 bundle 的 `@pmdesk/kernel` 依赖由 `file:` 改为 `link:../../packages/kernel`，已 `pnpm.cmd install --force`，`require.resolve` 指向源码。
 - 当前宿主仍是旧 profile 的进程，**必须重启 DSH 才会加载**；重启会终止当前会话。
