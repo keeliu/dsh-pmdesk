@@ -25,6 +25,7 @@ import { listApplications, createApplication } from './applications.mjs'
 import { normalizeFlowchartSteps, renderFlowchartHtml } from './flowchart-html.mjs'
 import { latestSkillEvidence, saveSpecQuality, latestSpecQuality } from '../repo.mjs'
 import { evaluateSpecQuality, mergeFindings } from './spec-quality.mjs'
+import { annotatedFileName, validateAnnotatedPage } from './page-annotation.mjs'
 import crypto from 'node:crypto'
 
 const ANALYSIS_STATUSES = ['待需求分析', '需求分析中']
@@ -1307,6 +1308,33 @@ registerAction('run_spec_quality', ({ payload, req, user, project }) => {
   })
   const modelFindings = Array.isArray(payload.findings) ? payload.findings : []
   const findings = mergeFindings(result.findings, modelFindings)
+
+  // 标注副本落盘检查：说明书产物已写盘时，同目录必须存在结构完整的标注副本。
+  const specOut = get('SELECT abs_path, rel_path FROM output_files WHERE kind = ? AND requirement_id = ? AND ref_id = ?', 'spec', req.id, spec.id + ':html')
+  const annCheck = { id: 'ANN-02', ok: true, detail: '标注副本：存在且结构完整' }
+  if (!specOut || !fs.existsSync(specOut.abs_path)) {
+    annCheck.ok = false
+    annCheck.detail = '产物尚未落盘，跳过标注副本检查'
+  } else {
+    const annAbs = annotatedFileName(specOut.abs_path)
+    if (!fs.existsSync(annAbs)) {
+      annCheck.ok = false
+      annCheck.detail = `标注副本缺失：${specOut.rel_path}`
+      findings.push({ id: 'ANN-02', level: 'suggestion', location: '标注副本', issue: '说明书缺少标注副本，请重新生成产物', action: 'regenerate_spec' })
+    } else {
+      const annValid = validateAnnotatedPage(fs.readFileSync(annAbs, 'utf8'))
+      if (!annValid.ok) {
+        annCheck.ok = false
+        annCheck.detail = `标注副本结构不完整：${annValid.errors.join('；')}`
+        findings.push({ id: 'ANN-02', level: 'suggestion', location: '标注副本', issue: `标注副本结构不完整：${annValid.errors.join('；')}`, action: 'regenerate_spec' })
+      } else if (annValid.warnings.length) {
+        annCheck.detail = `标注副本警告：${annValid.warnings.join('；')}`
+      }
+    }
+  }
+  result.checks.push(annCheck)
+  result.checks.sort((a, b) => String(a.id).localeCompare(String(b.id)))
+
   const blockers = findings.filter((item) => item.level === 'blocker')
   const conclusion = blockers.length ? 'blocked' : 'pass'
   const evidence = latestSkillEvidence(req.id, ['prd-quality'])

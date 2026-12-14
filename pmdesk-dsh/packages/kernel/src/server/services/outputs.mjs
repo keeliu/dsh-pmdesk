@@ -12,6 +12,7 @@ import { all, get, now, run, uid, logEvent } from '../db.mjs'
 import { renderPrototypePage } from './prototype-html.mjs'
 import { projectWorkspaceRoot } from './workspace.mjs'
 import { registerKnowledgeSource } from './knowledge-base.mjs'
+import { writeAnnotatedCopy, annotatedFileName } from './page-annotation.mjs'
 
 /** The workspace root this project's Sessions run in; outputs/ lives under it. */
 export function projectWorkspace(projectId) {
@@ -34,6 +35,26 @@ function writeFile(absPath, content) {
   fs.writeFileSync(absPath, content, Buffer.isBuffer(content) ? undefined : 'utf8')
 }
 
+/** HTML artifact kinds that get a review-ready `.annotated.html` sibling. */
+const ANNOTATABLE_KINDS = new Set(['spec', 'prototype', 'flowchart', 'iteration-spec'])
+
+/** Best-effort annotation copy; a failure never breaks the artifact write. */
+function writeAnnotatedSibling({ projectId, requirementId, kind, relPath, absPath, content }) {
+  if (!ANNOTATABLE_KINDS.has(kind)) return
+  if (!/\.html?$/i.test(relPath)) return
+  try {
+    writeAnnotatedCopy(absPath, Buffer.isBuffer(content) ? content.toString('utf8') : String(content), relPath)
+  } catch (error) {
+    logEvent({
+      projectId,
+      requirementId: requirementId || null,
+      type: 'page-annotation-failed',
+      message: `标注副本写入失败：${error && error.message ? error.message : error}`,
+      payload: { relPath },
+    })
+  }
+}
+
 /**
  * Write one artifact file and record it. Same (kind, refId, relPath) updates in place so
  * regenerating a version does not pile up duplicate rows.
@@ -53,6 +74,10 @@ export function writeOutput({ projectId, requirementId, kind, refId, version, la
   if (existing && existing.content_hash === hash && diskHash === hash) {
     run('UPDATE output_files SET label = ?, version = ?, requirement_id = ? WHERE id = ?',
       label || '', version == null ? null : Number(version), requirementId || null, existing.id)
+    const annAbs = annotatedFileName(absPath)
+    if (!fs.existsSync(annAbs)) {
+      writeAnnotatedSibling({ projectId, requirementId, kind, relPath, absPath, content })
+    }
     return { id: existing.id, kind, label: label || '', relPath, absPath, version: version == null ? null : Number(version), skipped: true, sessionId: sessionIdOfRequirement(requirementId) }
   }
   if (existing && existing.edited_at) {
@@ -66,6 +91,7 @@ export function writeOutput({ projectId, requirementId, kind, refId, version, la
     }
   }
   writeFile(absPath, content)
+  writeAnnotatedSibling({ projectId, requirementId, kind, relPath, absPath, content })
   const at = now()
   if (existing) {
     run(`UPDATE output_files SET updated_at = ?, abs_path = ?, label = ?, version = ?, requirement_id = ?,

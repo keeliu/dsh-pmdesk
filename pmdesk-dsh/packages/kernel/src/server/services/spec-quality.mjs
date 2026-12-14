@@ -8,6 +8,7 @@
  */
 import { parseJson } from '../db.mjs'
 import { assertSpecContract, specSections } from './spec-contract.mjs'
+import { injectAnnotation, validateAnnotatedPage } from './page-annotation.mjs'
 
 export const FINDING_ACTIONS = ['update_analysis', 'generate_flowchart', 'generate_prototype', 'regenerate_spec']
 export const MAX_BLOCKERS = 5
@@ -196,6 +197,24 @@ export function evaluateSpecQuality({ req, analysis, prototype, specHtml, flowch
     }
   }
   record('DIA-01')
+
+  // 标注副本契约：对当前说明书正文执行一次内存注入并自检，覆盖运行时、数据块与 pageId 一致性。
+  let annDetail = '标注契约：通过'
+  try {
+    const injected = injectAnnotation(specHtml, { pageId: String(req.code || 'spec') })
+    const annCheck = validateAnnotatedPage(injected.html)
+    if (!annCheck.ok) {
+      annDetail = `标注契约失败：${annCheck.errors.join('；')}`
+      findings.push(finding('ANN-01', 'suggestion', '标注副本', `标注副本结构不完整：${annCheck.errors.join('；')}`, 'regenerate_spec'))
+    } else {
+      const warnings = [...injected.warnings, ...annCheck.warnings]
+      if (warnings.length) annDetail = `标注契约警告：${warnings.join('；')}`
+    }
+  } catch (error) {
+    annDetail = `标注注入失败：${error.message}`
+    findings.push(finding('ANN-01', 'suggestion', '标注副本', `标注注入失败：${error.message}`, 'regenerate_spec'))
+  }
+  record('ANN-01', annDetail)
 
   const capped = capBlockers(findings)
   return {

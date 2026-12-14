@@ -243,11 +243,32 @@ check(
   pvMissing.status === 404 && pvMissing.body?.code === 'PREVIEW_NOT_FOUND',
   `${pvMissing.status} ${JSON.stringify(pvMissing.body).slice(0, 120)}`,
 )
+const pvMissingAnnotated = await call('GET', '/previews/artifact/spec/SPEC-NOPE?annotated=1')
+check(
+  'the annotated preview keeps the 404 contract for missing artifacts',
+  pvMissingAnnotated.status === 404 && pvMissingAnnotated.body?.code === 'PREVIEW_NOT_FOUND',
+  `${pvMissingAnnotated.status} ${JSON.stringify(pvMissingAnnotated.body).slice(0, 120)}`,
+)
+const pvAnalysis = await call('GET', '/previews/artifact/analysis/NOPE?annotated=1')
+check(
+  'analysis pages never carry the annotation layer',
+  pvAnalysis.status === 404 && pvAnalysis.body?.code === 'PREVIEW_NOT_FOUND',
+  `${pvAnalysis.status} ${JSON.stringify(pvAnalysis.body).slice(0, 120)}`,
+)
 const pvDoc = await call('GET', '/previews/doc')
 check(
   'doc preview without projectId is refused',
   pvDoc.status === 400,
   `${pvDoc.status} ${JSON.stringify(pvDoc.body).slice(0, 120)}`,
+)
+
+// 16. skill catalogue carries the annotation skill from seed pack 1.5.0
+const skillList = await call('GET', '/skills')
+const skillNames = (skillList.body?.skills || []).map((item) => item.slug || item.name)
+check(
+  'the skill catalogue includes page-annotator',
+  skillList.status === 200 && skillNames.includes('page-annotator'),
+  `${skillList.status} ${skillNames.join(',')}`,
 )
 
 console.log(`\n${pass} passed, ${fail} failed`)

@@ -39,6 +39,7 @@ export const DEFAULT_STAGE_BINDINGS = {
   'prd-prototype': ['prototype'],
   'prd-quality': ['review'],
   'prd-assemble': ['spec'],
+  'page-annotator': ['prototype', 'review', 'spec'],
 }
 const SEED_DIR_NAME = 'seed'
 const SEED_PACK_RE = /^qoder-prd-skill-pack-v(\d+(?:\.\d+)*)\.zip$/i
@@ -100,7 +101,7 @@ function seedCandidates() {
 /** Highest-versioned seed pack, or the conventional path when none exists. */
 export function seedZipPath() {
   const [best] = seedCandidates()
-  return best ? best.path : path.resolve(__dirname, '../../../../../seed', `${SEED_PACK_DEFAULT_NAME}-v1.4.0.zip`)
+  return best ? best.path : path.resolve(__dirname, '../../../../../seed', `${SEED_PACK_DEFAULT_NAME}-v1.5.0.zip`)
 }
 
 let seedManifestCache = null
@@ -423,6 +424,28 @@ export function materializeBoundProjects() {
   return { projects, failed }
 }
 
+/**
+ * A seed upgrade may introduce new skills. Give every project that already has
+ * bindings the new default-bound skills, without touching existing bindings.
+ */
+function bindNewSkillsToBoundProjects(importedSkills) {
+  const projects = all('SELECT DISTINCT project_id FROM project_skills').map((row) => row.project_id)
+  let bound = 0
+  for (const skill of importedSkills) {
+    const stages = DEFAULT_STAGE_BINDINGS[skill.slug] || (Array.isArray(skill.stages) ? skill.stages : [])
+    if (!stages.length) continue
+    for (const projectId of projects) {
+      if (get('SELECT id FROM project_skills WHERE project_id = ? AND skill_id = ?', projectId, skill.id)) continue
+      run(
+        'INSERT INTO project_skills (id, project_id, skill_id, source_type, stages_json, enabled, created_by, created_at, updated_at) VALUES (?,?,?,?,?,1,?,?,?)',
+        uid('PSK-'), projectId, skill.id, 'builtin', JSON.stringify(stages), 'U-SYSTEM', now(), now(),
+      )
+      bound += 1
+    }
+  }
+  return bound
+}
+
 function cleanupOldPackDirs(packName, targetVersion) {
   const base = path.join(dataRoot, 'skill-packs')
   if (!fs.existsSync(base)) return []
@@ -452,7 +475,7 @@ function cleanupOldPackDirs(packName, targetVersion) {
  * them. Pack 1.4.0 added `pmdesk-baseline`; existing installs pick it up on the
  * next boot without a data migration.
  */
-export const BUILTIN_SKILL_VERSION = '1.4.0'
+export const BUILTIN_SKILL_VERSION = '1.5.0'
 const BUILTIN_PACK_NAME = 'qoder-prd-skill-pack'
 
 export const BUILTIN_SKILLS = [
@@ -526,6 +549,7 @@ export function ensureSeedSkills() {
   }
   try {
     const result = importSkillPack(buffer, { fileName: path.basename(info.file), mode: 'upgrade' })
+    const bound = result.skills.length ? bindNewSkillsToBoundProjects(result.skills) : 0
     const materialize = result.skills.length ? materializeBoundProjects() : { projects: [], failed: [] }
     const cleaned = result.skills.length ? cleanupOldPackDirs(info.name, info.version) : []
     return {
@@ -534,6 +558,7 @@ export function ensureSeedSkills() {
       count: result.skills.length,
       upgradedSlugs: result.skills.map((item) => item.slug),
       skipped: result.skipped,
+      bound,
       materialize,
       cleaned,
       pack: { name: info.name, version: info.version },

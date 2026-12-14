@@ -1,6 +1,6 @@
 {
   "name": "@local/pmdesk-kernel",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "pmdesk kernel host bundle: SQLite repository, deterministic gates, proposal lifecycle and /pmdesk/api.",

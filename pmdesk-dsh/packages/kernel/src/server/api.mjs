@@ -92,6 +92,7 @@ import { artifactThumbnail } from './services/thumbnails.mjs'
 import { renderPrototypePage } from './services/prototype-html.mjs'
 import { renderAnalysisHtml } from './services/analysis-html.mjs'
 import { renderFilePreview } from './services/preview-render.mjs'
+import { injectAnnotation } from './services/page-annotation.mjs'
 import { listOutputs, listProjectOutputs, syncRequirementOutputs, readOutput, saveOutput, getOutput } from './services/outputs.mjs'
 // Importing the module registers the remaining closed-list handlers.
 import './services/actions.mjs'
@@ -190,35 +191,61 @@ function previewNotFound(message) {
   return fail(404, message, { code: 'PREVIEW_NOT_FOUND' })
 }
 
-/** Render one artifact kind for `/previews/artifact/:kind/:id`. */
+/**
+ * Canonical annotation pageId for an artifact: the workspace relPath when the
+ * file is materialized (matches the `.annotated.html` sibling), falling back to
+ * `kind:id` for artifacts without a synced output row.
+ */
+function artifactAnnoPageId(kind, id, pageIndex) {
+  const refId = kind === 'spec' ? `${id}:html`
+    : kind === 'prototype' ? `${id}:${pageIndex == null ? 0 : pageIndex}`
+      : String(id)
+  const row = get('SELECT rel_path FROM output_files WHERE kind = ? AND ref_id = ? LIMIT 1', kind, refId)
+  return row && row.rel_path ? row.rel_path : `${kind}:${id}`
+}
+
+/**
+ * Render one artifact kind for `/previews/artifact/:kind/:id`. `?annotated=1`
+ * adds the annotation layer; annotated pages need inline scripts, so they are
+ * served with the prototype CSP regardless of the underlying kind.
+ */
 function artifactPreviewPage(kind, id, query) {
+  const annotate = String((query && query.annotated) || '') === '1'
   if (kind === 'spec') {
     const row = get('SELECT * FROM specs WHERE id = ?', id)
     if (!row || !row.html) throw Object.assign(new Error('说明书不存在或正文为空'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
-    return { mime: 'text/html; charset=utf-8', body: row.html }
+    if (!annotate) return { mime: 'text/html; charset=utf-8', body: row.html }
+    return { mime: 'text/html; charset=utf-8', body: injectAnnotation(row.html, { pageId: artifactAnnoPageId(kind, id) }).html, csp: 'prototype' }
   }
   if (kind === 'iteration-spec') {
     const row = get('SELECT * FROM iteration_specs WHERE id = ?', id)
     if (!row || !row.html) throw Object.assign(new Error('迭代说明书不存在或正文为空'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
-    return { mime: 'text/html; charset=utf-8', body: row.html }
+    if (!annotate) return { mime: 'text/html; charset=utf-8', body: row.html }
+    return { mime: 'text/html; charset=utf-8', body: injectAnnotation(row.html, { pageId: artifactAnnoPageId(kind, id) }).html, csp: 'prototype' }
   }
   if (kind === 'flowchart') {
     const row = get('SELECT * FROM flowcharts WHERE id = ?', id)
     if (!row || !row.html) throw Object.assign(new Error('流程图不存在或未渲染'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
-    return { mime: 'text/html; charset=utf-8', body: row.html }
+    if (!annotate) return { mime: 'text/html; charset=utf-8', body: row.html }
+    return { mime: 'text/html; charset=utf-8', body: injectAnnotation(row.html, { pageId: artifactAnnoPageId(kind, id) }).html, csp: 'prototype' }
   }
   if (kind === 'prototype') {
     const row = get('SELECT * FROM prototypes WHERE id = ?', id)
     if (!row) throw Object.assign(new Error('原型不存在'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
     const pages = parseJsonSafe(row.pages_json, []) || []
+    const pageIndex = Number((query && query.page) || 0)
     const rendered = renderPrototypePage({
       pages,
       designSpec: parseJsonSafe(row.design_spec_json, null),
-    }, Number((query && query.page) || 0))
+    }, pageIndex)
     if (!rendered || rendered.status !== 200 || !rendered.body) {
       throw Object.assign(new Error('原型页面不存在或渲染失败'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
     }
-    return { mime: 'text/html; charset=utf-8', body: rendered.body, csp: 'prototype' }
+    return {
+      mime: 'text/html; charset=utf-8',
+      body: annotate ? injectAnnotation(rendered.body, { pageId: artifactAnnoPageId(kind, id, pageIndex) }).html : rendered.body,
+      csp: 'prototype',
+    }
   }
   if (kind === 'analysis') {
     const row = get(
@@ -632,12 +659,17 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             return previewNotFound('产物文件在磁盘上已缺失')
           }
           const ext = path.extname(row.rel_path || row.abs_path || '').toLowerCase()
-          return previewResponse(renderFilePreview({
+          const rendered = renderFilePreview({
             name: path.basename(row.rel_path || row.abs_path || ''),
             ext,
             buffer,
             title: row.label || '',
-          }), query)
+          })
+          if (/^text\/html/i.test(rendered.mime) && String(query.annotated) === '1') {
+            rendered.body = injectAnnotation(String(rendered.body), { pageId: row.rel_path || `output:${parts[2]}` }).html
+            rendered.csp = 'prototype'
+          }
+          return previewResponse(rendered, query)
         }
         if (parts[1] === 'doc' && parts.length === 2) {
           const projectId = String(query.projectId || '')

@@ -153,6 +153,54 @@ function fileOf(kind) {
   return outputs.listOutputs(requirement.id).find((item) => item.kind === kind)
 }
 
+test('annotatable html artifacts get an .annotated.html sibling with the relPath pageId, others do not', () => {
+  const workspace = outputs.projectWorkspace(project.id)
+  const sibling = (relPath) => path.join(workspace, relPath.replace(/\.html?$/i, '.annotated.html'))
+  const files = outputs.listOutputs(requirement.id)
+
+  const spec = files.find((item) => item.kind === 'spec')
+  assert.ok(fs.existsSync(sibling(spec.relPath)), 'spec annotated copy missing')
+  assert.match(fs.readFileSync(sibling(spec.relPath), 'utf8'), /__ANNOT_RUNTIME__/)
+  assert.match(fs.readFileSync(sibling(spec.relPath), 'utf8'), new RegExp(spec.relPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+
+  const flow = files.find((item) => item.kind === 'flowchart')
+  assert.ok(fs.existsSync(sibling(flow.relPath)), 'flowchart annotated copy missing')
+
+  const page = files.find((item) => item.kind === 'prototype')
+  assert.ok(fs.existsSync(sibling(page.relPath)), 'prototype page annotated copy missing')
+
+  const analysis = files.find((item) => item.kind === 'analysis')
+  assert.match(analysis.relPath, /\.md$/)
+  const md = files.find((item) => item.kind === 'spec-md')
+  assert.match(md.relPath, /\.md$/)
+
+  const annotatedCount = files.filter((item) => /\.html?$/i.test(item.relPath) && fs.existsSync(sibling(item.relPath))).length
+  assert.equal(annotatedCount, 4, 'every html artifact (spec, flowchart, 2 prototype pages) must have exactly one annotated copy')
+})
+
+test('regenerating a synced artifact repairs a missing annotated copy without new rows', () => {
+  const files = outputs.listOutputs(requirement.id)
+  const spec = files.find((item) => item.kind === 'spec')
+  const sibling = spec.absPath.replace(/\.html?$/i, '.annotated.html')
+  fs.rmSync(sibling, { force: true })
+  outputs.syncRequirementOutputs(requirement.id)
+  assert.ok(fs.existsSync(sibling), 'annotated copy was not repaired on resync')
+  const after = outputs.listOutputs(requirement.id)
+  assert.equal(after.length, files.length)
+})
+
+test('the annotated preview route injects the layer and switches to the prototype CSP', async () => {
+  const file = fileOf('spec')
+  const plain = await api.handleApi({ method: 'GET', pathname: 'previews/output/' + file.id, query: {}, body: null, role: 'pm' })
+  assert.equal(plain.status, 200)
+  assert.ok(!/__ANNOT_RUNTIME__/.test(plain.body))
+  const annotated = await api.handleApi({ method: 'GET', pathname: 'previews/output/' + file.id, query: { annotated: '1' }, body: null, role: 'pm' })
+  assert.equal(annotated.status, 200)
+  assert.match(annotated.body, /__ANNOT_RUNTIME__/)
+  assert.match(annotated.headers['content-security-policy'], /script-src 'unsafe-inline'/)
+  assert.match(annotated.body, new RegExp(file.relPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+})
+
 test('the markdown artifact can be read back verbatim', async () => {
   const file = fileOf('analysis')
   const read = await api.handleApi({ method: 'GET', pathname: 'outputs/' + file.id, query: {}, body: null, role: 'pm' })

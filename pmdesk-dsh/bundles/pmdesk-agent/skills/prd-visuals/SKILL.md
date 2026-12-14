@@ -93,6 +93,12 @@ description: "需求图表生成：从分析版本推导图表清单，生成业
 4. 提交前确认本会话已加载 `prd-visuals` 或 `archify`；未加载会被门禁拒绝并提示先加载。
 5. 没有 `basis` 或依据为空会被拒绝，不得省略。
 
+## 标注副本（评审入口）
+
+- 内核把流程图查看页写入 `05-visuals/rendered/` 时，自动生成同目录 `<文件名>.annotated.html` 可标注副本（内嵌标注运行时与标注数据块，原件不变）。
+- 评审者打开标注副本即可点选图元写修改意见；模型用 `pmdesk_read_doc` 读取副本内 `__ANNOTATIONS__` 块，按 page-annotator 契约把条目归类到改图提案（`generate_flowchart`）或改分析提案（`update_analysis`）。
+- 模型不自行注入、不改写已渲染的 HTML。
+
 ## DSH 运行适配
 
 - 不执行技能包内的渲染脚本、不读写 `interaction-log.json`；提交的 HTML 由内核清洗，缺省渲染由内核 `flowchart-html.mjs` 完成。

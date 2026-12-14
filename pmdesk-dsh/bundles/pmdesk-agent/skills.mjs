@@ -5,17 +5,16 @@
  * artifact template and the validation rules stay in the kernel: a skill is
  * advice for the model, never a script we execute.
  *
- * Pack 1.4.0 adds `pmdesk-baseline` (application-level product baseline) and a
- * full `prd-design-spec` body. The kernel seeds both as built-in library skills
- * on boot, so existing projects see them in 设置 → 技能管理 and can bind them to
- * the analysis stage; no data migration is required, and unconfirmed drafts stay
- * out of requirement references.
+ * Pack 1.5.0 adds `page-annotator` (review-ready `<name>.annotated.html`
+ * copies of every kernel-generated HTML artifact; the kernel performs the
+ * injection deterministically) and a reworked `prd-design-spec` (user-supplied
+ * specs win, per-end/per-system-type coverage, confirm-first paths).
  */
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const SKILL_PACK = { name: 'qoder-prd-skill-pack', version: '1.4.0' }
+export const SKILL_PACK = { name: 'qoder-prd-skill-pack', version: '1.5.0' }
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
@@ -34,7 +33,7 @@ export const SKILLS = [
     name: 'prd-assemble',
     label: '说明书组装',
     stages: ['spec'],
-    description: '把分析版本、流程图、原型与设计规范组装为七章说明书，生成 Markdown、自包含 HTML 与 DOCX，生成后须质检通过才能发布。',
+    description: '把分析版本、流程图、原型与设计规范组装为七章说明书，生成 Markdown、自包含 HTML 与 DOCX，生成后须质检通过才能发布；说明书 HTML 带可标注副本供评审。',
     whenToUse: '需要生成或重新生成需求分析说明书时。',
     content: `${base}\n${readSkill('prd-assemble')}`,
   },
@@ -98,7 +97,7 @@ export const SKILLS = [
     name: 'prd-design-spec',
     label: '设计规范',
     stages: ['analysis', 'prototype'],
-    description: '把设计决策固化为可复用的界面规范（布局、组件、交互、无障碍），整理为项目级设计规范记忆文档，确认后才生效。',
+    description: '把设计决策固化为可复用的界面规范（布局、组件、交互、无障碍），按沿用/补充/新建/中性基线路径经提案确认，登记适用端与系统类型并分端分类型补齐，整理为项目级设计规范记忆文档，确认后才生效。',
     whenToUse: '分析或原型阶段需要沉淀设计决策，或设计规范记忆缺失、过期时。',
     content: `${base}\n${readSkill('prd-design-spec')}`,
   },
@@ -114,7 +113,7 @@ export const SKILLS = [
     name: 'prd-visuals',
     label: '图表生成',
     stages: ['analysis', 'prototype'],
-    description: '从分析版本推导图表清单，生成业务流程图与关系图；流程图经 generate_flowchart 提交，由内核渲染为自包含 HTML。',
+    description: '从分析版本推导图表清单，生成业务流程图与关系图；流程图经 generate_flowchart 提交，由内核渲染为自包含 HTML，每个查看页自动带可标注副本。',
     whenToUse: '分析稿需要配图，或用户要求补流程图时。',
     content: `${base}\n${readSkill('prd-visuals')}`,
   },
@@ -122,7 +121,7 @@ export const SKILLS = [
     name: 'prd-prototype',
     label: '界面原型',
     stages: ['prototype'],
-    description: '按分析结果把每个功能落到具体页面，生成可预览、可交互的系统界面原型，标注所属应用与模块，覆盖默认、空、错误、成功等状态。',
+    description: '按分析结果把每个功能落到具体页面，生成可预览、可交互的系统界面原型，标注所属应用与模块，覆盖默认、空、错误、成功等状态；每页自动带可标注副本供评审。',
     whenToUse: '功能清单已稳定，需要出可交互预览的原型或按意见改稿时。',
     content: `${base}\n${readSkill('prd-prototype')}`,
   },
@@ -138,7 +137,7 @@ export const SKILLS = [
     name: 'prd-quality',
     label: '全链路质检',
     stages: ['review'],
-    description: '对澄清、分析、图表、原型与说明书做一致性检查，覆盖章节契约、应用覆盖、追踪闭环与术语一致；说明书发布前必须提交质检报告。',
+    description: '对澄清、分析、图表、原型与说明书做一致性检查，覆盖章节契约、应用覆盖、追踪闭环、术语一致与标注副本完整性；说明书发布前必须提交质检报告。',
     whenToUse: '提交评审前、说明书发布前，或用户问「能不能过评审」时。',
     content: `${base}\n${readSkill('prd-quality')}`,
   },
@@ -149,5 +148,13 @@ export const SKILLS = [
     description: '把已登记源文档编成结构化 Wiki 页面（12 类页面类型），草稿经提案发布；问答只引用已发布页面，源文档过期时增量重编。',
     whenToUse: '需要编译 Wiki 页面、补引用、处理问答缺口或维护编译任务时。',
     content: `${base}\n${readSkill('pmdesk-wiki')}`,
+  },
+  {
+    name: 'page-annotator',
+    label: '页面标注器',
+    stages: ['prototype', 'review', 'spec'],
+    description: '内核生成的说明书、原型页、流程图与迭代说明书都带同目录 .annotated.html 可标注副本；按契约读取评审者标注并归入改稿提案。',
+    whenToUse: '评审者用标注副本写修改意见后，需要把标注意见归类为改分析/改原型/改说明书提案时。',
+    content: `${base}\n${readSkill('page-annotator')}`,
   },
 ]

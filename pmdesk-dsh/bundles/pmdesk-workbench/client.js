@@ -277,11 +277,12 @@ window.__ModuleLoader__.load({
     }
 
     function previewPathOf(kind, payload) {
-      if (kind === 'output') return '/previews/output/' + encodeURIComponent(payload.id)
       const page = kind === 'prototype' && payload.page !== undefined && payload.page !== null
         ? '?page=' + Number(payload.page)
         : ''
-      return '/previews/artifact/' + kind + '/' + encodeURIComponent(payload.id) + page
+      const annotated = payload.annotated ? (page ? '&' : '?') + 'annotated=1' : ''
+      if (kind === 'output') return '/previews/output/' + encodeURIComponent(payload.id) + annotated
+      return '/previews/artifact/' + kind + '/' + encodeURIComponent(payload.id) + page + annotated
     }
 
     const analysisSubLabel = () => ({ fontSize: 11, color: C.sub, fontWeight: 600, margin: '8px 0 2px' })
@@ -2990,6 +2991,7 @@ window.__ModuleLoader__.load({
                   h(Chip, { key: 'q', tone: qTone }, qText),
                   q && q.suggestions ? h('span', { key: 'sug', style: { fontSize: 11, color: C.sub } }, '建议 ' + q.suggestions + ' 项') : null,
                   h(Btn, { key: 'v', busy: previewBusy, onClick: openSpec }, '预览'),
+                  h(Btn, { key: 'va', onClick: () => openPreview(previewPathOf('spec', { id: latestSpec.id, annotated: true })), title: '打开可标注页面，在页面上点选元素写修改意见' }, '标注版'),
                   h(Btn, {
                     key: 'qc', busy: busy === 'spec-quality',
                     onClick: () => act('spec-quality', () => api('/requirements/' + detail.requirement.id + '/actions', {
@@ -3028,6 +3030,9 @@ window.__ModuleLoader__.load({
                     warnings.slice(0, 3).map((item, index) => h('div', { key: 'w' + index, style: { fontSize: 11, color: C.sub } },
                       '【建议】' + item.location + ' · ' + item.issue)))
                   : null,
+                (q && Array.isArray(q.checks) ? q.checks : []).filter((item) => item.id === 'ANN-01' || item.id === 'ANN-02').map((item) =>
+                  h('div', { key: 'ann-' + item.id, style: { fontSize: 11, color: item.ok ? C.sub : C.warn } },
+                    '【标注】' + (item.detail || (item.ok ? '标注副本正常' : '标注副本异常'))))
               ])
             })()
           : null,
@@ -5745,6 +5750,11 @@ window.__ModuleLoader__.load({
                 key: 'f', tone: 'primary',
                 onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id })),
               }, '预览'),
+              h(Btn, {
+                key: 'fa',
+                onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id, annotated: true })),
+                title: '打开可标注页面，在页面上点选元素写修改意见',
+              }, '标注版'),
               h('a', {
                 key: 'w',
                 href: absoluteHostUrl(API + '/iterations/' + detailId + '/specs/' + spec.id + '/export?format=docx'),
@@ -5816,14 +5826,20 @@ window.__ModuleLoader__.load({
       const preview = detail.preview || {}
       const item = detail.item || {}
       const artifactKind = { analysis: 'analysis', spec: 'spec', 'iteration-spec': 'iteration-spec', flowchart: 'flowchart', prototype: 'prototype' }[item.kind]
-      const htmlBlock = (path, title) => h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+      const htmlBlock = (path, title, annotated) => h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
         h('div', { key: 'm', style: { fontSize: 12, color: C.sub } }, title + '：预览在新标签页打开，导出请使用下方按钮。'),
         h('div', { key: 'o', style: rowCss }, [
           h(Btn, { key: 'f', tone: 'primary', onClick: () => openPreview(path) }, '预览'),
+          annotated ? h(Btn, {
+            key: 'fa',
+            onClick: () => openPreview(previewPathOf(artifactKind, { id: item.id, annotated: true })),
+            title: '打开可标注页面，在页面上点选元素写修改意见',
+          }, '标注版') : null,
         ]),
       ])
       if (artifactKind) {
-        return htmlBlock(previewPathOf(artifactKind, { id: item.id }), item.title || '预览')
+        const annotatable = artifactKind !== 'analysis'
+        return htmlBlock(previewPathOf(artifactKind, { id: item.id }), item.title || '预览', annotatable)
       }
       if (preview.type === 'markdown' && preview.htmlUrl) {
         return htmlBlock(preview.htmlUrl, detail.item?.title || '预览')
@@ -8351,6 +8367,7 @@ window.__ModuleLoader__.load({
           preview || generate || (props.actions || []).length
             ? h('div', { key: 'a', style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 'auto' } }, [
                 preview ? h(Btn, { key: 'p', small: true, tone: 'primary', busy: busy === 'preview', onClick: preview.onClick }, preview.label || '预览') : null,
+                preview && preview.annotated ? h(Btn, { key: 'pa', small: true, onClick: preview.annotated.onClick, title: preview.annotated.title || '打开可标注页面，在页面上点选元素写修改意见' }, preview.annotated.label || '标注版') : null,
                 ...(props.actions || []).map((action, index) => h(Btn, {
                   key: 'x' + index, small: true, busy: action.busy, disabled: action.disabled,
                   title: action.title || '', onClick: action.onClick,
@@ -8641,6 +8658,7 @@ window.__ModuleLoader__.load({
                   preview: flow ? {
                     label: '预览',
                     onClick: () => openPreview(previewPathOf('flowchart', { id: flow.id })),
+                    annotated: { label: '标注版', onClick: () => openPreview(previewPathOf('flowchart', { id: flow.id, annotated: true })) },
                   } : null,
                   actions: [],
                   generate: canEdit ? { label: '去会话生成', onClick: generateFlowchart, disabled: flowDisabled, hint: flowHint } : null,
@@ -8655,6 +8673,7 @@ window.__ModuleLoader__.load({
                   preview: prototype && pages.length ? {
                     label: '预览',
                     onClick: () => openPreview(previewPathOf('prototype', { id: prototype.id, page: 0 })),
+                    annotated: { label: '标注版', onClick: () => openPreview(previewPathOf('prototype', { id: prototype.id, page: 0, annotated: true })) },
                   } : null,
                   actions: [],
                   generate: canEdit && onManage
@@ -8675,6 +8694,7 @@ window.__ModuleLoader__.load({
                   preview: spec ? {
                     label: '预览',
                     onClick: () => openPreview(previewPathOf('spec', { id: spec.id })),
+                    annotated: { label: '标注版', onClick: () => openPreview(previewPathOf('spec', { id: spec.id, annotated: true })) },
                   } : null,
                   actions: [],
                   generate: canEdit ? { label: '去会话生成', onClick: generateSpec, disabled: specDisabled, hint: specHint } : null,
@@ -8689,6 +8709,7 @@ window.__ModuleLoader__.load({
                   preview: iterationSpec ? {
                     label: '预览',
                     onClick: () => openPreview(previewPathOf('iteration-spec', { id: iterationSpec.id })),
+                    annotated: { label: '标注版', onClick: () => openPreview(previewPathOf('iteration-spec', { id: iterationSpec.id, annotated: true })) },
                   } : null,
                   actions: [],
                   generate: canEdit ? {

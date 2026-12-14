@@ -2,7 +2,7 @@
 name: pmdesk-wiki
 description: 把已登记源文档编成结构化 Wiki 页面（12 类页面类型），草稿经提案发布；问答只引用已发布页面，源文档过期时增量重编。
 whenToUse: 需要编译 Wiki 页面、补引用、处理问答缺口或维护编译任务时。
-pack: qoder-prd-skill-pack@1.4.0
+pack: qoder-prd-skill-pack@1.5.0
 ---
 
 # Wiki 编译

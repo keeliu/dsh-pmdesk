@@ -289,16 +289,16 @@ test('scope changes mark published iteration specs stale', async () => {
   assert.match(row.stale_reason, /重新生成/)
 })
 
-test('importSkillPack imports the 13 seed skills and records history', () => {
+test('importSkillPack imports the 14 seed skills and records history', () => {
   const zipPath = skills.seedZipPath()
   assert.ok(fs.existsSync(zipPath), `seed zip not found: ${zipPath}`)
   const result = skills.importSkillPack(fs.readFileSync(zipPath), { fileName: 'seed.zip', actor })
-  assert.equal(result.skills.length, 13)
+  assert.equal(result.skills.length, 14)
   const slugs = skills.listSkills().map((item) => item.slug)
-  for (const slug of ['prd-pipeline', 'prd-analysis', 'prd-prototype', 'prd-quality', 'prd-assemble']) {
+  for (const slug of ['prd-pipeline', 'prd-analysis', 'prd-prototype', 'prd-quality', 'prd-assemble', 'page-annotator']) {
     assert.ok(slugs.includes(slug), `missing skill ${slug}`)
   }
-  assert.equal(skills.skillImportHistory()[0].skillCount, 13)
+  assert.equal(skills.skillImportHistory()[0].skillCount, 14)
 })
 
 test('saveProjectSkills binds stages and materializes whole skill directories', () => {
@@ -397,12 +397,39 @@ test('ensureSeedSkills upgrades stale rows and refreshes bound projects', () => 
   assert.ok(fs.readFileSync(file, 'utf8').length > 100)
 })
 
+test('a 1.4.0 library upgrades to 1.5.0 and binds page-annotator to bound projects', () => {
+  const project = projectFixture('种子升级补绑')
+  skills.saveProjectSkills(project.id, [{ slug: 'prd-analysis', stages: ['analysis'] }], actor)
+  const info = skills.seedPackInfo()
+  try {
+    run("UPDATE skills SET version = '1.4.0' WHERE slug IN ('prd-assemble','prd-design-spec','prd-visuals','prd-prototype','prd-quality','prd-pipeline') AND is_builtin = 0")
+    run("DELETE FROM skills WHERE slug = 'page-annotator' AND is_builtin = 0")
+    const result = withSeed(() => skills.ensureSeedSkills())
+    assert.equal(result.imported, true)
+    assert.ok(result.upgradedSlugs.includes('page-annotator'), JSON.stringify(result.upgradedSlugs))
+    assert.ok(result.upgradedSlugs.includes('prd-assemble'), JSON.stringify(result.upgradedSlugs))
+    assert.ok(result.bound >= 1, JSON.stringify(result.bound))
+
+    const ann = get("SELECT id, version FROM skills WHERE slug = 'page-annotator' AND is_builtin = 0")
+    assert.ok(ann, 'page-annotator was not installed')
+    assert.equal(ann.version, info.version)
+    const binding = get('SELECT * FROM project_skills WHERE project_id = ? AND skill_id = ?', project.id, ann.id)
+    assert.ok(binding, 'page-annotator was not bound to the existing project')
+    assert.ok(JSON.parse(binding.stages_json).includes('review'))
+
+    const upgraded = get("SELECT version FROM skills WHERE slug = 'prd-assemble' AND is_builtin = 0")
+    assert.equal(upgraded.version, info.version)
+  } finally {
+    run("UPDATE skills SET version = ? WHERE slug IN ('prd-assemble','prd-design-spec','prd-visuals','prd-prototype','prd-quality','prd-pipeline') AND is_builtin = 0", info.version)
+  }
+})
+
 test('ensureSeedSkills is idempotent once the library matches the seed', () => {
   const historyBefore = skills.skillImportHistory().length
   const result = withSeed(() => skills.ensureSeedSkills())
   assert.equal(result.imported, false)
   assert.equal(result.stale, false)
-  assert.equal(result.count, 13)
+  assert.equal(result.count, 14)
   assert.equal(skills.skillImportHistory().length, historyBefore)
 })
 
@@ -430,7 +457,7 @@ test('manual import plus materializeBoundProjects refreshes project files', () =
   fs.writeFileSync(file, 'stale copy')
   const result = skills.importSkillPack(fs.readFileSync(skills.seedZipPath()), { fileName: 'seed.zip', actor })
   assert.equal(result.mode, 'install')
-  assert.equal(result.skills.length, 13)
+  assert.equal(result.skills.length, 14)
   const materialize = skills.materializeBoundProjects()
   assert.ok(materialize.projects.includes(project.id))
   assert.equal(materialize.failed.length, 0)

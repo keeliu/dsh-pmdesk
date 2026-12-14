@@ -230,6 +230,7 @@ export function specQualitySummary(specId) {
     suggestions: report.findings.length - blockers,
     checkedAt: report.createdAt,
     findings: report.findings.slice(0, 8),
+    checks: report.checks,
   }
 }
 

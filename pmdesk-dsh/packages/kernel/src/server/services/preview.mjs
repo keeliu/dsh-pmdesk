@@ -14,6 +14,7 @@ import { projectWorkspace } from './outputs.mjs'
 import { sessionIdOf } from '../repo.mjs'
 import { renderPrototypePage } from './prototype-html.mjs'
 import { exportIterationSpec } from './spec-export.mjs'
+import { writeAnnotatedCopy } from './page-annotation.mjs'
 
 const MIME_BY_EXT = {
   '.html': 'text/html; charset=utf-8',
@@ -141,12 +142,27 @@ export async function materializePreview(requirement, body = {}) {
   }
   if (!body.id) throw fail(400, '预览需要 id', 'PREVIEW_ID_REQUIRED')
   const written = await handler(requirement, body)
+  if (!body.annotated || !/^text\/html/i.test(written.mime || '')) {
+    return {
+      sessionId: sessionIdOf(requirement.id),
+      relPath: written.relPath,
+      absPath: written.absPath,
+      mime: written.mime,
+      title: written.title,
+    }
+  }
+  const content = fs.readFileSync(written.absPath, 'utf8')
+  const root = projectWorkspace(requirement.project_id)
+  const annAbs = path.join(root, written.relPath.replace(/\.html?$/i, '.annotated.html').split('/').join(path.sep))
+  const result = writeAnnotatedCopy(annAbs, content, path.basename(written.relPath).replace(/\.html?$/i, ''))
   return {
     sessionId: sessionIdOf(requirement.id),
-    relPath: written.relPath,
-    absPath: written.absPath,
+    relPath: path.relative(root, result.absPath).split(path.sep).join('/'),
+    absPath: result.absPath,
     mime: written.mime,
     title: written.title,
+    annotated: true,
+    warnings: result.warnings,
   }
 }
 

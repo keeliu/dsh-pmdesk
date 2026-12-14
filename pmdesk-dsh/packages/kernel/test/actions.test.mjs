@@ -312,6 +312,32 @@ test('generate_spec writes a quality report and publish_spec is gated by it', ()
   assert.equal(published.result.version, 2)
 })
 
+test('run_spec_quality checks the annotated copy on disk and only warns when it is missing', () => {
+  const req = readyRequirement('需求分析中')
+  store.run(
+    'INSERT INTO requirement_versions (id, requirement_id, version, analysis_json, note, created_by, created_at) VALUES (?,?,?,?,?,?,?)',
+    'AV-ANN', req.id, 1, JSON.stringify(specAnalysis), '', pm.id, store.now(),
+  )
+  apply(propose(req.id, 'generate_prototype', { pages: [{ name: '列表页', module: '客户管理', functions: ['导入客户资料', '导出错误清单'] }] }))
+  apply(propose(req.id, 'confirm_prototype', {}))
+  apply(propose(req.id, 'generate_spec', {}))
+
+  const withCopy = apply(propose(req.id, 'run_spec_quality', {}))
+  assert.equal(withCopy.result.quality.conclusion, 'pass')
+  const reportOk = repo.latestSpecQuality(withCopy.result.specId)
+  const annOk = reportOk.checks.find((item) => item.id === 'ANN-02')
+  assert.ok(annOk && annOk.ok, JSON.stringify(annOk))
+
+  const specOut = store.get('SELECT abs_path, rel_path FROM output_files WHERE kind = ? AND requirement_id = ? AND ref_id = ?', 'spec', req.id, withCopy.result.specId + ':html')
+  fs.rmSync(specOut.abs_path.replace(/\.html?$/i, '.annotated.html'), { force: true })
+  const missing = apply(propose(req.id, 'run_spec_quality', {}))
+  assert.equal(missing.result.quality.conclusion, 'pass', 'a missing annotated copy only warns, it must not block')
+  const reportMissing = repo.latestSpecQuality(missing.result.specId)
+  const annMissing = reportMissing.checks.find((item) => item.id === 'ANN-02')
+  assert.ok(annMissing && !annMissing.ok, JSON.stringify(annMissing))
+  assert.ok(reportMissing.findings.some((item) => item.id === 'ANN-02' && item.level === 'suggestion' && item.action === 'regenerate_spec'))
+})
+
 test('an annotation can become a suggestion and closing it needs a published spec', () => {
   const reviewer = seedUser({ id: 'U-RV', name: '评审甲', role: 'reviewer' })
   const req = seedRequirement(project, { status: '需求评审中' })

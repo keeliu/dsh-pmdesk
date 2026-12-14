@@ -33,7 +33,7 @@ const SEED_ZIP = (() => {
     }
     return 0
   })
-  return candidates.length ? path.join(SEED_DIR, candidates[candidates.length - 1]) : path.join(SEED_DIR, 'qoder-prd-skill-pack-v1.4.0.zip')
+  return candidates.length ? path.join(SEED_DIR, candidates[candidates.length - 1]) : path.join(SEED_DIR, 'qoder-prd-skill-pack-v1.5.0.zip')
 })()
 
 let passed = 0
@@ -264,6 +264,23 @@ if (!donor) {
     'the unified preview route serves the spec html',
     unified.status === 200 && /text\/html/.test(unified.headers.get('content-type') || ''),
     `status=${unified.status} type=${text(unified.headers.get('content-type'))}`,
+  )
+
+  const annotatedPreview = await callRaw('GET', `/previews/artifact/spec/${spec.id}?annotated=1`)
+  record(
+    'the annotated preview injects the annotation layer with the script CSP',
+    annotatedPreview.status === 200 && /__ANNOT_RUNTIME__/.test(await annotatedPreview.text()) &&
+      /script-src 'unsafe-inline'/.test(annotatedPreview.headers.get('content-security-policy') || ''),
+    `status=${annotatedPreview.status} csp=${text(annotatedPreview.headers.get('content-security-policy'))}`,
+  )
+
+  const outputsList = await call('GET', `/requirements/${donorId}/outputs`)
+  const specOutput = (outputsList.body?.outputs || []).find((item) => item.kind === 'spec')
+  const annotatedCopy = specOutput ? specOutput.absPath.replace(/\.html?$/i, '.annotated.html') : ''
+  record(
+    'the spec artifact lands with a review-ready .annotated.html copy carrying the runtime',
+    Boolean(specOutput) && fs.existsSync(annotatedCopy) && /__ANNOT_RUNTIME__/.test(fs.readFileSync(annotatedCopy, 'utf8')),
+    `relPath=${text(specOutput?.relPath)}`,
   )
 
   // --- generate -> quality -> publish -------------------------------------
@@ -560,10 +577,10 @@ if (!analysisItem) {
 
 if (fs.existsSync(SEED_ZIP)) {
   const importedPack = await call('POST', '/skills/import', { fileName: path.basename(SEED_ZIP), base64: fs.readFileSync(SEED_ZIP).toString('base64') })
-  record('the seed skill pack imports', importedPack.status === 201 && (importedPack.body?.skills || []).length === 13, `status=${importedPack.status} skills=${(importedPack.body?.skills || []).length}`)
+  record('the seed skill pack imports', importedPack.status === 201 && (importedPack.body?.skills || []).length === 14, `status=${importedPack.status} skills=${(importedPack.body?.skills || []).length}`)
 
   const library = await call('GET', '/skills')
-  record('the skill library lists the pack', (library.body?.skills || []).length >= 13, `skills=${(library.body?.skills || []).length}`)
+  record('the skill library lists the pack', (library.body?.skills || []).length >= 14, `skills=${(library.body?.skills || []).length}`)
 
   const projectSkills = await call('GET', `/projects/${newProjectId}/skills`)
   record('project skills expose five stages', projectSkills.status === 200 && (projectSkills.body?.stages || []).length === 5, `stages=${(projectSkills.body?.stages || []).length}`)

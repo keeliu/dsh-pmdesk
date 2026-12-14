@@ -44,8 +44,19 @@ test('a well-formed spec passes every deterministic check', () => {
   const result = evaluate()
   assert.equal(result.conclusion, 'pass')
   assert.equal(result.findings.length, 0)
-  assert.deepEqual(result.checks.map((item) => item.id), ['CH-01', 'APP-01', 'INT-01', 'PRO-01', 'TXT-01', 'NUM-01', 'TRC-01', 'ANL-01', 'PRT-01', 'DIA-01'])
+  assert.deepEqual(result.checks.map((item) => item.id), ['CH-01', 'APP-01', 'INT-01', 'PRO-01', 'TXT-01', 'NUM-01', 'TRC-01', 'ANL-01', 'PRT-01', 'DIA-01', 'ANN-01'])
   assert.ok(result.checks.every((item) => item.ok), JSON.stringify(result.checks))
+  assert.equal(result.checks.find((item) => item.id === 'ANN-01').detail, '标注契约：通过')
+})
+
+test('ANN-01 stays a suggestion: annotation warnings surface in the check detail without findings', () => {
+  const noBodyClose = specHtml().replace('</body>', '')
+  const result = evaluate({ specHtml: noBodyClose })
+  assert.equal(result.conclusion, 'pass')
+  assert.equal(result.findings.filter((item) => item.id === 'ANN-01').length, 0)
+  const ann = result.checks.find((item) => item.id === 'ANN-01')
+  assert.ok(ann.ok, JSON.stringify(ann))
+  assert.ok(/标注契约警告/.test(ann.detail), ann.detail)
 })
 
 const cases = [
