@@ -29,6 +29,7 @@ export const ACTION_NAMES = [
   'export_deliverable',
   'publish_baseline',
   'generate_memory_doc',
+  'propose_memory_facts',
   'publish_wiki_pages',
   'request_wiki_compile',
   'save_wiki_drafts',

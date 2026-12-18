@@ -21,6 +21,8 @@ export const MEMORY_KINDS = {
   profile: { label: '项目画像', dir: '项目画像', file: '项目画像.md', skill: MEMORY_SKILLS.profile[0] },
   baseline: { label: '产品基线', dir: '产品基线', file: '产品基线.md', skill: MEMORY_SKILLS.baseline[0] },
   'design-spec': { label: '设计规范', dir: '设计规范', file: '设计规范.md', skill: MEMORY_SKILLS['design-spec'][0] },
+  decision: { label: '决策记录', dir: '决策记录', file: '决策记录.md', skill: '' },
+  glossary: { label: '术语表', dir: '术语表', file: '术语表.md', skill: '' },
 }
 
 export const APPLICATION_MEMORY_KINDS = ['baseline', 'design-spec']
@@ -98,6 +100,12 @@ function latestBasisTime(projectId, kind, excludeRelPath, applicationId) {
   } else if (kind === 'profile') {
     push(get('SELECT updated_at FROM projects WHERE id = ?', projectId)?.updated_at)
     for (const app of all('SELECT updated_at FROM applications WHERE project_id = ?', projectId)) push(app.updated_at)
+  } else if (kind === 'decision' || kind === 'glossary') {
+    // Fact-derived docs go stale only when their confirmed facts move.
+    push(get(
+      "SELECT MAX(updated_at) AS t FROM memory_facts WHERE project_id = ? AND scope = 'project' AND kind = ? AND status = 'confirmed'",
+      projectId, kind,
+    )?.t)
   } else {
     push(get(
       `SELECT MAX(rv.created_at) AS t FROM requirement_versions rv
@@ -357,13 +365,13 @@ export function memorySnapshot(projectId, { withContent = true, applicationId } 
   }
 }
 
-function writeProfile(root, name, body) {
-  const dir = path.join(root, MEMORY_KINDS.profile.dir)
-  fs.mkdirSync(dir, { recursive: true })
-  const target = path.join(dir, name)
+function writeFileTo(root, dir, name, body) {
+  const targetDir = path.join(root, dir)
+  fs.mkdirSync(targetDir, { recursive: true })
+  const target = path.join(targetDir, name)
   let backup = null
   if (fs.existsSync(target)) {
-    const history = path.join(dir, '.history')
+    const history = path.join(targetDir, '.history')
     fs.mkdirSync(history, { recursive: true })
     backup = path.join(history, `${new Date().toISOString().replace(/[:.]/g, '-')}-${name}`)
     fs.copyFileSync(target, backup)
@@ -374,6 +382,10 @@ function writeProfile(root, name, body) {
     name,
     backup: backup ? path.relative(root, backup).split(path.sep).join('/') : null,
   }
+}
+
+function writeProfile(root, name, body) {
+  return writeFileTo(root, MEMORY_KINDS.profile.dir, name, body)
 }
 
 /**
@@ -416,6 +428,8 @@ export function writeMemoryDoc(projectId, payload = {}, actor) {
     }, actor).doc
     written = { relPath: published.relPath, name: published.name, backup: published.backup || null }
     name = published.name
+  } else if (kind === 'decision' || kind === 'glossary') {
+    written = writeFileTo(root, meta.dir, meta.file, body)
   } else {
     written = saveProjectDoc(projectId, {
       section: 'design',
@@ -568,7 +582,9 @@ export function materialsFor(projectId, kind, applicationId) {
 
 export function memoryRefreshPrompt(projectId, { applicationId } = {}) {
   const app = applicationOf(projectId, applicationId)
-  const docs = listMemory(projectId, { applicationId: app ? app.id : null })
+  // Fact-derived docs (decision/glossary) are re-rendered from confirmed
+  // facts, so the skill-driven refresh prompt never asks for them.
+  const docs = listMemory(projectId, { applicationId: app ? app.id : null }).filter((doc) => doc.skill)
   const stale = docs.filter((doc) => doc.status === 'stale' || doc.status === 'missing')
   const kinds = stale.length ? stale : docs
   const kindLines = kinds.map((doc) => {

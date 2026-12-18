@@ -18,7 +18,7 @@ test('health bootstraps the local operator and one demo project', async () => {
 test('meta exposes the fourteen stages and the closed action list', async () => {
   const res = await call('GET', '/meta')
   assert.equal(res.body.stages.length, 14)
-  assert.equal(res.body.actions.length, 28)
+  assert.equal(res.body.actions.length, 29)
   assert.ok(res.body.actions.includes('generate_flowchart'))
   assert.ok(res.body.actions.includes('save_wiki_drafts'))
   assert.ok(res.body.migratedActions.includes('update_clarification'))
@@ -67,9 +67,10 @@ test('an unknown action is refused instead of being written', async () => {
 test('every action in the closed list reports as migrated', async () => {
   const meta = await call('GET', '/meta')
   assert.deepEqual(meta.body.actions.slice().sort(), meta.body.migratedActions.slice().sort())
-  assert.equal(meta.body.migratedActions.length, 28)
+  assert.equal(meta.body.migratedActions.length, 29)
   assert.ok(meta.body.actions.includes('publish_baseline'))
   assert.ok(meta.body.actions.includes('generate_memory_doc'))
+  assert.ok(meta.body.actions.includes('propose_memory_facts'))
 })
 
 test('confirmation still enforces the role even on the local operator', async () => {

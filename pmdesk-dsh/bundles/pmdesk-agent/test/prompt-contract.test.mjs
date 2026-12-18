@@ -40,6 +40,13 @@ assert.ok(promptMatch, 'PROMPT_SECTION not found')
 const projectPromptMatch = src.match(/const PROJECT_PROMPT_SECTION = `([\s\S]*?)`\n\nconst KNOWLEDGE_PROMPT_HINT/)
 assert.ok(projectPromptMatch, 'PROJECT_PROMPT_SECTION not found')
 const prompt = `${promptMatch[1]}\n${projectPromptMatch[1]}`
+// The per-action payload contracts moved into the pmdesk_propose_action tool
+// description (ACTION_PAYLOAD_DOCS); the prompt points there instead of
+// carrying the schemas. Both corpora participate in the contract checks.
+const payloadDocsMatch = src.match(/const ACTION_PAYLOAD_DOCS = \[([\s\S]*?)\n\]/)
+assert.ok(payloadDocsMatch, 'ACTION_PAYLOAD_DOCS not found')
+const payloadDocs = payloadDocsMatch[1]
+const actionCorpus = `${prompt}\n${payloadDocs}`
 
 // Vocabulary that legitimately sits next to parens in the prompt without
 // being an action name: KB ops, registered skill names, envelope fields,
@@ -55,6 +62,7 @@ const NON_ACTIONS = new Set([
   'decided', 'implemented', 'pending', 'assumption',
   'decision', 'integration', 'baseline', 'glossary', 'iteration', 'profile', 'facts', 'discovery',
   'kernel', 'null', 'user', 'screenshot', 'html', 'markdown', 'word', 'pdf', 'ontology', 'action',
+  'code', 'manual', 'grilling',
 ])
 
 test('every pmdesk tool name in the prompt is a registered tool', () => {
@@ -85,19 +93,21 @@ test('every pmdesk_kb op in the prompt is in the runtime enum', () => {
   assert.deepEqual(drift, [], `prompt ops not in KB_OPS: ${drift.join(', ')}`)
 })
 
-test('every action name in the prompt is in the closed action list', () => {
+test('every action name referenced by prompt or payload docs is in the closed action list', () => {
   const candidates = new Set()
-  // bullet labels: "- update_clarification：{...}"
-  for (const m of prompt.matchAll(/^\s*-\s+([a-z_]{4,})：/gm)) candidates.add(m[1])
+  // payload doc entries: 'action_name：{...}'
+  for (const m of actionCorpus.matchAll(/\n\s*'([a-z_]{4,})：/g)) candidates.add(m[1])
+  // bullet labels: "- action_name：{...}"
+  for (const m of actionCorpus.matchAll(/^\s*-\s+([a-z_]{4,})：/gm)) candidates.add(m[1])
   // slash-separated parenthetical lists: （create_project / create_iteration / ...）
-  for (const group of prompt.matchAll(/（([^（）]*?\/[^（）]*?)）/g)) {
+  for (const group of actionCorpus.matchAll(/（([^（）]*?\/[^（）]*?)）/g)) {
     for (const token of group[1].split('/')) {
       const clean = token.trim().replace(/等$/, '')
       if (/^[a-z_]{4,}$/.test(clean) && !NON_ACTIONS.has(clean)) candidates.add(clean)
     }
   }
   // action names directly followed by a paren: publish_wiki_pages（{...}）
-  for (const m of prompt.matchAll(/([a-z_]{4,})（/g)) {
+  for (const m of actionCorpus.matchAll(/([a-z_]{4,})（/g)) {
     if (!NON_ACTIONS.has(m[1])) candidates.add(m[1])
   }
   assert.ok(candidates.size >= 5, `expected several action references, got ${[...candidates].join(',')}`)
@@ -136,4 +146,19 @@ test('the prompt no longer references the docs kind that did not exist (rule 19 
   assert.ok(rule19, 'rule 19 not found')
   assert.match(rule19, /pmdesk_query kind=docs 查设计规范记忆文档索引/)
   assert.match(rule19, /pmdesk_read_doc 按 relPath 深读对应正文/)
+})
+
+test('the rule 9 kind enum is exactly the runtime QUERY_KINDS list', () => {
+  const rule9 = prompt.match(/9\. pmdesk_query 可查（kind 枚举）：([^\n]+?)。/)?.[1] || ''
+  assert.ok(rule9, 'rule 9 kind enum not found')
+  const kinds = [...rule9.matchAll(/([a-z]+)/g)].map((m) => m[1])
+  assert.deepEqual([...kinds].sort(), [...QUERY_KINDS].sort(), 'rule 9 enum drifted from QUERY_KINDS')
+})
+
+test('every systemPrompt.section call registers with interpolate: false', () => {
+  const calls = src.match(/systemPrompt\.section\(\{[\s\S]*?\n\s*\}\)/g) || []
+  assert.ok(calls.length >= 1, 'expected at least one systemPrompt.section call')
+  for (const call of calls) {
+    assert.match(call, /interpolate:\s*false/, `section call missing interpolate: false:\n${call}`)
+  }
 })

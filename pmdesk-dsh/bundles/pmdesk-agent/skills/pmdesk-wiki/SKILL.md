@@ -62,4 +62,4 @@ pack: qoder-prd-skill-pack@1.5.0
 
 1. 页面引用源哈希与现状不一致时内核会标 stale：先向用户说明哪些源变了，再用 request_wiki_compile 发起增量重编译（只重编受影响页面），不要全量重做。
 2. 问答缺口（pmdesk_kb op=gaps）说明知识库覆盖不到的问题：先判断缺的是源材料还是页面，缺材料请用户上传，缺页面则补编并关联该缺口。
-3. 问答（pmdesk_kb op=ask）只引用已发布页面；回答带 citations 编号，用户追问时先查 askHistory 再继续。
+3. 问答（pmdesk_kb op=ask）只引用已发布页面；回答带 citations 编号，用户追问时先查 askHistory 再继续。综合回答时仅依据返回的 citations 逐句标注引用编号（如 [C1]）；covered 为 false 时如实回复未覆盖与缺口，不得编造结论。

@@ -150,6 +150,14 @@ export const SKILLS = [
     content: `${base}\n${readSkill('pmdesk-wiki')}`,
   },
   {
+    name: 'pmdesk-memory',
+    label: '记忆事实',
+    stages: [],
+    description: '把会话中确认的事实整理为结构化候选记忆（范围、类型、陈述、来源与引用原话），以 propose_memory_facts 提案写入待确认事实，由用户在记忆确认台逐条决策。',
+    whenToUse: '需要把对话结论、决策、偏好或约束登记为候选记忆事实，或整理会话事实时。',
+    content: `${base}\n${readSkill('pmdesk-memory')}`,
+  },
+  {
     name: 'page-annotator',
     label: '页面标注器',
     stages: ['prototype', 'review', 'spec'],

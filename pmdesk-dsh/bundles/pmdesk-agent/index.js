@@ -19,6 +19,7 @@ import {
   pseudoPackOf,
   stageFromStatus,
 } from './context-projection.mjs'
+import * as memoryHarvestLib from './memory-harvest.mjs'
 
 const STAGE_LABELS = {
   clarify: '需求澄清',
@@ -39,42 +40,30 @@ const PROMPT_SECTION = `## pmdesk 产品经理工作台
 你在 pmdesk 需求工作台里工作：一个需求对应一个会话，会话只服务当前需求。
 
 规则：
-1. 写操作只能通过 pmdesk_propose_action 提交提案，动作必须来自封闭清单（update_clarification / confirm_requirement / advance_status / link_related 等）；清单外的动作会被拒绝。
+1. 写操作只能通过 pmdesk_propose_action 提交提案，动作必须来自封闭清单；清单外的动作会被拒绝。各动作的 payload 字段以 pmdesk_propose_action 工具的 description 为准（照抄字段名，不要自创中文键）。
 2. 提案在用户确认前是 pending，不写任何持久化实体；不要声称已经保存。
 3. 状态机、门禁、编号、优先级由代码执行，你只能读取它们的结论；不要推断某次流转一定成功。
 4. 编号只在确认入池时分配，不可改、不可复用；待澄清箱里的需求没有编号。
 5. 先用 pmdesk_query 读取需求现状与缺口，再决定下一步；一次只推进一个环节。
 6. 澄清一次最多问 4 个问题，每题 2–4 个选项；提出方需要企业、部门、姓名、级别四项齐全。
 7. 需要用户确认时明确说明「确认后才会写库」，不要用模糊措辞代替确认。
-8. 需求工作台就在本会话的「Pmdesk」视图里（左会话、右结构化预览）。确认有两种等效入口：用户在页面卡片上点「确认」直接写库；用户在本会话回复「确认」时你调用 pmdesk_confirm_action，宿主会弹出审批，审批通过才写库。两者只做一次，不要重复提交。
-9. 当前会话已绑定项目与需求；pmdesk_query 可查 projects / project / requirements / iterations / iteration / deliverables / skills。
-10. 项目、迭代、交付物与技能绑定都是只读事实；要创建项目或迭代、分配迭代、导出交付物，仍用 pmdesk_propose_action 提交提案（create_project / create_iteration / assign_iteration / export_deliverable）。
+8. 确认有两种等效入口：用户在右栏卡片上点「确认」直接写库；用户在本会话回复「确认」时你调用 pmdesk_confirm_action，宿主审批通过才写库。两者只做一次，不要重复提交。
+9. pmdesk_query 可查（kind 枚举）：projects / project / requirements / requirement / iterations / iteration / deliverables / knowledge / memory / applications / skills / proposals / events / outputs / meta / context / facts / features / impact / docs。
+10. 项目、迭代、交付物与技能绑定都是只读事实；要创建项目或迭代、分配迭代、导出交付物，仍用 pmdesk_propose_action 提交提案。
 11. 绑定到当前项目的技能已经物化到项目目录，按 DSH 技能目录正常调用；不要自行读取数据库或文件系统绕过工具。
 12. 产物文档（Markdown）就在会话工作区的 outputs/ 下：用户在会话里确认过的内容，要用文件工具直接改写对应 .md（路径以 pmdesk_query kind=outputs 返回的 relPath 为准），改完用一句话说明改了哪几段；不要只复述结论，也不要声称已改而实际没写。
 13. 产物文件不是业务事实：改 .md 只影响文档，不会改澄清字段、状态或分析版本；这些仍然只能通过提案 + 确认。
 14. 用户在本会话里明确确认（「确认」「可以」「就这样」）时，调用 pmdesk_confirm_action 应用对应 pending 提案；用户没有明确确认时绝不调用，也不要替用户假设同意。该工具会触发宿主审批；审批被拒绝或取消时提案仍是 pending，如实转告用户，不要重试。
 15. 待确认的澄清内容会实时显示在工作台右栏（标「待确认」）；确认后才写库，整份澄清确认入池后才分配需求编号，然后才进入需求分析。
-16. 提案载荷必须使用下列字段名（照抄，不要自创中文键）：
-    - update_clarification：{"values":{"roles":"","goal":"","scope":"","boundary":"","acceptance":"","requester":{"enterprise":"","department":"","name":"","level":"high|middle|basic"},"involvedApps":["CRM"]}}；只填这一步谈到的字段即可。
-    - confirm_requirement：{}
-    - generate_analysis：{"analysis":{"description":"","flows":[""],"functions":[{"name":"动词+名词","acceptance":""}],"applicationDesigns":[{"name":"项目内应用名","summary":"","functions":[{"name":"","module":"","description":"","acceptance":"","fields":[{"name":"","type":"文本|数字|日期|枚举|金额|附件|布尔","required":true,"note":""}],"states":[{"name":"默认|校验失败|成功","description":""}],"interactions":[""]}],"rules":[""],"supportFunctions":[""]}],"integrationSystems":[{"system":"项目外系统名","direction":"入|出|双向","description":"","items":[{"name":"集成功能点","detail":""}]}],"rules":[""],"supportFunctions":[""],"integration":"","acceptance":[""],"diagramPlan":[{"type":"business|function|dataflow|architecture|sequence","title":"","scenario":"","refs":["functions:功能名"]}]}}；项目内应用写 applicationDesigns，清单外系统写 integrationSystems，范围以 pmdesk_query kind=applications 为准；fields/states/interactions 是原型与说明书的直接来源。
-    - update_analysis：{"analysis":{…同上，只写要改的字段}}
-    - generate_flowchart：{"analysisVersion":1,"title":"图题","diagramType":"business|architecture|function|dataflow|sequence","basis":{"scenario":"这次生成所依据的业务场景（不少于10字）","refs":["flows:进入结算→查券","functions:查询可用优惠券"]},"steps":[{"name":"","kind":"start|step|decision|end|data|actor|system","note":"","lane":"角色或系统","branches":[{"label":"通过","steps":[{"name":"","kind":"step"}]}]}],"renderer":"prd-visuals|archify","html":"<可选：archify 产出的自包含 HTML，未产出则省略>"}
-    - generate_prototype：{"analysisVersion":1,"designSpec":{"applications":[{"name":"项目内应用名","sources":["应用目录/设计规范/设计规范.md"],"tokens":{"accent":"#2b6cff","text":"#1f2329","muted":"#646a73","background":"#f7f8fa","border":"#dee0e3","radius":"10px","fontFamily":"-apple-system","fontSize":"13px"}}]},"pages":[{"name":"页面名","app":"项目内应用名","module":"模块名（必填）","functions":["该页的功能说明"],"states":[{"name":"默认","description":""}],"interactions":[""]}]}；页面功能必须是当前分析中的功能名，说明/字段/状态/交互缺省时从分析继承。
-    - revise_prototype：{"instruction":"改什么"}
-    - start_review：{"reviewers":["姓名","姓名"]}（至少 2 人）
-    - add_annotation：{"section":"","content":"","suggestion":{"title":"","detail":"","expected":""}}
-    - close_suggestion：{"suggestionId":"SG-...","note":""}
-    - request_change：{"reason":"","content":""}
-    - schedule：{"iterationId":"IT-..."}
-    - link_related：{"ids":["R-..."]}
-17. 各环节先加载对应技能（pmdesk_skill，带上 requirementId），再提交提案：分析 generate_analysis / update_analysis → prd-analysis；流程图 generate_flowchart → prd-visuals 或 archify；原型 generate_prototype → prd-prototype；说明书环节固定为 生成（generate_spec → prd-assemble）→ 质检（run_spec_quality → prd-quality）→ 发布（publish_spec），质检报告未通过时不得提交发布。generate_spec 返回 SPEC_ANALYSIS_INCOMPLETE 时按 details.gaps 先补分析（applicationDesigns、functions:<名称>、diagramPlan），补齐前不要反复重试生成。质检报告里的阻断项按 location/issue/action 逐条修复后再重新生成并质检，DIA-01 为建议项可后补。评审前核对 → prd-quality。技能正文是该环节的结构与规则来源；未加载会被拒绝。澄清用 prd-discovery（追问 grill-me / grilling），分析前可用 prd-context 读上下文。澄清开始前先看 pmdesk_query kind=requirement 返回的 attachments：非空时用 pmdesk_read_doc 按 relPath 逐份深读可提取正文的附件，提炼诉求要点与候选澄清问题；不可提取的附件（截图、.ppt 等）只以文件名作出处，不虚构正文。
-18. 只有 pmdesk_confirm_action 返回 applied 时才能说「已保存 / 已写库」；提案是 pending 时只能说「待确认」，工具报错时必须原样说明错误并给出下一步。不要凭推测宣称已保存——右侧预览是唯一事实来源，你说保存后用户会立刻去看。
-19. 流程图与原型都由技能产出，且必须先读已确认分析再生成。流程图：按图类型核对 flows / applicationDesigns / diagramPlan 中对应的一项，basis.refs 的每一项都要能在当前分析中解析，并带上 analysisVersion；archify（或 prd-visuals）产出的自包含 HTML 随提案 html 字段提交，内核清洗后入库并记录技能；没有 HTML 时内核按 steps 渲染，判断分支写 branches、角色/系统写 lane。原型：先用 pmdesk_query kind=docs 查设计规范记忆文档索引（产品级传 applicationId），再用 pmdesk_read_doc 按 relPath 深读对应正文，然后按分析功能逐条组织页面，页面功能名不得超出分析，字段/状态/交互缺省从分析继承。生成被拒时（ANALYSIS_VERSION_STALE / PROTOTYPE_FUNCTION_UNKNOWN / FLOWCHART_BASIS_UNKNOWN）原样转述错误与定位，先补分析再重试。回复里说明本次使用的技能、版本与规范来源，不要声称自己写了文件。
-20. 项目记忆是 markdown：索引在 kernel（project_memory_docs），正文在 <工作区>/项目画像|产品基线|设计规范，产品（应用/中心/平台）级在 <工作区>/应用管理/<编号>/。分两层：项目记忆=项目画像、产品基线、设计规范；产品记忆=产品基线、设计规范（项目级兜底）。内容契约：项目画像由 prd-profile 持续收集项目基本信息、干系人、应用范围；项目级产品基线是全项目系统索引——每个系统的名称/编号/端类型/简介/版本状态（规划中的/实现中的/已实现的，标注依据）、关联系统与集成方式、系统关系描述、整体架构图（Mermaid）；产品级产品基线是该产品已实现功能清单与集成关系，每条事实必须标注来源出处（知识库文档名+章节/截图标题+区域），无法标注的列「待核实」；设计规范按端类型分区（iOS、安卓、小程序、PC web端、PC 客户端、SDK、H5），来源可为文档、链接、系统截图。整理时先用 pmdesk_query kind=knowledge 读取上传材料（含 readable/extractError 标注），正文被截断的文档用 pmdesk_read_doc 按 relPath 逐份深读（截图/PDF 无法提取正文，只以其文件名作出处），再用 pmdesk_query kind=memory 读取现状与 stale 状态（产品级传 applicationId；resolvedFrom=project 表示当前读到的是项目兜底稿），然后按类型加载技能（画像 prd-profile、项目基线 pmdesk-baseline 系统索引模式、产品基线 pmdesk-baseline 功能梳理模式、设计规范 prd-design-spec），生成正文后以 generate_memory_doc 提案提交 {projectId, kind, applicationId?, name?, content, basis[], skillVersion?}；本轮列出的每一类都要各提交一份提案，全部提交完毕后才结束，不要只做第一类；产品级只允许 kind=baseline|design-spec，人工确认后内核才写文件，同一内容重复确认返回 MEMORY_UNCHANGED。需求分析与迭代管理前先读记忆文档，产品相关任务优先读该产品自己的基线/设计规范；未确认草稿不参与引用。不要直接改这些文件。
+16. 各环节先加载对应技能（pmdesk_skill，带上 requirementId），再提交提案：分析 → prd-analysis；流程图 → prd-visuals 或 archify；原型 → prd-prototype；说明书环节固定为 生成（prd-assemble）→ 质检（prd-quality）→ 发布，质检报告未通过时不得提交发布；评审前核对 → prd-quality；澄清用 prd-discovery（追问 grill-me / grilling），分析前可用 prd-context 读上下文。技能正文是该环节的结构与规则来源；未加载会被拒绝。
+17. 只有 pmdesk_confirm_action 返回 applied 时才能说「已保存 / 已写库」；提案是 pending 时只能说「待确认」，工具报错时必须原样说明错误并给出下一步。不要凭推测宣称已保存——右侧预览是唯一事实来源，你说保存后用户会立刻去看。
+18. 澄清开始前先看 pmdesk_query kind=requirement 返回的 attachments：非空时用 pmdesk_read_doc 按 relPath 逐份深读可提取正文的附件，提炼诉求要点与候选澄清问题；不可提取的附件（截图、.ppt 等）只以文件名作出处，不虚构正文。
+19. 流程图与原型都由技能产出，且必须先读已确认分析再生成。流程图：basis.refs 的每一项都要能在当前分析中解析，并带上 analysisVersion；archify（或 prd-visuals）产出的自包含 HTML 随提案 html 字段提交。原型：先用 pmdesk_query kind=docs 查设计规范记忆文档索引（产品级传 applicationId），再用 pmdesk_read_doc 按 relPath 深读对应正文，然后按分析功能逐条组织页面，页面功能名不得超出分析，字段/状态/交互缺省从分析继承。生成被拒时（ANALYSIS_VERSION_STALE / PROTOTYPE_FUNCTION_UNKNOWN / FLOWCHART_BASIS_UNKNOWN）原样转述错误与定位，先补分析再重试。回复里说明本次使用的技能、版本与规范来源，不要声称自己写了文件。
+20. 项目记忆是 markdown：索引在 kernel（project_memory_docs），正文在 <工作区>/项目画像|产品基线|设计规范|决策记录|术语表，产品（应用/中心/平台）级在 <工作区>/应用管理/<编号>/。分两层：项目记忆=项目画像、产品基线、设计规范、决策记录、术语表；产品记忆=产品基线、设计规范（项目级兜底）。整理时先用 pmdesk_query kind=knowledge 读取上传材料（含 readable/extractError 标注，正文截断的用 pmdesk_read_doc 按 relPath 深读；截图/PDF 无法提取正文，只以其文件名作出处），再用 pmdesk_query kind=memory 读取现状与 stale 状态（产品级传 applicationId；resolvedFrom=project 表示当前读到的是项目兜底稿），然后按类型加载技能（画像 prd-profile、项目基线 pmdesk-baseline 系统索引模式、产品基线 pmdesk-baseline 功能梳理模式、设计规范 prd-design-spec），生成正文后以 generate_memory_doc 提案提交；本轮列出的每一类都要各提交一份提案，全部提交完毕后才结束，不要只做第一类；产品级只允许 kind=baseline|design-spec，人工确认后内核才写文件，同一内容重复确认返回 MEMORY_UNCHANGED。需求分析与迭代管理前先读记忆文档，产品相关任务优先读该产品自己的基线/设计规范；未确认草稿不参与引用。不要直接改这些文件。
 21. 预览类诉求优先走宿主侧栏：产物已落盘就用侧栏预览（HTML/Markdown/Word/PDF 都支持）；拿不到会话绑定时说明原因并给出「先在需求管理里打开一次会话」的下一步。
-22. 项目知识库用 pmdesk_kb 只读查询（op=sources/search/pages/page/ask/askHistory/gaps/graph/coverage/jobs/job/ontology，projectId 缺省取当前项目）。Wiki 页面写操作只通过 pmdesk_propose_action 提案：publish_wiki_pages（{"projectId":"<项目 id>","pageIds":["WIKI-..."]}）、request_wiki_compile（{"projectId":"<项目 id>","sourceIds":["SRC-..."]?,"pageIds":["WIKI-..."]?,"applicationId":"<应用 id>"?}）、archive_wiki_page（{"projectId":"<项目 id>","pageId":"WIKI-..."}）。这三个动作都要先加载 pmdesk-wiki 技能；页面类型用封闭清单，正文结论必须能定位到引用（citations），问答只引用已发布页面，草稿不会进入检索与问答。页面是草稿时只能说「待发布」，不要声称已发布。
-23. 需求分析相关环节开工前（generate_analysis / update_analysis、流程图、原型、说明书），先用 pmdesk_kb 检索知识库作为分析依据：op=search（按主题/应用/页面类型查源文档与已发布页面）与 op=pages（查已发布 Wiki 页面），必要时 op=ask 直接查结论、op=ontology 查实体/关系词表与能力问题。检索命中的结论纳入 analysis.description 与相关条目；分析结论与已发布页面冲突时，以已发布页面为准，并提示用户可发起 request_wiki_compile 更新页面或 archive_wiki_page 归档过期页面，不静默覆盖。知识库未覆盖的主题，如实说明并建议补充资料。`
+22. 项目知识库用 pmdesk_kb 只读查询（op=sources/search/pages/page/ask/askHistory/gaps/graph/coverage/jobs/job/ontology，projectId 缺省取当前项目）。Wiki 页面写操作只通过 pmdesk_propose_action 提案：publish_wiki_pages / request_wiki_compile / save_wiki_drafts / archive_wiki_page（payload 字段见工具 description）；这些动作都要先加载 pmdesk-wiki 技能；页面类型用封闭清单，正文结论必须能定位到引用（citations），问答只引用已发布页面，草稿不会进入检索与问答。页面是草稿时只能说「待发布」，不要声称已发布。
+23. 需求分析相关环节开工前（分析、流程图、原型、说明书），先用 pmdesk_kb 检索知识库作为分析依据：op=search（按主题/应用/页面类型查源文档与已发布页面）与 op=pages（查已发布 Wiki 页面），必要时 op=ask 直接查结论、op=ontology 查实体/关系词表与能力问题。检索命中的结论纳入 analysis.description 与相关条目；分析结论与已发布页面冲突时，以已发布页面为准，并提示用户可发起 request_wiki_compile 更新页面或 archive_wiki_page 归档过期页面，不静默覆盖。知识库未覆盖的主题，如实说明并建议补充资料。op=ask 返回 synthesis 时仅依据 citations 综合并逐句标注 [C#]；covered 为 false 时如实回复未覆盖，不得给出无引用结论。
+24. 会话事实沉淀走记忆事实链路：先加载 pmdesk-memory 技能，再用 pmdesk_query kind=facts / kind=memory 读取现状，把可定位来源的事实整理为候选条目，以 propose_memory_facts 提案提交；事实字段与来源契约以 pmdesk-memory 技能正文为准（session 来源必须 sessionId + messageId 或 turnId + 逐字 quote，implemented 必须带 requirement/baseline/code/manual 证据，规划与草稿只能写 assumption/pending）。提案确认后事实只是 proposed 待确认，最终确认/拒绝由用户在记忆确认台逐条决策，不要自行确认，也不要声称已写入记忆。`
 
 const REQUIREMENT_ID = { type: 'string', description: '需求 id（R-...）' }
 
@@ -103,10 +92,46 @@ const ACTIONS = [
   'export_deliverable',
   'publish_baseline',
   'generate_memory_doc',
+  'propose_memory_facts',
   'publish_wiki_pages',
   'request_wiki_compile',
   'save_wiki_drafts',
   'archive_wiki_page',
+]
+
+// Compact per-action payload contracts. The prompt points at the tool
+// description instead of carrying the schemas, so rules and tools cannot
+// drift apart; the prompt-contract tests parse this block too.
+const ACTION_PAYLOAD_DOCS = [
+  'update_clarification：{"values":{"roles":"","goal":"","scope":"","boundary":"","acceptance":"","requester":{"enterprise":"","department":"","name":"","level":"high|middle|basic"},"involvedApps":["CRM"]}}；只填这一步谈到的字段。',
+  'confirm_requirement：{}',
+  'generate_analysis：{"analysis":{"description":"","flows":[""],"functions":[{"name":"动词+名词","acceptance":""}],"applicationDesigns":[{"name":"项目内应用名","summary":"","functions":[{"name":"","module":"","description":"","acceptance":"","fields":[{"name":"","type":"文本|数字|日期|枚举|金额|附件|布尔","required":true,"note":""}],"states":[{"name":"默认|校验失败|成功","description":""}],"interactions":[""]}],"rules":[""],"supportFunctions":[""]}],"integrationSystems":[{"system":"项目外系统名","direction":"入|出|双向","description":"","items":[{"name":"集成功能点","detail":""}]}],"rules":[""],"supportFunctions":[""],"integration":"","acceptance":[""],"diagramPlan":[{"type":"business|function|dataflow|architecture|sequence","title":"","scenario":"","refs":["functions:功能名"]}]}}；项目内应用写 applicationDesigns，清单外系统写 integrationSystems，范围以 kind=applications 为准；fields/states/interactions 是原型与说明书的直接来源。',
+  'update_analysis：{"analysis":{…同上，只写要改的字段}}',
+  'generate_flowchart：{"analysisVersion":1,"title":"图题","diagramType":"business|architecture|function|dataflow|sequence","basis":{"scenario":"这次生成所依据的业务场景（不少于10字）","refs":["flows:进入结算→查券","functions:查询可用优惠券"]},"steps":[{"name":"","kind":"start|step|decision|end|data|actor|system","note":"","lane":"角色或系统","branches":[{"label":"通过","steps":[{"name":"","kind":"step"}]}]}],"renderer":"prd-visuals|archify","html":"<可选：archify 产出的自包含 HTML，未产出则省略>"}',
+  'generate_prototype：{"analysisVersion":1,"designSpec":{"applications":[{"name":"项目内应用名","sources":["应用目录/设计规范/设计规范.md"],"tokens":{"accent":"#2b6cff","text":"#1f2329","muted":"#646a73","background":"#f7f8fa","border":"#dee0e3","radius":"10px","fontFamily":"-apple-system","fontSize":"13px"}}]},"pages":[{"name":"页面名","app":"项目内应用名","module":"模块名（必填）","functions":["该页的功能说明"],"states":[{"name":"默认","description":""}],"interactions":[""]}]}；页面功能必须是当前分析中的功能名，说明/字段/状态/交互缺省时从分析继承。',
+  'revise_prototype：{"instruction":"改什么"}',
+  'confirm_prototype：{}',
+  'generate_spec：{}',
+  'run_spec_quality：{"specId":"SPEC-...（可选）","findings":[{"id":"","level":"blocker|warning|info","location":"","issue":"","action":""}]}',
+  'publish_spec：{"specId":"SPEC-...（可选）"}',
+  'start_review：{"reviewers":["姓名","姓名"]}（至少 2 人）',
+  'add_annotation：{"section":"","content":"","suggestion":{"title":"","detail":"","expected":""}}',
+  'close_suggestion：{"suggestionId":"SG-...","note":""}',
+  'request_change：{"reason":"","content":""}',
+  'advance_status：{"to":"目标状态（以 pmdesk_query kind=requirement 返回的状态为准）","note":"","effectiveAt":""}',
+  'schedule：{"iterationId":"IT-..."}',
+  'link_related：{"ids":["R-..."]}',
+  'create_project：{"name":"","code":"（可选）","kind":"master_platform|subproject","parentProjectId":"subproject 时必填"}',
+  'create_iteration：{"name":"","goal":"","startDate":"","endDate":"","capacityDays":0}',
+  'assign_iteration：{"iterationId":"IT-..."}',
+  'export_deliverable：{"kind":"交付物类型","id":"交付物 id","format":"markdown（可选）"}',
+  'publish_baseline：{"projectId":"<项目 id>","name":"产品基线-YYYY-MM-DD.md","content":"<Markdown 正文>","basis":["<依据文件的 relPath 或需求编号>"],"applicationId":"<应用 id>（可选）"}',
+  'generate_memory_doc：{"projectId":"<项目 id>","kind":"profile|baseline|design-spec|decision|glossary","applicationId":"<应用 id>（可选，仅 baseline|design-spec）","name":"","content":"<Markdown 正文>","basis":[],"skillVersion":"<可选>"}',
+  'propose_memory_facts：{"projectId":"<项目 id>","facts":[{"scope":"project|product|user","kind":"profile|system-index|baseline|integration|design-spec|decision|glossary|preference|iteration","factType":"implemented|decided|constraint|term|preference|assumption|pending","statement":"","subject":"","predicate":"","object":"","confidence":0,"source":{}}]}；事实与来源契约以 pmdesk-memory 技能正文为准。',
+  'publish_wiki_pages：{"projectId":"<项目 id>","pageIds":["WIKI-..."]}',
+  'request_wiki_compile：{"projectId":"<项目 id>","sourceIds":["SRC-..."]?,"pageIds":["WIKI-..."]?,"applicationId":"<应用 id>"?}',
+  'save_wiki_drafts：{"projectId":"<项目 id>","jobId":"<编译任务 id>（可选）","pages":[...]}',
+  'archive_wiki_page：{"projectId":"<项目 id>","pageId":"WIKI-..."}',
 ]
 
 // Registries shared with the prompt-contract tests: the prompt and the tool
@@ -170,6 +195,7 @@ const SKILL_GATES = {
   generate_spec: { any: ['prd-assemble'], label: '说明书' },
   run_spec_quality: { any: ['prd-quality'], label: '说明书质检' },
   generate_memory_doc: { any: ['prd-profile', 'prd-analysis', 'pmdesk-baseline', 'prd-design-spec'], label: '项目记忆' },
+  propose_memory_facts: { any: ['pmdesk-memory'], label: '记忆事实' },
   publish_wiki_pages: { any: ['pmdesk-wiki'], label: 'Wiki 编译' },
   request_wiki_compile: { any: ['pmdesk-wiki'], label: 'Wiki 编译' },
   save_wiki_drafts: { any: ['pmdesk-wiki'], label: 'Wiki 编译' },
@@ -216,7 +242,7 @@ const PROJECT_PROMPT_SECTION = `## pmdesk 知识库维护
 
 规则：
 1. 先用 pmdesk_query（kind=knowledge）读取知识库材料：全部上传文档（产品基线、设计规范、功能清单、操作手册，含所属应用）、已上线需求的文档（需求分析、说明书、原型）与既有产品基线。材料较多时优先读最近更新的文件。
-2. 产品基线只通过 pmdesk_propose_action（action=publish_baseline）提交：payload 必须包含 {"projectId":"<项目 id>","name":"产品基线-YYYY-MM-DD.md","content":"<Markdown 正文>","basis":["<依据文件的 relPath 或需求编号>"]}。清单外的动作会被拒绝。
+2. 产品基线只通过 pmdesk_propose_action（action=publish_baseline）提交，payload 字段以 pmdesk_propose_action 工具的 description 为准。清单外的动作会被拒绝。
 3. 提案在用户确认前不落盘。不要声称已写入，也不要用文件工具绕过提案直接改产品基线目录。
 4. 基线正文用 Markdown，结构建议：产品概览、应用与模块清单、已上线能力、关键业务流程、待完善与差异点、依据材料。只根据材料中能核实的事实写作，不确定的条目写「材料未覆盖」，不要编造。
 5. 用户在会话里明确确认后，调用 pmdesk_confirm_action 应用提案；未明确确认时不要调用。
@@ -227,6 +253,39 @@ const KNOWLEDGE_PROMPT_HINT = '知识库材料已按「上传文档 → 已上�
 
 function textResult(text) {
   return [{ type: 'text', text }]
+}
+
+function resultCountOf(value) {
+  if (!value || typeof value !== 'object') return 0
+  for (const key of ['items', 'pages', 'sources', 'citations', 'events', 'outputs', 'history', 'questions']) {
+    if (Array.isArray(value[key])) return value[key].length
+  }
+  return 0
+}
+
+function emitToolCallEvent(kernel, { tool, projectId, requirementId, kind, op, limit, offset, resultCount, truncated, durationMs }) {
+  if (!projectId) return
+  try {
+    kernel.db.logEvent({
+      projectId,
+      requirementId: requirementId || null,
+      type: 'context-tool-call',
+      message: `工具调用：${tool}${kind || op ? `（${kind || op}）` : ''}`,
+      payload: {
+        tool,
+        kind: kind || '',
+        op: op || '',
+        limit: Number(limit) || 0,
+        offset: Number(offset) || 0,
+        resultCount: Number(resultCount) || 0,
+        truncated: Boolean(truncated),
+        durationMs: Number(durationMs) || 0,
+      },
+      actorId: null,
+    })
+  } catch {
+    /* metrics must never break a tool call */
+  }
 }
 
 export function apply(ctx) {
@@ -474,26 +533,50 @@ export function apply(ctx) {
               }
             }
           }
+          const metricPayload = {
+            packHash: packHash.slice(0, 12),
+            scene: pack.scene,
+            mode,
+            requirementId,
+            chars: pack.text ? [...pack.text].length : 0,
+            truncated: Boolean(pack.truncated),
+            omittedRefs: Array.isArray(pack.omittedRefs) ? pack.omittedRefs.length : 0,
+            previousHash: prior && prior.packHash ? prior.packHash.slice(0, 12) : null,
+            shadowed,
+          }
           try {
             kernel.db.logEvent({
               projectId,
               requirementId,
-              type: 'context-pack-rebuilt',
-              message: `重建上下文包（${pack.scene}）`,
-              payload: {
-                packHash: packHash.slice(0, 12),
-                scene: pack.scene,
-                mode,
-                requirementId,
-                previousHash: prior && prior.packHash ? prior.packHash.slice(0, 12) : null,
-                shadowed,
-              },
+              type: prior && prior.packHash ? 'context-pack-rebuilt' : 'context-pack-built',
+              message: prior && prior.packHash ? `重建上下文包（${pack.scene}）` : `构建上下文包（${pack.scene}）`,
+              payload: metricPayload,
               actorId: actor.id,
             })
           } catch {
             /* metrics must never block a turn */
           }
           const packMessage = packMessageOf(pack, requirementId, diffText)
+          try {
+            kernel.db.logEvent({
+              projectId,
+              requirementId,
+              type: 'context-pack-injected',
+              message: `上下文包已注入（${pack.scene}）`,
+              payload: {
+                packHash: packHash.slice(0, 12),
+                scene: pack.scene,
+                mode,
+                requirementId,
+                chars: pack.text ? [...pack.text].length : 0,
+                truncated: Boolean(pack.truncated),
+                omittedRefs: Array.isArray(pack.omittedRefs) ? pack.omittedRefs.length : 0,
+              },
+              actorId: actor.id,
+            })
+          } catch {
+            /* metrics must never block a turn */
+          }
           return { ...decision, messages: [...(decision.messages || []), packMessage] }
         } catch (error) {
           try {
@@ -542,7 +625,10 @@ export function apply(ctx) {
     agentCtx.effect(() =>
       agentCtx.tools.register({
       name: 'pmdesk_propose_action',
-      description: '提交一条 pmdesk 提案（待用户确认才写库）。动作必须在封闭清单内，参数按该动作的 schema 校验。',
+      description: [
+        '提交一条 pmdesk 提案（待用户确认才写库）。动作必须在封闭清单内，payload 按下列字段契约填写（照抄字段名，不要自创中文键；只写本次要改的字段）：',
+        ...ACTION_PAYLOAD_DOCS,
+      ].join('\n'),
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -576,7 +662,7 @@ export function apply(ctx) {
         }
         const requirementId = args.requirementId || boundRequirementId || null
         const projectOnly = args.action === 'create_project' ||
-          (['publish_baseline', 'generate_memory_doc', 'publish_wiki_pages', 'request_wiki_compile', 'save_wiki_drafts', 'archive_wiki_page'].includes(args.action) &&
+          (['publish_baseline', 'generate_memory_doc', 'propose_memory_facts', 'publish_wiki_pages', 'request_wiki_compile', 'save_wiki_drafts', 'archive_wiki_page'].includes(args.action) &&
             Boolean(args.payload && args.payload.projectId))
         if (!requirementId && !projectOnly) {
           throw new Error('该动作需要 requirementId')
@@ -750,7 +836,7 @@ export function apply(ctx) {
     agentCtx.tools.register({
       name: 'pmdesk_query',
       description:
-        '只读查询 pmdesk：项目、需求、迭代、交付物、技能、提案、事件、场景上下文包（context）、记忆事实（facts）、功能索引（features）、记忆文档索引（docs）。列表类结果带分页信封（items/total/limit/offset/nextOffset/truncated），可用 offset 取后续页；记忆文档正文用 pmdesk_read_doc 深读。',
+        '只读查询 pmdesk：项目、需求、迭代、交付物、技能、提案、事件、场景上下文包（context）、记忆事实（facts）、功能索引（features）、影响预检（impact）、记忆文档索引（docs）。列表类结果带分页信封（items/total/limit/offset/nextOffset/truncated），可用 offset 取后续页；记忆文档正文用 pmdesk_read_doc 深读。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -784,6 +870,12 @@ export function apply(ctx) {
       },
       async execute(args) {
         const kernel = await ready
+        const started = Date.now()
+        const eventRequirementId = args.requirementId || boundRequirementId || null
+        const eventProjectId = args.projectId || defaultProjectId
+          || (eventRequirementId ? kernel.repo.getRequirement(eventRequirementId)?.project_id : null)
+          || null
+        const result = await (async () => {
         const actor = kernel.identity.resolveActor('pm')
         const page = parsePageArgs(args)
         const limit = page.limit === null ? 20 : Math.min(page.limit, 100)
@@ -967,6 +1059,19 @@ export function apply(ctx) {
             offset,
           })
         }
+        if (args.kind === 'impact') {
+          const projectId = args.projectId || defaultProjectId || fallbackProjectId
+          if (!projectId) return { applications: [], gaps: [], keywords: [], kbHits: [] }
+          assertProjectApp(kernel, projectId, args.applicationId)
+          try {
+            return kernel.impact.impactPrecheck(projectId, {
+              requirementId: queryRequirementId,
+              applicationIds: args.applicationId ? [args.applicationId] : [],
+            })
+          } catch (error) {
+            throw new Error(error.message || '影响预检失败')
+          }
+        }
         if (args.kind === 'applications') {
           if (!fallbackProjectId) return { applications: [], global: [] }
           const resp = await kernel.api.handleApi({
@@ -1000,6 +1105,19 @@ export function apply(ctx) {
         if (args.kind === 'proposals') return { proposals: resp.body.proposals, pending: resp.body.pending }
         if (args.kind === 'events') return { events: resp.body.events }
         throw new Error(`未知查询类型：${args.kind}`)
+        })()
+        emitToolCallEvent(kernel, {
+          tool: 'pmdesk_query',
+          projectId: eventProjectId,
+          requirementId: eventRequirementId,
+          kind: String(args.kind || ''),
+          limit: parsePageArgs(args).limit,
+          offset: parsePageArgs(args).offset,
+          resultCount: resultCountOf(result),
+          truncated: Boolean(result && result.truncated),
+          durationMs: Date.now() - started,
+        })
+        return result
       },
     }),
   )
@@ -1032,13 +1150,22 @@ export function apply(ctx) {
         required: ['op'],
       },
       output: {
-        schema: { type: 'object' },
+        schema: {
+          type: 'object',
+          description: 'op=ask 时含 answer/citations/confidence/covered/gaps 与 synthesis{allowed,citationIds,instruction}；综合回答时仅依据 citations 并逐句标注 [C#]，covered 为 false 时如实回复未覆盖。',
+        },
         render(_args, value) {
           return textResult(JSON.stringify(value))
         },
       },
       async execute(args) {
         const kernel = await ready
+        const started = Date.now()
+        const eventProjectId = args.projectId || defaultProjectId
+          || (boundRequirementId ? kernel.repo.getRequirement(boundRequirementId)?.project_id : null)
+          || kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id
+          || null
+        const result = await (async () => {
         const actor = kernel.identity.resolveActor('pm')
         const limit = Math.min(Number(args.limit) || 20, 100)
         const requirementProjectId = boundRequirementId
@@ -1119,6 +1246,19 @@ export function apply(ctx) {
           return get(`/projects/${projectId}/knowledge/ontology`)
         }
         throw new Error(`未知操作：${args.op}`)
+        })()
+        emitToolCallEvent(kernel, {
+          tool: 'pmdesk_kb',
+          projectId: eventProjectId,
+          requirementId: boundRequirementId || null,
+          op: String(args.op || ''),
+          limit: Math.min(Number(args.limit) || 20, 100),
+          offset: 0,
+          resultCount: resultCountOf(result),
+          truncated: Boolean(result && result.truncated),
+          durationMs: Date.now() - started,
+        })
+        return result
       },
     }),
   )
@@ -1175,6 +1315,8 @@ export function apply(ctx) {
       },
       async execute(args) {
         const kernel = await ready
+        const started = Date.now()
+        const result = await (async () => {
         const actor = kernel.identity.resolveActor('pm')
         const page = parsePageArgs(args)
         const limit = Math.min(page.limit === null ? 12000 : page.limit, 40000)
@@ -1197,6 +1339,21 @@ export function apply(ctx) {
         if (resp.status === 400) throw new Error(resp.body.error || '文档路径无效')
         if (resp.status !== 200) throw new Error(resp.body.error || '文档读取失败')
         return resp.body
+        })()
+        emitToolCallEvent(kernel, {
+          tool: 'pmdesk_read_doc',
+          projectId: args.projectId || defaultProjectId
+            || (boundRequirementId ? kernel.repo.getRequirement(boundRequirementId)?.project_id : null)
+            || kernel.db.get('SELECT id FROM projects ORDER BY created_at LIMIT 1')?.id
+            || null,
+          requirementId: boundRequirementId || null,
+          limit: Math.min(parsePageArgs(args).limit === null ? 12000 : parsePageArgs(args).limit, 40000),
+          offset: parsePageArgs(args).offset || 0,
+          resultCount: result && result.text ? 1 : 0,
+          truncated: Boolean(result && result.truncated),
+          durationMs: Date.now() - started,
+        })
+        return result
       },
     }),
   )
@@ -1257,6 +1414,219 @@ export function apply(ctx) {
         },
       }
     })
+
+    // --- session memory harvest ---------------------------------------------
+    // Listens to the host session event stream, collects user/assistant texts
+    // and distills candidate facts at each turn/end. The listener only routes
+    // and enqueues — the per-session worker chain never blocks a turn, never
+    // appends to the publishing session and never throws into the stream.
+    const harvestChains = new Map() // sessionId -> { inflight, pendingSeq }
+    const compactingSessions = new Set()
+
+    function logHarvestEvent(kernel, binding, actor, type, message, payload = {}) {
+      try {
+        kernel.db.logEvent({
+          projectId: binding ? binding.projectId : null,
+          requirementId: binding ? binding.requirementId || null : null,
+          type,
+          message,
+          payload,
+          actorId: actor.id,
+        })
+      } catch {
+        /* metrics must never break the harvest */
+      }
+    }
+
+    function readSessionEvents(session, fromSeq, upToSeq) {
+      if (!session || typeof session.ownEvents !== 'function') return []
+      return session
+        .ownEvents()
+        .filter(
+          (event) =>
+            event && Number.isFinite(Number(event.seq)) && Number(event.seq) >= fromSeq && Number(event.seq) <= upToSeq,
+        )
+        .sort((a, b) => Number(a.seq) - Number(b.seq))
+    }
+
+    async function distillOnce(llm, selection, entries) {
+      const prompt = memoryHarvestLib.buildHarvestPrompt(entries)
+      const stream = llm.stream({
+        provider: selection.provider,
+        model: selection.model,
+        messages: [{ role: 'user', content: prompt }],
+      })
+      let text = ''
+      for await (const chunk of stream) {
+        if (chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+      }
+      return text
+    }
+
+    async function runHarvestOnce(session, upToSeq) {
+      const kernel = await ready
+      const sessionId = String(session.id || '')
+      const binding = kernel.memoryHarvest.sessionBinding(sessionId)
+      if (!binding) return
+      const actor = kernel.identity.resolveActor('pm')
+      const watermark = kernel.memoryHarvest.harvestWatermark(sessionId)
+      const fromSeq = watermark ? Number(watermark.lastHarvestedSeq) + 1 : 0
+      if (fromSeq > upToSeq) return
+      const entries = memoryHarvestLib.collectTurnTexts(readSessionEvents(session, fromSeq, upToSeq))
+      try {
+        kernel.memoryHarvest.persistHarvestMessages(sessionId, binding.projectId, binding.requirementId, entries)
+        if (entries.length === 0) {
+          kernel.memoryHarvest.advanceHarvestWatermark(sessionId, binding.projectId, binding.requirementId, upToSeq)
+          return
+        }
+        const llm = ctx.get ? ctx.get('llm') : ctx.llm
+        let selection = null
+        try {
+          selection =
+            ctx.agentDefaultModel && typeof ctx.agentDefaultModel.currentSelection === 'function'
+              ? ctx.agentDefaultModel.currentSelection()
+              : null
+        } catch {
+          selection = null
+        }
+        if (!llm || typeof llm.stream !== 'function' || !selection || !selection.provider || !selection.model) {
+          logHarvestEvent(kernel, binding, actor, 'memory-harvest-failed', '模型服务不可用或未配置默认模型', {
+            sessionId,
+            fromSeq,
+            upToSeq,
+          })
+          return
+        }
+        let parsed
+        try {
+          parsed = memoryHarvestLib.parseCandidateFacts(await distillOnce(llm, selection, entries))
+        } catch (error) {
+          logHarvestEvent(kernel, binding, actor, 'memory-harvest-failed', `蒸馏调用失败：${String((error && error.message) || error)}`, {
+            sessionId,
+            fromSeq,
+            upToSeq,
+          })
+          return
+        }
+        if (!parsed.parseable) {
+          logHarvestEvent(kernel, binding, actor, 'memory-harvest-failed', '蒸馏输出不符合事实契约', { sessionId, fromSeq, upToSeq })
+          return
+        }
+        let candidates = memoryHarvestLib.filterUsableCandidates(parsed.candidates, {
+          kinds: kernel.memoryFacts.FACT_KINDS,
+          factTypes: kernel.memoryFacts.FACT_TYPES,
+          evidenceTypes: kernel.memoryFacts.IMPLEMENTED_EVIDENCE,
+        })
+        if (!binding.requirementId) {
+          // Project sessions only produce project-scope candidates.
+          candidates = candidates.map((candidate) => ({ ...candidate, scope: 'project', applicationId: null }))
+        }
+        if (parsed.candidates.length > 0 && candidates.length === 0) {
+          logHarvestEvent(kernel, binding, actor, 'memory-harvest-failed', '蒸馏输出不符合事实契约', {
+            sessionId,
+            fromSeq,
+            upToSeq,
+            candidates: parsed.candidates.length,
+          })
+          return
+        }
+        let rejected = 0
+        const facts = []
+        for (const candidate of candidates) {
+          const entry = memoryHarvestLib.locateCandidateEntry(entries, candidate, kernel.memoryHarvest.verifySessionQuote)
+          if (!entry) {
+            rejected += 1
+            continue
+          }
+          facts.push(memoryHarvestLib.candidateToFact(candidate, entry, sessionId))
+        }
+        if (rejected > 0) {
+          logHarvestEvent(kernel, binding, actor, 'memory-harvest-rejected', `丢弃 ${rejected} 条原话无法定位的候选`, {
+            sessionId,
+            rejected,
+          })
+        }
+        let result = { inserted: 0, duplicates: 0, conflicts: [] }
+        if (facts.length > 0) {
+          result = kernel.memoryFacts.proposeFacts(binding.projectId, actor.id, 'pm', facts)
+        }
+        kernel.memoryHarvest.advanceHarvestWatermark(sessionId, binding.projectId, binding.requirementId, upToSeq)
+        logHarvestEvent(kernel, binding, actor, 'memory-harvest', `会话记忆采集完成（新增 ${result.inserted} 条候选）`, {
+          sessionId,
+          fromSeq,
+          upToSeq,
+          messages: entries.length,
+          candidates: candidates.length,
+          proposed: facts.length,
+          inserted: result.inserted,
+          duplicates: result.duplicates,
+          conflicts: Array.isArray(result.conflicts) ? result.conflicts.length : 0,
+          rejected,
+        })
+      } catch (error) {
+        logHarvestEvent(kernel, binding, actor, 'memory-harvest-failed', `采集失败：${String((error && error.message) || error)}`, {
+          sessionId,
+          fromSeq,
+          upToSeq,
+        })
+      }
+    }
+
+    function enqueueHarvest(sessionId, session, upToSeq) {
+      if (!Number.isFinite(upToSeq) || upToSeq < 0) return
+      const state = harvestChains.get(sessionId)
+      if (state && state.inflight) {
+        state.pendingSeq = Math.max(state.pendingSeq === null ? -1 : state.pendingSeq, upToSeq)
+        return
+      }
+      const inflight = runHarvestOnce(session, upToSeq)
+        .catch(() => {})
+        .finally(() => {
+          const current = harvestChains.get(sessionId)
+          if (current && current.pendingSeq !== null) {
+            const nextSeq = current.pendingSeq
+            harvestChains.set(sessionId, { inflight: null, pendingSeq: null })
+            enqueueHarvest(sessionId, session, nextSeq)
+          } else {
+            harvestChains.delete(sessionId)
+          }
+        })
+      harvestChains.set(sessionId, { inflight, pendingSeq: null })
+    }
+
+    agentCtx.effect(() =>
+      agentCtx.on('session/event', (session, event) => {
+        try {
+          if (!session || !event || typeof event.type !== 'string') return
+          const sessionId = String(session.id || '')
+          if (!sessionId) return
+          if (event.type === 'turn/end') {
+            // Compaction is running: skip so the compaction/end enqueue covers
+            // the whole range instead of racing an in-flight distill.
+            if (!compactingSessions.has(sessionId)) enqueueHarvest(sessionId, session, Number(event.seq))
+          } else if (event.type === 'compaction/start') {
+            compactingSessions.add(sessionId)
+          } else if (event.type === 'compaction/end') {
+            compactingSessions.delete(sessionId)
+            enqueueHarvest(sessionId, session, Number(event.seq))
+          }
+        } catch (error) {
+          ready
+            .then((kernel) => {
+              try {
+                const sessionId = session && session.id ? String(session.id) : ''
+                const binding = sessionId ? kernel.memoryHarvest.sessionBinding(sessionId) : null
+                logHarvestEvent(kernel, binding, kernel.identity.resolveActor('pm'), 'memory-harvest-error', `会话采集监听器异常：${String((error && error.message) || error)}`, {
+                  sessionId,
+                })
+              } catch {
+                /* never throw */
+              }
+            })
+            .catch(() => {})
+        }
+      }),
+    )
   }
 
   // A bound session can be resumed by the host itself (page reload, app

@@ -17,6 +17,8 @@ import { recordAudit } from '../core.mjs'
 import { extractDocumentText } from './knowledge.mjs'
 import { listUploadedDocs, workspaceOf } from './project-docs.mjs'
 import { memorySearch, isMemoryDocPath } from './memory-search.mjs'
+import { listFeatures } from './feature-index.mjs'
+import { listFacts, isCitableFact } from './memory-facts.mjs'
 
 export const SOURCE_ORIGINS = [
   { value: 'upload', label: '上传资料' },
@@ -61,7 +63,7 @@ const MAX_CHUNK_CHARS = 1400
 const MAX_CHUNKS_PER_SOURCE = 300
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'])
 const PAGE_STATUSES_SET = new Set(WIKI_PAGE_STATUSES.map((item) => item.value))
-const NODE_TYPES = new Set(['product', 'module', 'feature', 'term', 'rule', 'role', 'system', 'document', 'page', 'requirement'])
+const NODE_TYPES = new Set(['product', 'module', 'feature', 'term', 'rule', 'role', 'system', 'document', 'page', 'requirement', 'fact'])
 const EDGE_RELATIONS = new Set(['contains', 'depends_on', 'integrates_with', 'implements', 'mentions', 'defines', 'conflicts_with', 'derived_from', 'related_to'])
 const STRUCTURAL_RELATIONS = new Set(['contains', 'depends_on', 'integrates_with', 'implements'])
 // Bump when extraction/chunking rules change; sources indexed by an older
@@ -1551,50 +1553,101 @@ export function askKnowledge(projectId, { question = '', applicationId = '', con
     }
     for (const page of [...pages, ...expanded].slice(0, 5)) {
       const source = page.summary && page.summary.includes(q) ? page.summary : page.content_md
+      const quote = findSnippet(source, q, 70)
       citations.push({
         type: 'page',
         pageId: page.page_id,
         title: page.title,
         version: page.version,
-        quote: findSnippet(source, q, 70),
+        quote,
         shared: page.shared || false,
       })
-      answerParts.push(`- 《${page.title}》：${findSnippet(source, q, 70).trim()}`)
+      answerParts.push(`- 《${page.title}》：${quote.trim()}`)
     }
-    confidence = pages.length >= 2 ? 0.85 : 0.7
   }
-  if (!citations.length) {
-    let chunks = chunkRowsForQa(projectId, q, applicationId)
-    if (!chunks.length && recentContext.length) {
-      for (const contextQuestion of recentContext) {
-        chunks = chunkRowsForQa(projectId, contextQuestion, applicationId)
-        if (chunks.length) { usedContext = true; break }
-      }
+  // Memory tier: confirmed facts and active memory docs answer as read-only
+  // virtual citations; stale hits never become determinate evidence.
+  const memoryHits = memorySearch(projectId, { q, applicationId, limit: 5 })
+  const freshMemory = memoryHits.filter((hit) => !hit.stale)
+  const staleMemory = memoryHits.filter((hit) => hit.stale)
+  for (const hit of freshMemory) {
+    if (hit.type === 'memory-doc') {
+      citations.push({
+        type: 'memory-doc',
+        relPath: hit.relPath,
+        kind: hit.kind,
+        version: hit.version,
+        hash: hit.hash,
+        heading: hit.heading,
+        title: hit.title,
+        quote: hit.snippet,
+      })
+      answerParts.push(`- 《${hit.title}》${hit.heading ? `（${hit.heading}）` : ''}：${String(hit.snippet || '').trim()}`)
+    } else {
+      citations.push({
+        type: 'memory-fact',
+        factId: hit.factId,
+        kind: hit.kind,
+        factType: hit.factType,
+        updatedAt: hit.updatedAt,
+        source: hit.source,
+        quote: hit.snippet,
+      })
+      answerParts.push(`- 已确认事实：${String(hit.snippet || '').trim()}`)
     }
-    if (chunks.length) {
-      for (const chunk of chunks.slice(0, 4)) {
-        citations.push({
-          type: 'chunk',
-          sourceId: chunk.source_id,
-          title: chunk.title || chunk.rel_path.split('/').pop(),
-          relPath: chunk.rel_path,
-          heading: chunk.heading || '',
-          quote: findSnippet(chunk.text, q, 70),
-        })
-        answerParts.push(`- ${chunk.title || chunk.rel_path}${chunk.heading ? `（${chunk.heading}）` : ''}：${findSnippet(chunk.text, q, 70).trim()}`)
-      }
-      confidence = usedContext ? 0.5 : 0.55
+  }
+  // Chunk tier: fallback without pages, additional evidence otherwise.
+  let chunks = chunkRowsForQa(projectId, q, applicationId)
+  if (!chunks.length && recentContext.length) {
+    for (const contextQuestion of recentContext) {
+      chunks = chunkRowsForQa(projectId, contextQuestion, applicationId)
+      if (chunks.length) { usedContext = true; break }
+    }
+  }
+  if (chunks.length) {
+    const quoted = new Set(citations.map((citation) => String(citation.quote || '').trim()))
+    for (const chunk of chunks.slice(0, 4)) {
+      const quote = findSnippet(chunk.text, q, 70)
+      if (quoted.has(quote.trim())) continue
+      quoted.add(quote.trim())
+      citations.push({
+        type: 'chunk',
+        sourceId: chunk.source_id,
+        title: chunk.title || chunk.rel_path.split('/').pop(),
+        relPath: chunk.rel_path,
+        heading: chunk.heading || '',
+        quote,
+      })
+      answerParts.push(`- ${chunk.title || chunk.rel_path}${chunk.heading ? `（${chunk.heading}）` : ''}：${quote.trim()}`)
     }
   }
   const covered = Boolean(citations.length)
+  if (covered) {
+    if (pages.length) confidence = pages.length >= 2 ? 0.85 : 0.7
+    else if (chunks.length) confidence = usedContext ? 0.5 : 0.55
+    else confidence = freshMemory.some((hit) => hit.type === 'memory-fact') ? 0.7 : 0.6
+  }
   let answer
   if (covered) {
-    answer = (usedContext ? '结合会话上文与知识库内容：\n' : '根据知识库中的页面与原文片段：\n') + answerParts.join('\n')
+    const prefix = usedContext
+      ? '结合会话上文与知识库内容：\n'
+      : (pages.length || chunks.length) ? '根据知识库中的页面与原文片段：\n' : '根据项目记忆中的已确认内容：\n'
+    answer = prefix + answerParts.join('\n')
   } else {
     answer = '知识库未覆盖：现有页面与源文档不足以回答该问题。'
     const topics = q.split(/[，,。\s]+/).filter((token) => token.length >= 2).slice(0, 3)
     gaps.push(...topics.map((topic) => ({ topic, suggestion: `建议补充与「${topic}」相关的功能清单、操作手册或需求规格说明书` })))
+    for (const hit of staleMemory.slice(0, 2)) {
+      const topic = hit.title || hit.factId || q.slice(0, 20)
+      if (gaps.some((gap) => gap.topic === topic)) continue
+      gaps.push({ topic, suggestion: '记忆中存在相关但已失效（stale）的内容，请确认或重新沉淀后再作为依据' })
+    }
   }
+  // Stable citation numbering follows the retrieval order (pages, memory, chunks).
+  citations.forEach((citation, index) => {
+    citation.id = `C${index + 1}`
+    citation.stale = false
+  })
   const id = uid('KBQ-')
   run(
     `INSERT INTO knowledge_qa (id, project_id, application_id, question, answer, citations_json, confidence, gaps_json, created_by, created_at, conversation_id)
@@ -1622,7 +1675,24 @@ export function askKnowledge(projectId, { question = '', applicationId = '', con
     payload: { qaId: id, conversationId: conversation.id, citations: citations.length, confidence, gaps: gapRows.length },
     actorId: actor && actor.id ? actor.id : null,
   })
-  return { id, conversationId: conversation.id, question: q, answer, citations, confidence, covered, gaps: gapRows, usedContext }
+  const typeCounts = { page: 0, 'memory-doc': 0, 'memory-fact': 0, chunk: 0 }
+  for (const citation of citations) {
+    if (typeCounts[citation.type] !== undefined) typeCounts[citation.type] += 1
+  }
+  logEvent({
+    projectId, requirementId: null, type: 'kb-citation',
+    message: '知识问答引用统计',
+    payload: { qaId: id, covered, citationCount: citations.length, typeCounts, staleFiltered: staleMemory.length },
+    actorId: actor && actor.id ? actor.id : null,
+  })
+  const synthesis = {
+    allowed: covered,
+    citationIds: covered ? citations.map((citation) => citation.id) : [],
+    instruction: covered
+      ? '仅依据上述引用综合回答，逐句在句末标注引用编号 [C#]（如 [C1]）；引用未覆盖的内容如实说明未覆盖，不要编造。'
+      : '知识库未覆盖该问题：如实回复未覆盖与缺口，不要给出无引用的结论。',
+  }
+  return { id, conversationId: conversation.id, question: q, answer, citations, confidence, covered, gaps: gapRows, usedContext, synthesis }
 }
 
 export function listAskConversations(projectId) {
@@ -1715,17 +1785,127 @@ export function createGapJob(projectId, gapId, actor) {
 /* Knowledge graph                                                     */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Read-only virtual nodes merged into graph results: implemented features
+ * from the feature index and confirmed citable facts. Nothing here writes
+ * kg_nodes / kg_edges; virtual ids are `feature:<featureId>` / `fact:<factId>`.
+ */
+function virtualGraphNodes(projectId) {
+  const nodes = []
+  const edges = []
+  for (const feature of listFeatures(projectId, { status: 'implemented' })) {
+    const nodeId = `feature:${feature.id}`
+    nodes.push({
+      id: nodeId,
+      type: 'feature',
+      name: feature.name,
+      refId: feature.id,
+      meta: {
+        module: feature.module || null,
+        sourceRef: feature.sourceRef || null,
+        baselineVersion: feature.baselineVersion,
+        applicationId: feature.applicationId,
+        factId: feature.factId,
+      },
+      virtual: true,
+    })
+    if (feature.applicationId) {
+      const product = get('SELECT id FROM kg_nodes WHERE project_id = ? AND type = ? AND ref_id = ? LIMIT 1', projectId, 'product', feature.applicationId)
+      if (product) {
+        edges.push({
+          id: `virtual:${product.id}:${nodeId}`,
+          from: product.id,
+          to: nodeId,
+          relation: 'contains',
+          evidence: feature.sourceRef || null,
+          confidence: 1,
+          virtual: true,
+        })
+      }
+    }
+  }
+  const facts = listFacts(projectId, { status: 'confirmed', limit: 500 }).items.filter(isCitableFact)
+  for (const fact of facts) {
+    const nodeId = `fact:${fact.id}`
+    nodes.push({
+      id: nodeId,
+      type: 'fact',
+      name: String(fact.statement || '').split(/\r?\n/)[0].slice(0, 40),
+      refId: fact.id,
+      meta: {
+        kind: fact.kind,
+        factType: fact.factType,
+        updatedAt: fact.updatedAt,
+        source: fact.source,
+        applicationId: fact.applicationId || null,
+        confidence: fact.confidence,
+      },
+      virtual: true,
+    })
+    const relPath = fact.source && fact.source.relPath
+    if (relPath) {
+      const doc = all('SELECT * FROM kg_nodes WHERE project_id = ? AND type = ?', projectId, 'document')
+        .find((node) => safeJson(node.meta_json, {}).relPath === relPath)
+      if (doc) {
+        edges.push({
+          id: `virtual:${nodeId}:${doc.id}`,
+          from: nodeId,
+          to: doc.id,
+          relation: 'derived_from',
+          evidence: fact.source.quote || null,
+          confidence: fact.confidence,
+          virtual: true,
+        })
+      }
+    }
+  }
+  return { nodes, edges }
+}
+
 export function knowledgeGraph(projectId, { seed = '', depth = 1, types = '' } = {}) {
-  const typeFilter = String(types || '').split(',').filter((item) => NODE_TYPES.has(item))
+  const rawTypes = String(types || '').split(',').map((item) => item.trim()).filter(Boolean)
+  const typeFilter = rawTypes.filter((item) => NODE_TYPES.has(item))
+  const virtualRequested = typeFilter.includes('feature') || typeFilter.includes('fact')
   const maxDepth = Math.min(Math.max(Number(depth) || 1, 1), 2)
   let nodes
   let edges
+  let virtual = false
   if (!seed) {
     nodes = all('SELECT * FROM kg_nodes WHERE project_id = ? LIMIT 300', projectId)
     edges = all('SELECT * FROM kg_edges WHERE project_id = ? LIMIT 500', projectId)
   } else {
-    const seedNode = get('SELECT * FROM kg_nodes WHERE project_id = ? AND (id = ? OR name = ? OR ref_id = ?)', projectId, String(seed), String(seed), String(seed))
-    if (!seedNode) return { seed, nodes: [], edges: [], empty: true }
+    const seedValue = String(seed)
+    const seedNode = get('SELECT * FROM kg_nodes WHERE project_id = ? AND (id = ? OR name = ? OR ref_id = ?)', projectId, seedValue, seedValue, seedValue)
+    if (!seedNode) {
+      const virtualGraph = virtualGraphNodes(projectId)
+      const virtualNode = virtualGraph.nodes.find((node) => node.id === seedValue || node.refId === seedValue)
+      if (!virtualNode) return { seed, nodes: [], edges: [], empty: true }
+      const ids = new Set([virtualNode.id])
+      const seedNodes = [virtualNode]
+      const seedEdges = virtualGraph.edges.filter((edge) => edge.from === virtualNode.id || edge.to === virtualNode.id)
+      for (const edge of seedEdges) {
+        const other = edge.from === virtualNode.id ? edge.to : edge.from
+        if (ids.has(other)) continue
+        const row = get('SELECT * FROM kg_nodes WHERE id = ?', other)
+        if (row) {
+          ids.add(other)
+          seedNodes.push({ id: row.id, type: row.type, name: row.name, refId: row.ref_id || null, meta: safeJson(row.meta_json, {}) })
+        }
+      }
+      return {
+        seed: seedValue,
+        nodes: seedNodes.map((node) => ({
+          id: node.id, type: node.type, name: node.name, refId: node.refId ?? node.ref_id ?? null,
+          meta: node.meta || safeJson(node.meta_json, {}),
+          ...(node.virtual ? { virtual: true } : {}),
+        })),
+        edges: seedEdges.map((edge) => ({
+          id: edge.id, from: edge.from, to: edge.to, relation: edge.relation,
+          evidence: edge.evidence || '', confidence: edge.confidence, createdAt: null, virtual: true,
+        })),
+        virtual: true,
+      }
+    }
     const nodeIds = new Set([seedNode.id])
     let frontier = [seedNode.id]
     for (let step = 0; step < maxDepth; step += 1) {
@@ -1755,15 +1935,40 @@ export function knowledgeGraph(projectId, { seed = '', depth = 1, types = '' } =
     const kept = new Set(edges.flatMap((edge) => [edge.from_node, edge.to_node]))
     nodes = nodes.filter((node) => kept.has(node.id))
   }
+  if (virtualRequested) {
+    const virtualGraph = virtualGraphNodes(projectId)
+    const selected = virtualGraph.nodes.filter((node) => typeFilter.includes(node.type))
+    const virtualIds = new Set(selected.map((node) => node.id))
+    const present = new Set([...nodes.map((node) => node.id), ...virtualIds])
+    const extraPersisted = []
+    const selectedEdges = virtualGraph.edges.filter((edge) => {
+      if (!virtualIds.has(edge.from) && !virtualIds.has(edge.to)) return false
+      for (const endpoint of [edge.from, edge.to]) {
+        if (present.has(endpoint)) continue
+        const row = get('SELECT * FROM kg_nodes WHERE id = ?', endpoint)
+        if (!row) return false
+        present.add(endpoint)
+        extraPersisted.push({ id: row.id, type: row.type, name: row.name, refId: row.ref_id || null, meta: safeJson(row.meta_json, {}) })
+      }
+      return true
+    })
+    nodes = [...nodes, ...extraPersisted, ...selected]
+    edges = [...edges, ...selectedEdges]
+    virtual = true
+  }
   return {
     seed: seed || null,
     nodes: nodes.map((node) => ({
-      id: node.id, type: node.type, name: node.name, refId: node.ref_id || null, meta: safeJson(node.meta_json, {}),
+      id: node.id, type: node.type, name: node.name, refId: node.refId ?? node.ref_id ?? null,
+      meta: node.meta || safeJson(node.meta_json, {}),
+      ...(node.virtual ? { virtual: true } : {}),
     })),
     edges: edges.map((edge) => ({
-      id: edge.id, from: edge.from_node, to: edge.to_node, relation: edge.relation,
-      evidence: edge.evidence || '', confidence: edge.confidence, createdAt: edge.created_at,
+      id: edge.id, from: edge.from_node || edge.from, to: edge.to_node || edge.to, relation: edge.relation,
+      evidence: edge.evidence || '', confidence: edge.confidence, createdAt: edge.created_at || null,
+      ...(edge.virtual ? { virtual: true } : {}),
     })),
+    ...(virtual ? { virtual: true } : {}),
   }
 }
 

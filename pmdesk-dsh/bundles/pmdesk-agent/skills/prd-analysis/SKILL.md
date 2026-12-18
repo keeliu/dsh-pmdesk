@@ -16,7 +16,7 @@ description: "需求结构化分析：按业务建模、领域建模与数据流
 - `pmdesk_query kind=applications`：项目应用清单（名称、类型、状态）与项目系统范围。
 - `pmdesk_query kind=knowledge`：产品基线、相邻需求文档，用于引用现状而不是猜测。
 - `pmdesk_query kind=memory`：项目画像、产品基线、设计规范的当前索引与正文，先读再分析。
-- `pmdesk_kb`：知识库检索。分析前先用 `op=search`（主题/应用/页面类型）或 `op=pages` 查已发布 Wiki 页面与源文档，必要时 `op=ask` 直接查结论、`op=ontology` 查实体/关系词表与能力问题清单。
+- `pmdesk_kb`：知识库检索。分析前先用 `op=search`（主题/应用/页面类型）或 `op=pages` 查已发布 Wiki 页面与源文档，必要时 `op=ask` 直接查结论、`op=ontology` 查实体/关系词表与能力问题清单。op=ask 综合时仅依据返回 citations 逐句标注 [C#]，covered 为 false 时如实说明未覆盖。
 
 ## 输出结构
 
@@ -58,7 +58,31 @@ description: "需求结构化分析：按业务建模、领域建模与数据流
   "acceptance": ["整体验收口径"],
   "diagramPlan": [
     {"type": "business|function|dataflow|architecture|sequence", "title": "图题", "scenario": "该图要表达的业务场景", "refs": ["functions:导入客户资料"]}
-  ]
+  ],
+  "impact": {
+    "applications": [
+      {
+        "applicationId": "应用 id（新登记应用可用 applicationName）",
+        "changes": [
+          {
+            "module": "所属模块",
+            "functionName": "功能名",
+            "changeType": "new|modify|reuse|deprecate",
+            "featureId": "reuse/modify/deprecate 必填：功能索引条目 id",
+            "description": "变更说明",
+            "evidence": [{"type": "feature|fact|wiki|doc|kb|qa", "ref": "feature:ID / fact:ID / wiki:ID@vN / doc:relPath / page:ID / source:ID / memory-doc:relPath / memory-fact:ID", "version": 1, "hash": "…", "quote": "…", "confidence": 0.9}],
+            "status": "confirmed|pending",
+            "reason": "status=pending 且无证据时必填"
+          }
+        ],
+        "externalSystems": [{"name": "外部系统", "direction": "入/出/双向", "changeType": "new|modify|reuse|deprecate", "description": "…", "evidence": [], "status": "confirmed|pending"}],
+        "noImpactReason": "本需求不涉及该产品时的说明（须附 evidence）",
+        "evidence": []
+      }
+    ],
+    "risks": [{"description": "风险描述", "impact": "影响说明", "status": "…"}],
+    "pending": [{"description": "待确认事项", "reason": "原因", "applicationId": "…"}]
+  }
 }
 ```
 
@@ -75,6 +99,9 @@ description: "需求结构化分析：按业务建模、领域建模与数据流
 9. `diagramPlan` 至少给出本需求需要的图（业务、功能、数据、架构、时序中实际需要的类型），`refs` 必须能在本版本分析中解析；流程图按此计划逐张生成。
 10. 分析 JSON 记录 `memoryRefs`：实际读取并采用的项目记忆，形如 `[{"kind":"profile","version":3},{"kind":"baseline","version":2}]`；未读取的记忆不要写。
 11. 先检索知识库再分析：用 `pmdesk_kb` 检索与需求主题相关的已发布页面与源文档，命中的结论纳入 `description` 与相关条目并标注来源（页面标题或文档 relPath）；分析结论与已发布页面冲突时以页面为准，并提示用户可发起 `request_wiki_compile` 更新页面或 `archive_wiki_page` 归档过期页面，不静默覆盖；知识库未覆盖的主题如实说明并建议补充资料。
+12. 影响面 `impact` 逐产品覆盖：涉及应用每个产品一条 `applications` 条目；无变更的产品写 `noImpactReason` 并附证据，无依据的无影响声明按待确认处理（写进 `pending` 或提示补充依据）。
+13. `changeType` 只限 `new|modify|reuse|deprecate`；`reuse/modify/deprecate` 必须带 `featureId` 且该功能属于该产品、状态为已实现；`new` 必须写 `functionName/module/description`，不得引用不匹配的 `featureId`，与现有已实现功能同名或高度相似会被提示确认是否复用。
+14. `status='confirmed'` 的变更必须至少一条可解析证据；证据 `ref` 从 `pmdesk_query kind=impact` 候选与上下文包中取（`feature:ID`/`fact:ID`/`wiki:ID@vN` 等），不编造 id。`fact` 证据须已确认非失效；`wiki` 须已发布且版本匹配；`doc` 须与当前版本/哈希一致；`qa` 置信度低于 0.6 会被降级为待确认。`status='pending'` 允许无证据但必须写 `reason`。
 
 ## DSH 运行适配
 

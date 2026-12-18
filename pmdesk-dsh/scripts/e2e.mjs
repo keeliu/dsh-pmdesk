@@ -738,6 +738,190 @@ record(
   `status=${batchMilestone.status} succeeded=${batchMilestone.body?.succeeded} failed=${batchMilestone.body?.failed}`,
 )
 
+// --- DSH 原生记忆：事实提案/确认、问答引用与隔离、上线回写、指标 -----------
+const memoryMeta = await call('GET', `/projects/${newProjectId}/memory/fact-meta`)
+record(
+  'fact meta exposes scopes, fact types and kinds',
+  memoryMeta.status === 200 && Array.isArray(memoryMeta.body?.scopes) && Array.isArray(memoryMeta.body?.factTypes) && Array.isArray(memoryMeta.body?.kinds),
+  `scopes=${(memoryMeta.body?.scopes || []).length} types=${(memoryMeta.body?.factTypes || []).length} kinds=${(memoryMeta.body?.kinds || []).length}`,
+)
+
+const memorySnapshot = await call('GET', `/projects/${newProjectId}/memory`)
+record(
+  'the project memory snapshot exposes docs, fact partitions and stale kinds',
+  memorySnapshot.status === 200 && Array.isArray(memorySnapshot.body?.memory) && Boolean(memorySnapshot.body?.snapshot) && Array.isArray(memorySnapshot.body?.stale),
+  `docs=${(memorySnapshot.body?.memory || []).length} stale=${(memorySnapshot.body?.stale || []).length}`,
+)
+
+const factStatement = `电子归档以客户编号为归档主键（e2e 归档口径 ${suffix}）`
+const factPayload = {
+  scope: 'project',
+  kind: 'glossary',
+  factType: 'term',
+  subject: '电子归档',
+  predicate: '归档主键',
+  object: '客户编号',
+  statement: factStatement,
+  source: { type: 'document', relPath: `需求/${freshCode || freshRequirementId}` },
+}
+const factProposal = await call('POST', `/projects/${newProjectId}/memory/facts`, { facts: [factPayload] })
+const factId = factProposal.body?.items?.[0]?.id
+record(
+  'a candidate fact is proposed with a document source',
+  factProposal.status === 201 && factProposal.body?.inserted === 1 && Boolean(factId),
+  `id=${text(factId ?? factProposal.body)}`,
+)
+
+const factDuplicate = await call('POST', `/projects/${newProjectId}/memory/facts`, { facts: [factPayload] })
+record(
+  're-proposing the same statement reports a duplicate',
+  factDuplicate.status === 201 && factDuplicate.body?.inserted === 0 && factDuplicate.body?.duplicates === 1,
+  `inserted=${factDuplicate.body?.inserted} duplicates=${factDuplicate.body?.duplicates}`,
+)
+
+const factConflict = await call('POST', `/projects/${newProjectId}/memory/facts`, {
+  facts: [{ ...factPayload, object: '合同编号', statement: `电子归档以合同编号为归档主键（e2e 归档口径 ${suffix}）` }],
+})
+record(
+  'a rival statement for the same subject forms a conflict group',
+  factConflict.status === 201 && (factConflict.body?.conflicts || []).length >= 1,
+  `conflicts=${(factConflict.body?.conflicts || []).length}`,
+)
+
+const factDecide = await call('POST', `/projects/${newProjectId}/memory/facts/decide`, { ids: [factId], decision: 'adopt' })
+record(
+  'a candidate fact is adopted into confirmed memory',
+  factDecide.status === 200 && (factDecide.body?.results || []).some((item) => item.id === factId && item.status === 'confirmed'),
+  text(factDecide.body?.results ?? factDecide.body),
+)
+
+const guestDecide = await call('POST', `/projects/${newProjectId}/memory/facts/decide`, { ids: [factId], decision: 'reject' }, 'guest')
+record('guests cannot decide memory facts', guestDecide.status === 403 && guestDecide.body?.code === 'FORBIDDEN', `status=${guestDecide.status}`)
+
+const confirmedFacts = await call('GET', `/projects/${newProjectId}/memory/facts?status=confirmed`)
+record(
+  'confirmed facts are listed',
+  confirmedFacts.status === 200 && (confirmedFacts.body?.items || []).some((item) => item.id === factId),
+  `count=${(confirmedFacts.body?.items || []).length}`,
+)
+
+const askQuestion = `电子归档主键怎么定 ${suffix}`
+const ask = await call('POST', `/projects/${newProjectId}/knowledge/ask`, { question: askQuestion })
+const askCitations = ask.body?.citations || []
+record(
+  'knowledge ask mixes memory docs and the confirmed fact in citations',
+  ask.status === 200 && askCitations.some((item) => item.type === 'memory-doc') && askCitations.some((item) => item.type === 'memory-fact' && item.factId === factId),
+  `citations=${askCitations.length}`,
+)
+record(
+  'the ask answer is grounded in project memory',
+  ask.status === 200 && /根据项目记忆/.test(String(ask.body?.answer || '')),
+  String(ask.body?.answer || '').slice(0, 40),
+)
+
+const foreignAsk = await call('POST', `/projects/${projectId}/knowledge/ask`, { question: askQuestion })
+record(
+  "another project cannot cite this project's facts",
+  foreignAsk.status === 200 && !(foreignAsk.body?.citations || []).some((item) => item.factId === factId),
+  `citations=${(foreignAsk.body?.citations || []).length}`,
+)
+
+const kbSources = await call('GET', `/projects/${newProjectId}/knowledge/sources`)
+record(
+  'memory facts and docs never surface as knowledge sources',
+  kbSources.status === 200 && !(kbSources.body?.sources || []).some((item) => /产品记忆|项目画像|决策记录|术语表/.test(`${item.title || ''}${item.relPath || ''}`)),
+  `sources=${(kbSources.body?.sources || []).length}`,
+)
+
+const supersede = await call('POST', `/projects/${newProjectId}/memory/facts/${factId}/supersede`, { supersededBy: null })
+record('a superseded fact leaves active memory', supersede.status === 200 && supersede.body?.status === 'superseded', `status=${text(supersede.body?.status)}`)
+
+const askAfter = await call('POST', `/projects/${newProjectId}/knowledge/ask`, { question: askQuestion })
+record(
+  'a superseded fact no longer answers questions',
+  askAfter.status === 200 && !(askAfter.body?.citations || []).some((item) => item.factId === factId),
+  `citations=${(askAfter.body?.citations || []).length}`,
+)
+
+const crmApp = await call('POST', `/projects/${newProjectId}/applications`, { name: 'CRM', type: 'pc-web' })
+const appId = crmApp.body?.application?.id
+record('an application is registered as a writeback target', crmApp.status === 201 && Boolean(appId), `id=${text(appId ?? crmApp.body)}`)
+
+const fnWithApp = await call('POST', `/requirements/${freshRequirementId}/functions`, { name: `客户同步 ${suffix}`, appId })
+record(
+  'a function point links to the application',
+  fnWithApp.status === 201 && fnWithApp.body?.function?.appId === appId,
+  `code=${text(fnWithApp.body?.function?.code)}`,
+)
+
+const writeback = await call('POST', `/projects/${newProjectId}/memory/writebacks`, { requirementId: freshRequirementId, reason: 'e2e 上线回写' })
+const writebackId = writeback.body?.writeback?.id
+record(
+  'a launch writeback carries iteration, version and change reason',
+  writeback.status === 200 && Boolean(writebackId) && writeback.body?.writeback?.iterationId === freshIterationId &&
+    (writeback.body?.writeback?.facts || []).length >= 1 && (writeback.body?.writeback?.features || []).length >= 1,
+  `iteration=${text(writeback.body?.writeback?.iterationId)} facts=${(writeback.body?.writeback?.facts || []).length} features=${(writeback.body?.writeback?.features || []).length}`,
+)
+
+const writebackAgain = await call('POST', `/projects/${newProjectId}/memory/writebacks`, { requirementId: freshRequirementId, reason: '' })
+record(
+  'an open writeback is reused instead of duplicated',
+  writebackAgain.status === 200 && writebackAgain.body?.existing === true,
+  `existing=${text(writebackAgain.body?.existing)}`,
+)
+
+const wbByIteration = await call('GET', `/projects/${newProjectId}/memory/writebacks?iterationId=${freshIterationId}`)
+record(
+  'writebacks filter by iteration',
+  wbByIteration.status === 200 && (wbByIteration.body?.writebacks || []).some((item) => item.id === writebackId),
+  `count=${(wbByIteration.body?.writebacks || []).length}`,
+)
+
+const wbGuest = await call('POST', `/projects/${newProjectId}/memory/writebacks`, { requirementId: freshRequirementId }, 'guest')
+record('guests cannot generate writebacks', wbGuest.status === 403, `status=${wbGuest.status}`)
+
+const wbDecide = await call('POST', `/projects/${newProjectId}/memory/writebacks/${writebackId}/decide`, { decision: 'confirm' })
+record(
+  'confirming a writeback adopts its facts as implemented',
+  wbDecide.status === 200 && wbDecide.body?.writeback?.status === 'confirmed' &&
+    (wbDecide.body?.results || []).every((item) => item.status === 'confirmed'),
+  `results=${(wbDecide.body?.results || []).length}`,
+)
+
+const reqEvents = await call('GET', `/requirements/${freshRequirementId}/events`)
+record(
+  'the writeback proposal lands on the requirement timeline with iteration info',
+  (reqEvents.body?.events || []).some((item) => item.type === 'memory-writeback-proposed' && item.payload?.iterationId === freshIterationId),
+  `events=${(reqEvents.body?.events || []).length}`,
+)
+
+const metrics = await call('GET', `/projects/${newProjectId}/memory/metrics`)
+record(
+  'memory metrics aggregate context, harvest, tools and citations',
+  metrics.status === 200 && Boolean(metrics.body?.context) && Boolean(metrics.body?.harvest) && Array.isArray(metrics.body?.tools) && Boolean(metrics.body?.citations),
+  text(metrics.body),
+)
+record(
+  'metrics count kb citations by type',
+  (metrics.body?.citations?.byType || {})['memory-fact'] >= 1 && (metrics.body?.citations?.byType || {})['memory-doc'] >= 1,
+  text(metrics.body?.citations?.byType),
+)
+record(
+  'metrics report zeros for agent-side injections without a session',
+  metrics.body?.context?.injected === 0 && metrics.body?.harvest?.turnsProcessed === 0 && metrics.body?.citations?.invalid === 0,
+  `injected=${metrics.body?.context?.injected} invalid=${metrics.body?.citations?.invalid}`,
+)
+
+const rangedMetrics = await call('GET', `/projects/${newProjectId}/memory/metrics?from=2000-01-01&to=2000-01-02`)
+record(
+  'a metric range before any event reports zero',
+  rangedMetrics.status === 200 && Object.keys(rangedMetrics.body?.citations?.byType || {}).length === 0 && rangedMetrics.body?.context?.injected === 0,
+  `byType=${text(rangedMetrics.body?.citations?.byType)}`,
+)
+
+const guestMetrics = await call('GET', `/projects/${newProjectId}/memory/metrics`, undefined, 'guest')
+record('guests cannot read memory metrics', guestMetrics.status === 403 && guestMetrics.body?.code === 'FORBIDDEN', `status=${guestMetrics.status}`)
+
 console.log(`\n${passed} passed, ${failures.length} failed`)
 if (failures.length > 0) {
   for (const failure of failures) console.log(` - ${failure.name}: ${failure.detail}`)

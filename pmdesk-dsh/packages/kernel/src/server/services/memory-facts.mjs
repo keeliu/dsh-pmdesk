@@ -14,10 +14,12 @@ import { can, recordAudit } from '../core.mjs'
 import { projectWorkspaceRoot } from './workspace.mjs'
 import { APPLICATIONS_DIR } from './applications.mjs'
 import { upsertFeatureFromFact } from './feature-index.mjs'
+import { compactQuote, MIN_QUOTE_LENGTH, sessionBinding, verifySessionQuote } from './memory-harvest.mjs'
+import { MEMORY_KINDS } from './memory.mjs'
 
 export const FACT_SCOPES = ['user', 'project', 'product']
 export const FACT_TYPES = ['implemented', 'decided', 'constraint', 'term', 'preference', 'assumption', 'pending']
-export const FACT_KINDS = ['profile', 'system-index', 'baseline', 'integration', 'design-spec', 'decision', 'glossary', 'preference']
+export const FACT_KINDS = ['profile', 'system-index', 'baseline', 'integration', 'design-spec', 'decision', 'glossary', 'preference', 'iteration']
 export const SOURCE_TYPES = ['session', 'document', 'output', 'url', 'screenshot', 'memory']
 export const IMPLEMENTED_EVIDENCE = ['requirement', 'baseline', 'code', 'manual']
 
@@ -27,7 +29,7 @@ export const FACT_TYPE_LABELS = {
 }
 export const FACT_KIND_LABELS = {
   profile: '项目画像', 'system-index': '系统索引', baseline: '产品基线', integration: '集成关系',
-  'design-spec': '设计规范', decision: '决策', glossary: '术语', preference: '偏好',
+  'design-spec': '设计规范', decision: '决策', glossary: '术语', preference: '偏好', iteration: '迭代记忆',
 }
 export const FACT_STATUS_LABELS = {
   proposed: '待确认', confirmed: '已确认', rejected: '已拒绝', superseded: '已替代',
@@ -35,6 +37,14 @@ export const FACT_STATUS_LABELS = {
 
 const STATEMENT_LIMIT = 2000
 const FACT_DOC_KIND = 'facts'
+
+/**
+ * Project-level fact-derived document kinds: confirmed `decision` facts render
+ * into 决策记录.md, `glossary` facts into 术语表.md; everything else stays in
+ * the facts doc. Products never get these documents. The doc meta lives in
+ * MEMORY_KINDS (memory.mjs) — the single registry of memory documents.
+ */
+const FACT_DOC_EXTRA_KINDS = ['decision', 'glossary']
 
 function fail(status, message, code, details) {
   const error = new Error(message)
@@ -58,7 +68,7 @@ function strOrNull(value) {
 }
 
 /** Parse and validate a fact source. Returns null when no source is present. */
-function normalizeSource(raw) {
+function normalizeSource(raw, context = {}) {
   if (raw == null) return null
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     fail(400, '事实来源必须是对象', 'FACT_SOURCE_INVALID')
@@ -73,6 +83,7 @@ function normalizeSource(raw) {
     type,
     sessionId: strOrNull(raw.sessionId),
     messageId: strOrNull(raw.messageId),
+    turnId: normalizeTurnId(raw.turnId),
     relPath: strOrNull(raw.relPath),
     heading: strOrNull(raw.heading),
     quote: strOrNull(raw.quote),
@@ -85,7 +96,51 @@ function normalizeSource(raw) {
   if (source.evidence && !IMPLEMENTED_EVIDENCE.includes(source.evidence)) {
     fail(400, `已实现证据类型不在允许范围：${source.evidence}`, 'FACT_EVIDENCE_INVALID', { evidence: IMPLEMENTED_EVIDENCE })
   }
+  if (type === 'session') source.verified = verifySessionSource(source, context.projectId || null)
   return source
+}
+
+function normalizeTurnId(value) {
+  if (value === null || value === undefined || value === '') return null
+  const number = Number(value)
+  return Number.isInteger(number) && number >= 0 ? number : null
+}
+
+/**
+ * Session sources must be attributable to the current project and carry a
+ * locatable quote. Facts whose host session log is unavailable are kept with
+ * `verified: false` — they stay proposed/pending and are never citable.
+ */
+function verifySessionSource(source, projectId) {
+  const missing = []
+  if (!source.sessionId) missing.push('sessionId')
+  if (!source.messageId && source.turnId == null) missing.push('messageId 或 turnId')
+  if (missing.length) {
+    fail(400, `会话来源缺少定位字段：${missing.join('、')}`, 'FACT_SESSION_SOURCE_UNVERIFIED', { missing })
+  }
+  if (!source.quote || compactQuote(source.quote).length < MIN_QUOTE_LENGTH) {
+    fail(400, `会话来源的引用原话去空白后不得少于 ${MIN_QUOTE_LENGTH} 个字符`, 'FACT_SESSION_QUOTE_TOO_SHORT', { min: MIN_QUOTE_LENGTH })
+  }
+  if (!projectId) return false
+  const binding = sessionBinding(source.sessionId)
+  if (!binding || binding.projectId !== projectId) {
+    fail(400, '会话来源不属于当前项目，无法验证', 'FACT_SESSION_SOURCE_UNVERIFIED', {
+      sessionId: source.sessionId,
+      projectId,
+    })
+  }
+  const rows = all('SELECT message_id, text FROM session_message_log WHERE session_id = ? ORDER BY seq', source.sessionId)
+  if (rows.length === 0) return false
+  const candidates = source.messageId ? rows.filter((row) => row.message_id === source.messageId) : rows
+  const located = candidates.some((row) => verifySessionQuote(source.quote, row.text).ok)
+  if (!located) {
+    fail(400, '引用原话无法在会话日志中定位', 'FACT_SESSION_SOURCE_UNVERIFIED', {
+      sessionId: source.sessionId,
+      messageId: source.messageId,
+      quote: source.quote,
+    })
+  }
+  return true
 }
 
 /**
@@ -113,17 +168,29 @@ export function normalizeFact(input, { projectId, userId }) {
     object: strOrNull(input.object),
     statement,
     confidence: Math.min(Math.max(Number(input.confidence ?? 0) || 0, 0), 1),
-    source: normalizeSource(input.source),
+    source: normalizeSource(input.source, { projectId }),
   }
 
+  const iterationId = clean(input.iterationId, 60) || null
+  if (kind === 'iteration' && fact.scope !== 'project') {
+    fail(400, '迭代记忆只能为项目级', 'FACT_ITERATION_SCOPE_INVALID')
+  }
   if (fact.scope === 'user') {
     // Project facts must never leak into the user scope: any project or
     // product binding on a user-scope candidate is rejected.
-    if (input.projectId || input.applicationId || input.requirementId) {
+    if (input.projectId || input.applicationId || input.requirementId || iterationId) {
       fail(400, '项目事实不能保存为用户级记忆', 'FACT_USER_SCOPE_LEAK')
     }
   } else {
     if (!projectId) fail(400, '项目级与产品级事实需要项目上下文', 'FACT_PROJECT_REQUIRED')
+    if (kind === 'iteration' && !iterationId) {
+      fail(400, '迭代记忆需要迭代编号', 'FACT_ITERATION_REQUIRED')
+    }
+    if (iterationId) {
+      const iteration = get('SELECT id FROM iterations WHERE id = ? AND project_id = ?', iterationId, projectId)
+      if (!iteration) fail(404, '迭代不存在或不属于当前项目', 'FACT_ITERATION_NOT_FOUND', { iterationId })
+      fact.iterationId = iterationId
+    }
     fact.projectId = projectId
     if (fact.scope === 'product') {
       const applicationId = clean(input.applicationId, 60)
@@ -153,14 +220,25 @@ export function normalizeFact(input, { projectId, userId }) {
   return fact
 }
 
+function sessionRefOf(source) {
+  if (!source || source.type !== 'session' || !source.sessionId) return null
+  return {
+    sessionId: source.sessionId,
+    messageId: source.messageId || null,
+    turnId: source.turnId ?? null,
+  }
+}
+
 export function factView(row) {
   if (!row) return null
+  const source = row.source_json ? parseJson(row.source_json, null) : null
   return {
     id: row.id,
     scope: row.scope,
     userId: row.user_id || null,
     projectId: row.project_id || null,
     applicationId: row.application_id || null,
+    iterationId: row.iteration_id || null,
     kind: row.kind,
     kindLabel: FACT_KIND_LABELS[row.kind] || row.kind,
     factType: row.fact_type,
@@ -169,7 +247,8 @@ export function factView(row) {
     predicate: row.predicate || '',
     object: row.object || '',
     statement: row.statement,
-    source: row.source_json ? parseJson(row.source_json, null) : null,
+    source,
+    sessionRef: sessionRefOf(source),
     confidence: row.confidence,
     status: row.status,
     statusLabel: FACT_STATUS_LABELS[row.status] || row.status,
@@ -185,12 +264,15 @@ export function factView(row) {
 /**
  * A confirmed, non-stale fact with a valid source counts as citable evidence;
  * assumptions and pending items stay in their own partition. Facts whose
- * source file has gone missing (`source-missing`) are no longer evidence.
+ * source file has gone missing (`source-missing`) are no longer evidence, and
+ * session facts that the kernel could not verify against the host log never
+ * are either.
  */
 export function isCitableFact(view) {
   if (!view || view.status !== 'confirmed') return false
   if (view.freshness === 'stale' || view.freshness === 'source-missing') return false
   if (!view.source) return false
+  if (view.source.type === 'session' && view.source.verified !== true) return false
   if (view.factType === 'implemented' && !view.source.evidence) return false
   if (view.factType === 'assumption' || view.factType === 'pending') return false
   return true
@@ -306,10 +388,11 @@ export function proposeFacts(projectId, userId, role, facts) {
       const id = uid('MFT-')
       run(
         `INSERT INTO memory_facts
-          (id, scope, user_id, project_id, application_id, kind, fact_type, subject, predicate, object,
+          (id, scope, user_id, project_id, application_id, iteration_id, kind, fact_type, subject, predicate, object,
            statement, source_json, confidence, status, freshness, conflict_group, content_hash, valid_from, created_at, updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         id, fact.scope, fact.scope === 'user' ? userId : null, fact.projectId || null, fact.applicationId || null,
+        fact.iterationId || null,
         fact.kind, fact.factType, fact.subject, fact.predicate, fact.object,
         fact.statement, JSON.stringify(fact.source ?? {}), fact.confidence, 'proposed', 'fresh',
         conflictGroup, fact.contentHash, stamp, stamp, stamp,
@@ -327,7 +410,7 @@ export function proposeFacts(projectId, userId, role, facts) {
   return { inserted: inserted.length, duplicates: duplicates.length, conflicts, items: inserted }
 }
 
-export function listFacts(projectId, { scope = '', applicationId = '', kind = '', factType = '', status = '', keyword = '', limit = 100, offset = 0 } = {}) {
+export function listFacts(projectId, { scope = '', applicationId = '', iterationId = '', kind = '', factType = '', status = '', keyword = '', limit = 100, offset = 0 } = {}) {
   const where = ['project_id = ?']
   const args = [projectId]
   if (scope) {
@@ -337,6 +420,10 @@ export function listFacts(projectId, { scope = '', applicationId = '', kind = ''
   if (applicationId) {
     where.push('application_id = ?')
     args.push(applicationId)
+  }
+  if (iterationId) {
+    where.push('iteration_id = ?')
+    args.push(iterationId)
   }
   if (kind) {
     where.push('kind = ?')
@@ -437,6 +524,7 @@ export function decideFacts(projectId, actor, { ids, decision, edits } = {}) {
           confidence: edit.confidence ?? row.confidence,
           source: edit.source !== undefined ? edit.source : (row.source_json ? parseJson(row.source_json, null) : null),
           applicationId: row.application_id || edit.applicationId || undefined,
+          iterationId: row.iteration_id || edit.iterationId || undefined,
         }
         const normalized = normalizeFact({ ...merged, projectId: row.project_id || projectId }, { projectId: row.project_id || projectId, userId: actor.id })
         for (const field of ['kind', 'fact_type', 'subject', 'predicate', 'object', 'statement', 'source_json', 'confidence']) {
@@ -617,8 +705,9 @@ function factLine(item) {
 
 function renderMachineZone(projectId, applicationId, actor) {
   const scope = applicationId ? 'product' : 'project'
+  const kindExclude = applicationId ? '' : " AND kind NOT IN ('decision','glossary')"
   const rows = all(
-    `SELECT * FROM memory_facts WHERE project_id = ? AND scope = ? AND IFNULL(application_id,'') = ? AND status = 'confirmed'
+    `SELECT * FROM memory_facts WHERE project_id = ? AND scope = ? AND IFNULL(application_id,'') = ? AND status = 'confirmed'${kindExclude}
        ORDER BY kind, fact_type, created_at`,
     projectId, scope, applicationId || '',
   ).map(factView)
@@ -686,7 +775,7 @@ function renderMachineZone(projectId, applicationId, actor) {
 
   const historyRows = all(
     `SELECT h.*, f.statement FROM memory_fact_history h JOIN memory_facts f ON f.id = h.fact_id
-      WHERE f.project_id = ? AND f.scope = ? AND IFNULL(f.application_id,'') = ? ORDER BY h.created_at DESC LIMIT 30`,
+      WHERE f.project_id = ? AND f.scope = ? AND IFNULL(f.application_id,'') = ?${kindExclude} ORDER BY h.created_at DESC LIMIT 30`,
     projectId, scope, applicationId || '',
   )
   lines.push('## 变更记录', '')
@@ -703,31 +792,57 @@ function renderMachineZone(projectId, applicationId, actor) {
   return { lines, title }
 }
 
-function docRow(projectId, applicationId) {
+/** Machine zone for a dedicated project doc (决策记录 / 术语表). */
+function renderSingleKindZone(projectId, kind) {
+  const meta = MEMORY_KINDS[kind]
+  const rows = all(
+    `SELECT * FROM memory_facts WHERE project_id = ? AND scope = 'project' AND status = 'confirmed' AND kind = ?
+       ORDER BY fact_type, created_at`,
+    projectId, kind,
+  ).map(factView)
+  const lines = [`# ${meta.label}`, '']
+  const summary = rows.slice(0, 5).map((item) => item.statement.replace(/\s+/g, ' ').slice(0, 80))
+  lines.push(`> ${summary.length ? summary.join('；') : '尚无已确认事实'}`, '')
+  lines.push('<!-- machine:start -->', '')
+  const solid = rows.filter((item) => item.factType !== 'assumption' && item.factType !== 'pending')
+  if (solid.length) {
+    lines.push(kind === 'decision' ? '## 已确认决策' : '## 术语', '')
+    for (const item of solid) {
+      const stale = item.freshness === 'source-missing' ? '（来源失效）' : ''
+      lines.push(kind === 'glossary'
+        ? `- ${item.subject ? `${item.subject}：` : ''}${item.statement} — 来源：${sourceLabel(item.source)}${stale}`
+        : `- ${item.statement} — 来源：${sourceLabel(item.source)}${stale}`)
+    }
+    lines.push('')
+  }
+  const assumptions = rows.filter((item) => item.factType === 'assumption' || item.factType === 'pending')
+  if (assumptions.length) {
+    lines.push('## 假设与待核实', '')
+    for (const item of assumptions) lines.push(`- [${item.factTypeLabel}] ${item.statement}${item.source ? ` — 来源：${sourceLabel(item.source)}` : ''}`)
+    lines.push('')
+  }
+  lines.push('<!-- machine:end -->')
+  return { lines, title: meta.label }
+}
+
+function docRow(projectId, applicationId, kind = FACT_DOC_KIND) {
   return get(
     `SELECT * FROM project_memory_docs WHERE project_id = ? AND kind = ? AND IFNULL(application_id,'') = ? AND status <> 'superseded'
        ORDER BY version DESC LIMIT 1`,
-    projectId, FACT_DOC_KIND, applicationId || '',
+    projectId, kind, applicationId || '',
   ) || null
 }
 
-/**
- * Render confirmed facts into the machine zone of the scope's Markdown doc.
- * The manual zone survives; a file changed outside the system blocks the
- * overwrite and asks for an import instead.
- */
-export function renderFactsDoc(projectId, applicationId = null, actor, options = {}) {
+function renderDoc(projectId, kind, applicationId, relPath, title, lines, actor, options) {
   const root = projectWorkspaceRoot(projectId)
-  const relPath = factDocRelPath(projectId, applicationId)
   const absolute = path.resolve(root, relPath)
   const relative = path.relative(root, absolute)
   if (relative.startsWith('..') || path.isAbsolute(relative)) fail(400, '记忆文档路径越界', 'FACT_DOC_PATH_UNSAFE')
 
-  const { lines } = renderMachineZone(projectId, applicationId, actor)
   const machine = lines.join('\n')
   let manual = ''
   let previousMachine = null
-  const existingRow = docRow(projectId, applicationId)
+  const existingRow = docRow(projectId, applicationId, kind)
   let externallyModified = false
   if (fs.existsSync(absolute)) {
     const current = fs.readFileSync(absolute, 'utf8')
@@ -744,6 +859,7 @@ export function renderFactsDoc(projectId, applicationId = null, actor, options =
     return {
       blocked: 'external-modified',
       relPath,
+      kind,
       applicationId: applicationId || null,
       message: '记忆文档已在系统外被修改，未覆盖；请先在界面中导入为候选事实',
     }
@@ -758,19 +874,20 @@ export function renderFactsDoc(projectId, applicationId = null, actor, options =
     logEvent({
       projectId,
       type: 'memory-render-reconciled',
-      message: `事实文档机器区与事实不一致，已按事实重建：${relPath}`,
-      payload: { relPath, applicationId: applicationId || null, version: existingRow.version + 1 },
+      message: `${title}机器区与事实不一致，已按事实重建：${relPath}`,
+      payload: { relPath, applicationId: applicationId || null, kind, version: existingRow.version + 1 },
       actorId: actor && actor.id ? actor.id : null,
     })
   }
   const hash = hashOf(body)
   const stamp = now()
   const version = (existingRow ? existingRow.version : 0) + 1
+  const summary = lines.find((line) => line.startsWith('> '))?.slice(2, 160) || ''
   if (existingRow) {
     run(
       `UPDATE project_memory_docs SET version = ?, content_hash = ?, summary = ?, confirmed_at = ?, confirmed_by = ?, updated_at = ?, rel_path = ?
        WHERE id = ?`,
-      version, hash, lines.find((line) => line.startsWith('> '))?.slice(2, 160) || '', stamp,
+      version, hash, summary, stamp,
       actor && actor.id ? actor.id : null, stamp, relPath, existingRow.id,
     )
   } else {
@@ -778,12 +895,35 @@ export function renderFactsDoc(projectId, applicationId = null, actor, options =
       `INSERT INTO project_memory_docs
         (id, project_id, application_id, kind, title, rel_path, status, version, summary, content_hash, source_json, confirmed_at, confirmed_by, created_at, updated_at)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      uid('MEM-'), projectId, applicationId || null, FACT_DOC_KIND, applicationId ? '产品记忆' : '项目记忆',
-      relPath, 'active', version, lines.find((line) => line.startsWith('> '))?.slice(2, 160) || '',
+      uid('MEM-'), projectId, applicationId || null, kind, title,
+      relPath, 'active', version, summary,
       hash, JSON.stringify({ generatedFrom: 'memory_facts' }), stamp, actor && actor.id ? actor.id : null, stamp, stamp,
     )
   }
-  return { blocked: false, relPath, applicationId: applicationId || null, version, externallyModified: false }
+  return { blocked: false, relPath, kind, applicationId: applicationId || null, version, externallyModified: false }
+}
+
+/**
+ * Render confirmed facts into the machine zone of their target Markdown doc.
+ * Product scope keeps the single facts doc; project scope also renders the
+ * dedicated 决策记录 / 术语表 docs. Manual zones survive; a file changed
+ * outside the system blocks the overwrite and asks for an import instead.
+ * The returned object describes the primary facts doc.
+ */
+export function renderFactsDoc(projectId, applicationId = null, actor, options = {}) {
+  const { lines, title } = renderMachineZone(projectId, applicationId, actor)
+  const result = renderDoc(
+    projectId, FACT_DOC_KIND, applicationId, factDocRelPath(projectId, applicationId),
+    title, lines, actor, options,
+  )
+  if (!applicationId) {
+    for (const kind of FACT_DOC_EXTRA_KINDS) {
+      const meta = MEMORY_KINDS[kind]
+      const zone = renderSingleKindZone(projectId, kind)
+      renderDoc(projectId, kind, null, `${meta.dir}/${meta.file}`, meta.label, zone.lines, actor, options)
+    }
+  }
+  return result
 }
 
 function manualZoneOf(content) {

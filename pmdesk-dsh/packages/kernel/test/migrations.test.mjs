@@ -88,3 +88,13 @@ test('backfill fills a workspace path that was left empty', () => {
   const row = store.get('SELECT workspace_path FROM projects WHERE id = ?', project.id)
   assert.ok(row.workspace_path.endsWith(path.join('projects', project.id)))
 })
+
+test('the memory iteration migration lands and is recorded once', () => {
+  assert.ok(columns('memory_facts').includes('iteration_id'), 'memory_facts.iteration_id')
+  assert.ok(columns('memory_writebacks').includes('iteration_id'), 'memory_writebacks.iteration_id')
+  const indexes = store.all("SELECT name FROM sqlite_master WHERE type = 'index'").map((row) => row.name)
+  assert.ok(indexes.includes('idx_memory_facts_iteration'))
+  assert.ok(indexes.includes('idx_memory_writebacks_iteration'))
+  const rows = store.all("SELECT id FROM schema_migrations WHERE id = '2026-12-18-memory-iteration'")
+  assert.equal(rows.length, 1)
+})

@@ -54,6 +54,7 @@ function writebackView(row, projectId) {
     requirementId: row.requirement_id,
     requirementCode: row.requirement_code || null,
     version: row.version || null,
+    iterationId: row.iteration_id || null,
     status: row.status,
     statusLabel: WRITEBACK_STATUS_LABELS[row.status] || row.status,
     facts,
@@ -70,7 +71,7 @@ function writebackView(row, projectId) {
  * Build the write-back proposal for a released requirement. Idempotent: when
  * an open proposal already exists it is returned instead of regenerated.
  */
-export function generateLaunchWriteback(projectId, requirementId, actor) {
+export function generateLaunchWriteback(projectId, requirementId, actor, { reason = '' } = {}) {
   const req = get('SELECT * FROM requirements WHERE id = ? AND project_id = ?', requirementId, projectId)
   if (!req) fail(404, '需求不存在', 'WRITEBACK_REQUIREMENT_NOT_FOUND')
   const open = get(
@@ -80,6 +81,11 @@ export function generateLaunchWriteback(projectId, requirementId, actor) {
   if (open) return { existing: true, writeback: writebackView(open, projectId) }
 
   const code = req.code || req.id
+  const iteration = req.iteration_id
+    ? get('SELECT * FROM iterations WHERE id = ? AND project_id = ?', req.iteration_id, projectId)
+    : null
+  const iterationId = iteration ? iteration.id : null
+  const changeReason = String(reason || '').slice(0, 500)
   const version = get('SELECT MAX(version) AS v FROM requirement_versions WHERE requirement_id = ?', requirementId)?.v || 1
   const fields = parseJson(req.analysis_fields_json, {})
   const functions = Array.isArray(fields.functions) ? fields.functions : []
@@ -104,6 +110,7 @@ export function generateLaunchWriteback(projectId, requirementId, actor) {
       statement: `需求 ${code}（${req.title}）已上线，功能「${String(fn.name || '').trim()}」${fn.ui ? `：${String(fn.ui).slice(0, 120)}` : ''}（分析版本 V${version}）`,
       confidence: 0.8,
       source: { type: 'output', relPath: `需求/${code}`, heading: `V${version}`, quote: String(fn.name || '').trim() },
+      iterationId: iterationId || undefined,
     })
     features.push({
       applicationId: app.id,
@@ -125,6 +132,7 @@ export function generateLaunchWriteback(projectId, requirementId, actor) {
       statement: `需求 ${code}（${req.title}）已上线，涉及产品「${app.name}」（分析版本 V${version}）`,
       confidence: 0.8,
       source: { type: 'output', relPath: `需求/${code}`, heading: `V${version}`, quote: app.name },
+      iterationId: iterationId || undefined,
     })
   }
 
@@ -136,9 +144,9 @@ export function generateLaunchWriteback(projectId, requirementId, actor) {
   const id = uid('MWB-')
   run(
     `INSERT INTO memory_writebacks
-      (id, project_id, requirement_id, requirement_code, version, status, facts_json, features_json, created_by, created_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?)`,
-    id, projectId, requirementId, code, version, 'proposed', '[]', JSON.stringify(features),
+      (id, project_id, requirement_id, requirement_code, version, iteration_id, reason, status, facts_json, features_json, created_by, created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    id, projectId, requirementId, code, version, iterationId, changeReason, 'proposed', '[]', JSON.stringify(features),
     actor && actor.id ? actor.id : null, stamp,
   )
   let proposed = null
@@ -158,7 +166,7 @@ export function generateLaunchWriteback(projectId, requirementId, actor) {
   logEvent({
     projectId, requirementId, type: 'memory-writeback-proposed',
     message: `需求 ${code} 上线回写提案生成：${proposed.inserted} 条事实、${features.length} 项功能增量`,
-    payload: { writebackId: id, version, facts: proposed.inserted, duplicates: proposed.duplicates, features: features.length },
+    payload: { writebackId: id, version, iterationId, facts: proposed.inserted, duplicates: proposed.duplicates, features: features.length },
     actorId: actor && actor.id ? actor.id : null,
   })
   return { existing: false, writeback: writebackView(get('SELECT * FROM memory_writebacks WHERE id = ?', id), projectId), duplicates: proposed.duplicates }
@@ -186,7 +194,7 @@ export function tryGenerateLaunchWriteback(requirementId, actorId) {
   }
 }
 
-export function listWritebacks(projectId, { requirementId = '', status = '' } = {}) {
+export function listWritebacks(projectId, { requirementId = '', status = '', iterationId = '' } = {}) {
   const where = ['project_id = ?']
   const args = [projectId]
   if (requirementId) {
@@ -196,6 +204,10 @@ export function listWritebacks(projectId, { requirementId = '', status = '' } = 
   if (status) {
     where.push('status = ?')
     args.push(status)
+  }
+  if (iterationId) {
+    where.push('iteration_id = ?')
+    args.push(iterationId)
   }
   const rows = all(`SELECT * FROM memory_writebacks WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT 100`, ...args)
   return rows.map((row) => writebackView(row, projectId))

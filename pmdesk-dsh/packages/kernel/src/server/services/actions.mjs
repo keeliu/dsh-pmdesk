@@ -20,7 +20,10 @@ import { createIteration, assignRequirement } from './iterations.mjs'
 import { exportDeliverable } from './deliverables.mjs'
 import { resolveRequirementDocs, resolveDesignSpecSource, applicationsOfRequirement } from './project-docs.mjs'
 import { writeMemoryDoc, MEMORY_KINDS } from './memory.mjs'
-import { purgeMemoryKnowledgeSources } from './knowledge-base.mjs'
+import { purgeMemoryKnowledgeSources, getWikiPage } from './knowledge-base.mjs'
+import { factView, isCitableFact, proposeFacts } from './memory-facts.mjs'
+import { getFeature, listFeatures } from './feature-index.mjs'
+import { fileHash } from './doc-digest.mjs'
 import { listApplications, createApplication } from './applications.mjs'
 import { normalizeFlowchartSteps, renderFlowchartHtml } from './flowchart-html.mjs'
 import { latestSkillEvidence, saveSpecQuality, latestSpecQuality } from '../repo.mjs'
@@ -65,6 +68,7 @@ const ANALYSIS_ALIASES = {
   integrationSystems: 'integrationSystems', 集成系统: 'integrationSystems', 外部系统集成: 'integrationSystems', 集成说明: 'integrationSystems',
   acceptance: 'acceptance', 验收: 'acceptance', 验收口径: 'acceptance',
   diagramPlan: 'diagramPlan', diagram_plan: 'diagramPlan', 图表计划: 'diagramPlan', 图表清单: 'diagramPlan',
+  impact: 'impact', 影响面: 'impact',
 }
 
 function asFunctionList(raw) {
@@ -231,15 +235,546 @@ function normalizeAnalysis(value) {
   if (mergedFunctions.length === 0) {
     throw new ProposalError('分析至少需要一条功能说明（applicationDesigns[].functions 或「功能清单」）', { code: 'ANALYSIS_INCOMPLETE' })
   }
+  const impact = normalizeImpact(normalized.impact)
   return {
     ...normalized,
+    ...(impact !== undefined ? { impact } : {}),
     functions: mergedFunctions,
     rules: rules.length ? rules : collect('rules'),
     supportFunctions: supportFunctions.length ? supportFunctions : collect('supportFunctions'),
     applicationDesigns,
     integrationSystems,
     diagramPlan: normalizeDiagramPlan(normalized.diagramPlan),
+    contextRefs: normalizeContextRefs(normalized.contextRefs),
   }
+}
+
+/**
+ * A submission with no contextRefs keeps the legacy docGaps flow untouched;
+ * one that carries refs gets the five sub-lists completed so validation and
+ * snapshotting can rely on their shape.
+ */
+function normalizeContextRefs(raw) {
+  if (raw === undefined || raw === null) return raw
+  const source = typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const clean = (list) => (Array.isArray(list) ? list.filter((item) => item && typeof item === 'object') : [])
+  return {
+    docs: clean(source.docs),
+    facts: clean(source.facts),
+    features: clean(source.features),
+    pages: clean(source.pages),
+    citations: Array.isArray(source.citations) ? source.citations : [],
+  }
+}
+
+function refIssueCounts(details = {}) {
+  return {
+    docs: Array.isArray(details.docs) ? details.docs.length : 0,
+    facts: Array.isArray(details.facts) ? details.facts.length : 0,
+    features: Array.isArray(details.features) ? details.features.length : 0,
+    pages: Array.isArray(details.pages) ? details.pages.length : 0,
+  }
+}
+
+function validateRefsWithEvent(analysis, project, req, user) {
+  try {
+    return validateAnalysisRefs(analysis, project, req)
+  } catch (error) {
+    logEvent({
+      projectId: project.id,
+      requirementId: req.id,
+      type: 'analysis-ref-invalid',
+      message: '分析引用校验失败',
+      payload: { code: error.code || '', counts: refIssueCounts(error.details) },
+      actorId: user.id,
+    })
+    throw error
+  }
+}
+
+function checkImpactWithEvent(analysis, project, req, user) {
+  try {
+    return checkAnalysisImpact(analysis, project, req)
+  } catch (error) {
+    logEvent({
+      projectId: project.id,
+      requirementId: req.id,
+      type: 'analysis-impact-invalid',
+      message: '分析影响面校验失败',
+      payload: { code: error.code || '' },
+      actorId: user.id,
+    })
+    throw error
+  }
+}
+
+/**
+ * Re-validate every memory ref against the current store before a new analysis
+ * version is written. On success the refs come back enriched with the resolved
+ * version/hash/timestamps so the saved snapshot stays self-describing; on
+ * failure a stable error code blocks the write and the status transition.
+ */
+export function validateAnalysisRefs(analysis, project, req) {
+  const refs = analysis.contextRefs
+  if (!refs) return null
+  const involved = applicationsOfRequirement(project.id, parseJson(req.involved_apps_json, []) || [])
+  const involvedIds = new Set(involved.map((app) => app.id))
+  const involvedNames = new Map(involved.map((app) => [app.id, app.name]))
+  const docIssues = []
+  const docSnapshots = []
+  for (const entry of refs.docs || []) {
+    const relPath = String(entry.relPath || '').trim()
+    const row = relPath
+      ? get('SELECT * FROM project_memory_docs WHERE project_id = ? AND rel_path = ?', project.id, relPath)
+      : null
+    const refVersion = entry.version === undefined || entry.version === null ? null : Number(entry.version)
+    const refHash = entry.hash ? String(entry.hash) : ''
+    const currentHash = row ? (row.content_hash || fileHash(project.id, row.rel_path) || '') : ''
+    const status = !row ? 'missing' : (currentHash ? row.status : 'missing-file')
+    let reason = null
+    if (!row) reason = '文档不存在或已删除'
+    else if (status !== 'active') reason = `文档状态为 ${status}`
+    else if (refVersion !== null && refVersion !== Number(row.version)) reason = `引用版本 ${refVersion} 与当前版本 ${row.version} 不一致`
+    else if (refHash && refHash !== currentHash) reason = '内容哈希与当前文件不一致'
+    if (reason) {
+      docIssues.push({
+        relPath: relPath || String(entry.relPath || ''),
+        refVersion,
+        refHash,
+        version: row ? Number(row.version) : null,
+        hash: currentHash,
+        status,
+        reason,
+      })
+    } else {
+      docSnapshots.push({ ...entry, relPath, version: Number(row.version), hash: currentHash, status, updatedAt: row.updated_at })
+    }
+  }
+  if (docIssues.length) {
+    throw new ProposalError('分析引用的记忆文档已失效', { statusCode: 409, code: 'ANALYSIS_MEMORY_STALE', details: { docs: docIssues } })
+  }
+  const factIssues = []
+  const factSnapshots = []
+  for (const entry of refs.facts || []) {
+    const factId = String(entry.factId || entry.id || '').trim()
+    const row = factId ? get('SELECT * FROM memory_facts WHERE id = ?', factId) : null
+    let reason = null
+    if (!row || row.project_id !== project.id) reason = '事实不存在或属于其他项目'
+    else if (row.status !== 'confirmed') reason = `事实状态为 ${row.status}，不是已确认`
+    else if (!isCitableFact(factView(row))) reason = '事实已失效、新鲜度过期或缺少有效来源'
+    if (reason) {
+      factIssues.push({ factId: factId || String(entry.factId || entry.id || ''), reason })
+    } else {
+      factSnapshots.push({ ...entry, factId, status: row.status, freshness: row.freshness, updatedAt: row.updated_at })
+    }
+  }
+  if (factIssues.length) {
+    throw new ProposalError('分析引用的事实无效', { code: 'ANALYSIS_REF_INVALID', details: { facts: factIssues } })
+  }
+  const featureIssues = []
+  const featureSnapshots = []
+  for (const entry of refs.features || []) {
+    const featureId = String(entry.featureId || entry.id || '').trim()
+    let view = null
+    try {
+      view = featureId ? getFeature(project.id, featureId) : null
+    } catch {
+      view = null
+    }
+    const appRow = view ? get('SELECT name FROM applications WHERE id = ?', view.applicationId) : null
+    const applicationName = appRow ? appRow.name : ''
+    let reason = null
+    if (!view) reason = '功能不存在或属于其他项目'
+    else if (!involvedIds.has(view.applicationId)) reason = `功能属于产品「${applicationName || view.applicationId}」，不在需求涉及产品内`
+    else if (view.status !== 'implemented') reason = `功能状态为 ${view.status}，不是已实现`
+    if (reason) {
+      featureIssues.push({
+        featureId: featureId || String(entry.featureId || entry.id || ''),
+        applicationId: view ? view.applicationId : null,
+        applicationName: applicationName || null,
+        reason,
+      })
+    } else {
+      featureSnapshots.push({ ...entry, featureId, applicationId: view.applicationId, status: view.status, updatedAt: view.updatedAt })
+    }
+  }
+  if (featureIssues.length) {
+    throw new ProposalError('分析引用的功能条目无效', { code: 'ANALYSIS_FEATURE_INVALID', details: { features: featureIssues } })
+  }
+  const pageIssues = []
+  const pageSnapshots = []
+  for (const entry of refs.pages || []) {
+    const pageId = String(entry.pageId || entry.id || '').trim()
+    let page = null
+    try {
+      page = pageId ? getWikiPage(project.id, pageId) : null
+    } catch {
+      page = null
+    }
+    const refVersion = entry.version === undefined || entry.version === null ? null : Number(entry.version)
+    let reason = null
+    if (!page) reason = '页面不存在或不属于当前项目'
+    else if (page.status !== 'published') reason = `页面状态为 ${page.status}，未发布或已归档`
+    else if (refVersion !== null && refVersion !== Number(page.version)) reason = `引用版本 ${refVersion} 与当前版本 ${page.version} 不一致`
+    if (reason) {
+      pageIssues.push({
+        pageId: pageId || String(entry.pageId || entry.id || ''),
+        refVersion,
+        version: page ? Number(page.version) : null,
+        status: page ? page.status : null,
+        reason,
+      })
+    } else {
+      pageSnapshots.push({ ...entry, pageId, version: Number(page.version), updatedAt: page.updatedAt })
+    }
+  }
+  if (pageIssues.length) {
+    throw new ProposalError('分析引用的页面失效或越权', { code: 'ANALYSIS_REF_INVALID', details: { pages: pageIssues } })
+  }
+  return { docs: docSnapshots, facts: factSnapshots, features: featureSnapshots, pages: pageSnapshots, citations: refs.citations || [] }
+}
+
+const IMPACT_CHANGE_TYPES = ['new', 'modify', 'reuse', 'deprecate']
+
+function normalizeImpactEvidence(raw) {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => ({
+      ...item,
+      type: String(item.type || '').trim().toLowerCase(),
+      ref: String(item.ref || '').trim(),
+      version: item.version === undefined || item.version === null ? null : Number(item.version),
+      quote: String(item.quote || '').trim(),
+    }))
+}
+
+function normalizeImpactChange(entry, appLabel) {
+  const source = typeof entry === 'object' && entry ? entry : {}
+  const changeType = String(source.changeType || '').trim().toLowerCase()
+  if (!changeType || !IMPACT_CHANGE_TYPES.includes(changeType)) {
+    throw new ProposalError(`影响面变更类型无效：${source.changeType || '（空）'}`, {
+      code: 'ANALYSIS_IMPACT_CHANGE_TYPE',
+      details: { allowed: IMPACT_CHANGE_TYPES, application: appLabel, functionName: String(source.functionName || '') },
+    })
+  }
+  return {
+    ...source,
+    module: String(source.module || '').trim(),
+    functionName: String(source.functionName || source.name || '').trim(),
+    changeType,
+    description: String(source.description || '').trim(),
+    featureId: source.featureId ? String(source.featureId).trim() : '',
+    evidence: normalizeImpactEvidence(source.evidence),
+    status: source.status === 'confirmed' ? 'confirmed' : 'pending',
+  }
+}
+
+function normalizeImpact(raw) {
+  if (raw === undefined || raw === null) return raw
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ProposalError('影响面必须是对象', { code: 'ANALYSIS_IMPACT_INVALID' })
+  }
+  const applications = Array.isArray(raw.applications)
+    ? raw.applications
+        .filter((entry) => entry && typeof entry === 'object')
+        .map((entry) => {
+          const appLabel = String(entry.applicationId || entry.applicationName || '')
+          return {
+            ...entry,
+            applicationId: String(entry.applicationId || '').trim(),
+            applicationName: String(entry.applicationName || entry.name || '').trim(),
+            changes: Array.isArray(entry.changes)
+              ? entry.changes.map((change) => normalizeImpactChange(change, appLabel))
+              : [],
+            externalSystems: Array.isArray(entry.externalSystems)
+              ? entry.externalSystems
+                  .filter((system) => system && typeof system === 'object')
+                  .map((system) => {
+                    const changeType = String(system.changeType || '').trim().toLowerCase()
+                    if (changeType && !IMPACT_CHANGE_TYPES.includes(changeType)) {
+                      throw new ProposalError(`外部系统变更类型无效：${system.changeType}`, {
+                        code: 'ANALYSIS_IMPACT_CHANGE_TYPE',
+                        details: { allowed: IMPACT_CHANGE_TYPES, application: appLabel, system: String(system.name || '') },
+                      })
+                    }
+                    return {
+                      ...system,
+                      name: String(system.name || '').trim(),
+                      direction: String(system.direction || '').trim(),
+                      changeType,
+                      description: String(system.description || '').trim(),
+                      evidence: normalizeImpactEvidence(system.evidence),
+                      status: system.status === 'confirmed' ? 'confirmed' : 'pending',
+                    }
+                  })
+              : [],
+            noImpactReason: entry.noImpactReason == null ? '' : String(entry.noImpactReason).trim(),
+            evidence: normalizeImpactEvidence(entry.evidence),
+          }
+        })
+    : []
+  const risks = Array.isArray(raw.risks)
+    ? raw.risks
+        .filter((entry) => entry && typeof entry === 'object')
+        .map((entry) => ({ ...entry, description: String(entry.description || '').trim() }))
+        .filter((entry) => entry.description)
+    : []
+  const pending = Array.isArray(raw.pending)
+    ? raw.pending
+        .filter((entry) => entry && typeof entry === 'object')
+        .map((entry) => ({
+          ...entry,
+          description: String(entry.description || '').trim(),
+          reason: String(entry.reason || '').trim(),
+          applicationId: entry.applicationId ? String(entry.applicationId).trim() : '',
+        }))
+    : []
+  return { ...raw, applications, risks, pending }
+}
+
+function stripRefPrefix(ref) {
+  return String(ref || '').replace(/^(feature|fact|wiki|page|source|memory-doc|memory-fact|doc):/, '')
+}
+
+function resolveFeatureEvidence(ref, { project, app }) {
+  const featureId = stripRefPrefix(ref)
+  if (!featureId) return { ok: false, reason: '缺少功能 id' }
+  let view = null
+  try { view = getFeature(project.id, featureId) } catch { view = null }
+  if (!view) return { ok: false, reason: '功能不存在或属于其他项目' }
+  if (app && view.applicationId !== app.id) return { ok: false, reason: '功能不属于该产品' }
+  return { ok: true, detail: { featureId: view.id, status: view.status } }
+}
+
+function resolveFactEvidence(ref, { project }) {
+  const factId = stripRefPrefix(ref)
+  if (!factId) return { ok: false, reason: '缺少事实 id' }
+  const row = get('SELECT * FROM memory_facts WHERE id = ?', factId)
+  if (!row || row.project_id !== project.id) return { ok: false, reason: '事实不存在或属于其他项目' }
+  if (row.status !== 'confirmed') return { ok: false, reason: `事实状态为 ${row.status}，不是已确认` }
+  if (!isCitableFact(factView(row))) return { ok: false, reason: '事实已失效、新鲜度过期或缺少有效来源' }
+  return { ok: true, detail: { factId: row.id, updatedAt: row.updated_at } }
+}
+
+function resolveWikiEvidence(ref, item, { project }) {
+  const versionMatch = /@v(\d+)$/.exec(String(ref || ''))
+  const pageId = stripRefPrefix(ref).replace(/@v\d+$/, '')
+  const refVersion = versionMatch ? Number(versionMatch[1]) : (item.version === undefined || item.version === null ? null : Number(item.version))
+  if (!pageId) return { ok: false, reason: '缺少页面 id' }
+  let page = null
+  try { page = getWikiPage(project.id, pageId) } catch { page = null }
+  if (!page) return { ok: false, reason: '页面不存在或不属于当前项目' }
+  if (page.status !== 'published') return { ok: false, reason: `页面状态为 ${page.status}，未发布或已归档` }
+  if (refVersion !== null && refVersion !== Number(page.version)) return { ok: false, reason: `引用版本 ${refVersion} 与当前版本 ${page.version} 不一致` }
+  return { ok: true, detail: { pageId: page.id, version: Number(page.version) } }
+}
+
+function resolveDocEvidence(ref, item, { project }) {
+  const relPath = String(ref || '').replace(/^doc:/, '').trim()
+  if (!relPath) return { ok: false, reason: '缺少文档路径' }
+  const row = get('SELECT * FROM project_memory_docs WHERE project_id = ? AND rel_path = ?', project.id, relPath)
+  const refVersion = item.version === undefined || item.version === null ? null : Number(item.version)
+  const refHash = item.hash ? String(item.hash) : ''
+  const currentHash = row ? (row.content_hash || fileHash(project.id, row.rel_path) || '') : ''
+  if (!row) return { ok: false, reason: '文档不存在或已删除' }
+  const status = currentHash ? row.status : 'missing-file'
+  if (status !== 'active') return { ok: false, reason: `文档状态为 ${status}` }
+  if (refVersion !== null && refVersion !== Number(row.version)) return { ok: false, reason: `引用版本 ${refVersion} 与当前版本 ${row.version} 不一致` }
+  if (refHash && refHash !== currentHash) return { ok: false, reason: '内容哈希与当前文件不一致' }
+  return { ok: true, detail: { relPath, version: Number(row.version), hash: currentHash } }
+}
+
+function resolveKbEvidence(ref, item, { project }) {
+  const raw = String(ref || '').trim()
+  const match = /^(page|source|memory-doc|memory-fact):(.+)$/.exec(raw)
+  if (!match) return { ok: false, reason: '问答证据引用不可解析，需 page:/source:/memory-doc:/memory-fact: 前缀' }
+  const [, kind, target] = match
+  if (kind === 'page') return resolveWikiEvidence(target, item, { project })
+  if (kind === 'memory-fact') return resolveFactEvidence(target, { project })
+  if (kind === 'memory-doc') return resolveDocEvidence(target, item, { project })
+  const sourceId = target.trim()
+  if (!sourceId) return { ok: false, reason: '缺少源文档 id' }
+  const row = get('SELECT * FROM knowledge_sources WHERE id = ? AND project_id = ?', sourceId, project.id)
+  if (!row) return { ok: false, reason: '源文档不存在或属于其他项目' }
+  return { ok: true, detail: { sourceId: row.id } }
+}
+
+function resolveImpactEvidence(evidenceList, { project, app }) {
+  const valid = []
+  const invalid = []
+  const warnings = []
+  for (const item of evidenceList || []) {
+    const type = item.type
+    const resolved =
+      type === 'feature' ? resolveFeatureEvidence(item.ref, { project, app })
+      : type === 'fact' ? resolveFactEvidence(item.ref, { project })
+      : type === 'wiki' ? resolveWikiEvidence(item.ref, item, { project })
+      : type === 'doc' ? resolveDocEvidence(item.ref, item, { project })
+      : type === 'kb' || type === 'qa' ? resolveKbEvidence(item.ref, item, { project })
+      : { ok: false, reason: `证据类型「${type || '（空）'}」不可解析` }
+    if (type === 'qa' && resolved.ok) {
+      const confidence = Number(item.confidence)
+      if (!(confidence >= 0.6)) {
+        warnings.push('低置信度问答证据已降级为待确认，不作为确定证据')
+        invalid.push({ type, ref: item.ref, reason: `问答证据置信度 ${item.confidence} 低于 0.6` })
+        continue
+      }
+    }
+    if (resolved.ok) valid.push({ type, ref: item.ref, ...resolved.detail })
+    else invalid.push({ type, ref: item.ref, reason: resolved.reason })
+  }
+  return { valid, invalid, warnings }
+}
+
+/**
+ * Validate the normalized impact against the current store. Blocking problems
+ * throw a stable code; soft findings come back as warnings so the response can
+ * surface them without rewriting the submitted structure.
+ */
+export function checkAnalysisImpact(analysis, project, req) {
+  const impact = analysis.impact
+  if (!impact || typeof impact !== 'object' || Array.isArray(impact)) return null
+  const warnings = []
+  const involved = applicationsOfRequirement(project.id, parseJson(req.involved_apps_json, []) || [])
+  const apps = [...involved]
+  const seen = new Set(apps.map((app) => app.id))
+  const byName = new Map()
+  for (const row of all('SELECT * FROM applications WHERE project_id = ?', project.id)) {
+    byName.set(String(row.name || '').toLowerCase(), row)
+  }
+  for (const design of analysis.applicationDesigns || []) {
+    const name = String((design && design.name) || '').toLowerCase()
+    const row = name ? byName.get(name) : null
+    if (row && !seen.has(row.id)) { seen.add(row.id); apps.push(row) }
+  }
+
+  const entries = impact.applications || []
+  const byAppId = new Map()
+  const byAppName = new Map()
+  for (const entry of entries) {
+    if (entry.applicationId) byAppId.set(entry.applicationId, entry)
+    if (entry.applicationName) byAppName.set(String(entry.applicationName).toLowerCase(), entry)
+  }
+
+  const coverageIssues = []
+  for (const app of apps) {
+    const entry = byAppId.get(app.id) || byAppName.get(String(app.name || '').toLowerCase()) || null
+    if (!entry) {
+      coverageIssues.push({ applicationId: app.id, applicationName: app.name, reason: '涉及产品在影响面中没有条目' })
+      continue
+    }
+    if ((entry.changes || []).length === 0 && !entry.noImpactReason) {
+      coverageIssues.push({ applicationId: app.id, applicationName: app.name, reason: '条目既无变更也无无影响说明' })
+      continue
+    }
+    if (entry.noImpactReason && (entry.evidence || []).length === 0) {
+      warnings.push(`产品「${app.name}」的无影响声明缺少证据，按待确认处理，请补充依据`)
+    }
+  }
+  if (coverageIssues.length) {
+    throw new ProposalError('影响面未覆盖全部涉及产品', { statusCode: 409, code: 'ANALYSIS_IMPACT_COVERAGE', details: { applications: coverageIssues } })
+  }
+
+  const featureIssues = []
+  const shapeIssues = []
+  const evidenceRequired = []
+  const evidenceInvalid = []
+  for (const app of apps) {
+    const entry = byAppId.get(app.id) || byAppName.get(String(app.name || '').toLowerCase()) || null
+    if (!entry) continue
+    const implementedNames = listFeatures(project.id, { applicationId: app.id, status: 'implemented' })
+    for (const change of entry.changes || []) {
+      const label = [change.module, change.functionName].filter(Boolean).join('·')
+      if (change.changeType === 'new') {
+        const missing = []
+        if (!change.functionName) missing.push('functionName')
+        if (!change.module) missing.push('module')
+        if (!change.description) missing.push('description')
+        if (missing.length) {
+          shapeIssues.push({ applicationId: app.id, applicationName: app.name, changeType: 'new', missing })
+          continue
+        }
+        if (change.featureId) {
+          let view = null
+          try { view = getFeature(project.id, change.featureId) } catch { view = null }
+          if (!view || view.applicationId !== app.id) {
+            featureIssues.push({ applicationId: app.id, applicationName: app.name, featureId: change.featureId, changeType: 'new', reason: '新增变更引用的功能不匹配该产品' })
+            continue
+          }
+        }
+        for (const existing of implementedNames) {
+          const a = change.functionName.toLowerCase()
+          const b = String(existing.name || '').toLowerCase()
+          if (!b) continue
+          if (a === b || (a.length >= 2 && b.length >= 2 && (a.includes(b) || b.includes(a)))) {
+            warnings.push(`新增功能「${change.functionName}」与已实现功能「${existing.name}」高度相似，请确认是否复用`)
+            break
+          }
+        }
+      } else {
+        if (!change.featureId) {
+          featureIssues.push({ applicationId: app.id, applicationName: app.name, functionName: change.functionName || label, changeType: change.changeType, reason: '复用/改造/下线变更必须引用 featureId' })
+          continue
+        }
+        let view = null
+        try { view = getFeature(project.id, change.featureId) } catch { view = null }
+        if (!view || view.applicationId !== app.id) {
+          featureIssues.push({ applicationId: app.id, applicationName: app.name, featureId: change.featureId, functionName: change.functionName || label, changeType: change.changeType, reason: '功能不存在或不属于该产品' })
+          continue
+        }
+        if (view.status !== 'implemented') {
+          featureIssues.push({ applicationId: app.id, applicationName: app.name, featureId: change.featureId, functionName: change.functionName || label, changeType: change.changeType, reason: `功能状态为 ${view.status}，不是已实现` })
+          continue
+        }
+      }
+      if (change.status === 'confirmed') {
+        const resolved = resolveImpactEvidence(change.evidence, { project, app })
+        warnings.push(...resolved.warnings)
+        if (resolved.valid.length === 0) {
+          if ((change.evidence || []).length === 0) {
+            evidenceRequired.push({ applicationId: app.id, applicationName: app.name, changeType: change.changeType, functionName: change.functionName || label })
+          } else {
+            evidenceInvalid.push({ applicationId: app.id, applicationName: app.name, changeType: change.changeType, functionName: change.functionName || label, issues: resolved.invalid })
+          }
+        }
+      } else if ((change.evidence || []).length === 0 && !change.reason) {
+        warnings.push(`待确认变更「${change.functionName || label}」缺少原因说明`)
+      }
+    }
+    for (const system of entry.externalSystems || []) {
+      if (system.status !== 'confirmed') continue
+      const resolved = resolveImpactEvidence(system.evidence, { project, app })
+      warnings.push(...resolved.warnings)
+      if (resolved.valid.length === 0) {
+        if ((system.evidence || []).length === 0) {
+          evidenceRequired.push({ applicationId: app.id, applicationName: app.name, externalSystem: system.name })
+        } else {
+          evidenceInvalid.push({ applicationId: app.id, applicationName: app.name, externalSystem: system.name, issues: resolved.invalid })
+        }
+      }
+    }
+    if (entry.noImpactReason && (entry.evidence || []).length) {
+      const resolved = resolveImpactEvidence(entry.evidence, { project, app })
+      warnings.push(...resolved.warnings)
+      if (resolved.valid.length === 0) {
+        evidenceInvalid.push({ applicationId: app.id, applicationName: app.name, noImpact: true, issues: resolved.invalid })
+      }
+    }
+  }
+  if (shapeIssues.length) {
+    throw new ProposalError('新增影响变更缺少必要字段', { code: 'ANALYSIS_IMPACT_CHANGE_INVALID', details: { changes: shapeIssues } })
+  }
+  if (featureIssues.length) {
+    throw new ProposalError('影响面引用的功能无效', { code: 'ANALYSIS_FEATURE_INVALID', details: { changes: featureIssues } })
+  }
+  if (evidenceRequired.length) {
+    throw new ProposalError('已确认影响缺少证据', { statusCode: 409, code: 'ANALYSIS_IMPACT_EVIDENCE_REQUIRED', details: { changes: evidenceRequired } })
+  }
+  if (evidenceInvalid.length) {
+    throw new ProposalError('已确认影响证据无效', { statusCode: 409, code: 'ANALYSIS_IMPACT_EVIDENCE_INVALID', details: { changes: evidenceInvalid } })
+  }
+  return { warnings }
 }
 
 /** Names of the applications registered for the project. */
@@ -324,10 +859,13 @@ registerAction('generate_analysis', ({ payload, req, user, project }) => {
   const docSources = docsForAnalysis(req, project)
   const analysis = { ...normalizeAnalysis(payload.analysis || payload), docSources }
   const scopeCheck = checkAnalysisScope(analysis, project)
+  const snapshotRefs = validateRefsWithEvent(analysis, project, req, user)
+  if (snapshotRefs) analysis.contextRefs = snapshotRefs
   const autoRegistered = registerAnalysisApplications(analysis, project, user)
   analysis.autoRegisteredApplications = autoRegistered.created
   analysis.unknownApplications = autoRegistered.failed.map((item) => item.name)
   analysis.inScopeIntegrations = scopeCheck.inScopeIntegrations
+  const impactCheck = checkImpactWithEvent(analysis, project, req, user)
   checkFunctionNames(analysis.functions, req.title)
   for (const design of analysis.applicationDesigns) checkFunctionNames(design.functions, req.title)
   const version = nextVersion('requirement_versions', req.id)
@@ -358,12 +896,13 @@ registerAction('generate_analysis', ({ payload, req, user, project }) => {
       docGaps: docSources.gaps,
       autoRegisteredApplications: autoRegistered.created,
       unknownApplications: analysis.unknownApplications,
+      impactWarnings: impactCheck ? impactCheck.warnings.length : 0,
     },
     actorId: user.id,
   })
   recordAudit({ user, projectId: project.id }, 'analysis.generate', 'requirement', req.id, null,
     { version, autoRegisteredApplications: autoRegistered.created.map((item) => item.name) })
-  return { version, status: advanced || req.status, autoRegisteredApplications: autoRegistered.created, unknownApplications: analysis.unknownApplications }
+  return { version, status: advanced || req.status, autoRegisteredApplications: autoRegistered.created, unknownApplications: analysis.unknownApplications, impactWarnings: impactCheck ? impactCheck.warnings : [] }
 })
 
 registerAction('update_analysis', ({ payload, req, user, project }) => {
@@ -378,10 +917,13 @@ registerAction('update_analysis', ({ payload, req, user, project }) => {
     throw new ProposalError('更新分析需要提供 analysis 对象', { code: 'ANALYSIS_INVALID' })
   }
   const scopeCheck = checkAnalysisScope(merged, project)
+  const snapshotRefs = validateRefsWithEvent(merged, project, req, user)
+  if (snapshotRefs) merged.contextRefs = snapshotRefs
   const autoRegistered = registerAnalysisApplications(merged, project, user)
   merged.autoRegisteredApplications = autoRegistered.created
   merged.unknownApplications = autoRegistered.failed.map((item) => item.name)
   merged.inScopeIntegrations = scopeCheck.inScopeIntegrations
+  const impactCheck = checkImpactWithEvent(merged, project, req, user)
   checkFunctionNames(merged.functions, req.title)
   for (const design of merged.applicationDesigns) checkFunctionNames(design.functions, req.title)
   const version = nextVersion('requirement_versions', req.id)
@@ -405,10 +947,11 @@ registerAction('update_analysis', ({ payload, req, user, project }) => {
       note: payload.note || '',
       autoRegisteredApplications: autoRegistered.created,
       unknownApplications: merged.unknownApplications,
+      impactWarnings: impactCheck ? impactCheck.warnings.length : 0,
     },
     actorId: user.id,
   })
-  return { version, autoRegisteredApplications: autoRegistered.created, unknownApplications: merged.unknownApplications }
+  return { version, autoRegisteredApplications: autoRegistered.created, unknownApplications: merged.unknownApplications, impactWarnings: impactCheck ? impactCheck.warnings : [] }
 })
 
 function flowchartSkill(projectId, requested) {
@@ -1643,6 +2186,21 @@ registerAction('publish_baseline', ({ payload, project, user }) => {
     backup: written.backup || null,
     version: written.version,
     unchanged: written.unchanged,
+  }
+})
+
+registerAction('propose_memory_facts', ({ payload, project, user, role }) => {
+  if (!project) throw new ProposalError('记忆事实提案需要项目上下文', { code: 'PROJECT_REQUIRED' })
+  const facts = payload && payload.facts
+  const result = proposeFacts(project.id, user.id, role, facts)
+  // Candidate facts only enter the tray: confirmation stays on the memory
+  // hub and nothing here may confirm or render them as confirmed memory.
+  return {
+    projectId: project.id,
+    inserted: result.inserted,
+    duplicates: result.duplicates,
+    conflicts: result.conflicts,
+    items: result.items,
   }
 })
 

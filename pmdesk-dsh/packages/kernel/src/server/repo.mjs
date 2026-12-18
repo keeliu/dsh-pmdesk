@@ -114,6 +114,7 @@ export const SKILL_REQUIRED_ACTIONS = {
   generate_spec: { any: ['prd-assemble'], label: '说明书' },
   run_spec_quality: { any: ['prd-quality'], label: '说明书质检' },
   generate_memory_doc: { any: ['prd-analysis', 'pmdesk-baseline', 'prd-design-spec'], label: '项目记忆' },
+  propose_memory_facts: { any: ['pmdesk-memory'], label: '记忆事实' },
 }
 
 const SKILL_EVIDENCE_WINDOW_MS = 12 * 60 * 60 * 1000
@@ -284,6 +285,26 @@ function assertSkillEvidence({ requirementId, action, payload, sessionId, source
       throw error
     }
     return
+  }
+  if (action === 'propose_memory_facts') {
+    if (source !== 'agent') {
+      const error = new Error(`「${gate.label}」只能由助手加载 ${gate.any.join(' 或 ')} 技能后在会话中提交。`)
+      error.statusCode = 409
+      error.code = 'SKILL_REQUIRED'
+      error.details = { action, skills: gate.any, source }
+      throw error
+    }
+    const projectId = payload && payload.projectId
+    if (projectId && !requirementId) {
+      if (!latestProjectSkillEvidence(projectId, gate.any, { sessionId })) {
+        const error = new Error(`「${gate.label}」需要先在会话中加载技能 ${gate.any.join(' 或 ')}（pmdesk_skill），再提交提案。`)
+        error.statusCode = 409
+        error.code = 'SKILL_NOT_LOADED'
+        error.details = { action, skills: gate.any, sessionId }
+        throw error
+      }
+      return
+    }
   }
   if (!requirementId) return
   // Deterministic-only rechecks from the workbench need no skill; semantic

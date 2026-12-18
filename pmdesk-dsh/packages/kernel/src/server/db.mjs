@@ -1449,6 +1449,51 @@ try {
   // knowledge tables are created above; ignore races
 }
 
+// 2026-12-18-memory-dsh-native-context: session harvest watermarks and the
+// raw message log the distillation prompt is grounded on. The watermark only
+// moves forward after a successful distill + propose, so a failed harvest can
+// retry the same event range.
+try {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_harvest_state (
+      session_id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      requirement_id TEXT,
+      last_harvested_seq INTEGER NOT NULL DEFAULT -1,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS session_message_log (
+      session_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      message_id TEXT,
+      turn INTEGER,
+      role TEXT NOT NULL,
+      text TEXT,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (session_id, seq)
+    );
+    CREATE INDEX IF NOT EXISTS idx_session_message_log_session ON session_message_log(session_id, seq);
+  `)
+  db.exec("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('2026-12-18-memory-dsh-native-context', datetime('now'))")
+} catch {
+  // ignore races
+}
+
+// 2026-12-18-memory-iteration: iteration-bound memory facts and launch
+// write-backs. The column add is guarded so a partial state from an older
+// build is repaired, and the indexes keep per-iteration queries cheap.
+try {
+  const factCols = db.prepare('PRAGMA table_info(memory_facts)').all().map((row) => row.name)
+  if (!factCols.includes('iteration_id')) db.exec('ALTER TABLE memory_facts ADD COLUMN iteration_id TEXT')
+  const writebackCols = db.prepare('PRAGMA table_info(memory_writebacks)').all().map((row) => row.name)
+  if (!writebackCols.includes('iteration_id')) db.exec('ALTER TABLE memory_writebacks ADD COLUMN iteration_id TEXT')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_memory_facts_iteration ON memory_facts(iteration_id, status)')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_memory_writebacks_iteration ON memory_writebacks(iteration_id, status)')
+  db.exec("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('2026-12-18-memory-iteration', datetime('now'))")
+} catch {
+  // ignore races
+}
+
 export function tableColumns(table) {
   return all(`PRAGMA table_info(${table})`).map(row => row.name)
 }

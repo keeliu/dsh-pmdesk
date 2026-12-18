@@ -32,10 +32,12 @@ test('same hash and not shadowed logs context-pack-skipped and returns unchanged
   assert.match(src, /return decision\s*\n?\s*\}\s*\n?\s*let diffText = ''/)
 })
 
-test('rebuilds log context-pack-rebuilt with previous hash and shadow flag', () => {
-  assert.match(src, /type: 'context-pack-rebuilt'/)
+test('rebuilds log context-pack-rebuilt with previous hash and shadow flag, fresh builds log built', () => {
+  assert.match(src, /type: prior && prior\.packHash \? 'context-pack-rebuilt' : 'context-pack-built'/)
   assert.match(src, /previousHash: prior && prior\.packHash \? prior\.packHash\.slice\(0, 12\) : null/)
   assert.match(src, /shadowed,/)
+  assert.match(src, /type: 'context-pack-injected'/)
+  assert.match(src, /chars: pack\.text \? \[\.\.\.pack\.text\]\.length : 0/)
 })
 
 test('any failure logs context-pack-failed and hands the decision back unchanged', () => {

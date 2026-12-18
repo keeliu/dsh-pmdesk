@@ -83,6 +83,7 @@ function seedConfirmedFact(overrides = {}) {
   const view = memoryFacts.proposeFacts(project.id, pm.id, 'pm', [{
     scope: overrides.scope || 'project',
     applicationId: overrides.applicationId || null,
+    iterationId: overrides.iterationId || null,
     kind: overrides.kind || 'decision',
     factType: overrides.factType || 'decided',
     statement: overrides.statement || '客户资料统一由 CRM 维护',
@@ -147,7 +148,7 @@ test('prototype scene carries design specs but not the feature index', () => {
 test('facts are partitioned: confirmed+citable only, proposed counted', () => {
   const confirmed = seedConfirmedFact({ scope: 'product', applicationId: 'APP-CTX', kind: 'baseline', factType: 'implemented', statement: '客户导入已上线', source: { type: 'document', relPath: '产品基线/产品基线-2026-12-18.md', evidence: 'baseline' } })
   seedConfirmedFact({ proposed: true, scope: 'project', kind: 'decision', factType: 'decided', statement: '待确认决策' })
-  seedConfirmedFact({ scope: 'project', kind: 'preference', factType: 'assumption', statement: '假设：后续支持导出', source: { type: 'session', sessionId: 'S-CTX-1', messageId: 'M-CTX-1', quote: '后续支持导出' }, confidence: 0.4 })
+  seedConfirmedFact({ scope: 'project', kind: 'preference', factType: 'assumption', statement: '假设：后续支持导出', source: { type: 'session', sessionId: `pmdesk-project-${project.id}-ws-00000000`, messageId: 'M-CTX-1', quote: '后续支持导出' }, confidence: 0.4 })
   const pack = contextPack.buildContextPack({ projectId: project.id, mode: 'project', scene: 'analysis' })
   assert.equal(pack.pendingCount, 1)
   assert.ok(pack.facts.some((fact) => fact.id === confirmed.id))
@@ -239,18 +240,39 @@ test('iteration scene assembles iteration facts and bound requirements carry the
     'INSERT INTO iterations (id, project_id, name, goal, start_date, end_date, status, created_at) VALUES (?,?,?,?,?,?,?,?)',
     'IT-CTX', project.id, '12 月迭代', '上线客户导入', '2026-12-01', '2026-12-31', 'active', store.now(),
   )
+  store.run(
+    'INSERT INTO iterations (id, project_id, name, goal, start_date, end_date, status, created_at) VALUES (?,?,?,?,?,?,?,?)',
+    'IT-CTX-B', project.id, '1 月迭代', '上线对账模块', '2027-01-01', '2027-01-31', 'active', store.now(),
+  )
   const requirement = seedRequirement(project, { title: '迭代内需求', status: '需求分析中', involved_apps_json: JSON.stringify(['CRM']) })
   store.run('UPDATE requirements SET iteration_id = ? WHERE id = ?', 'IT-CTX', requirement.id)
-  store.run(
-    `INSERT INTO memory_facts (id, scope, project_id, kind, fact_type, statement, source_json, confidence, status, freshness, content_hash, valid_from, created_at, updated_at)
-     VALUES ('MFT-ITER', 'project', ?, 'iteration', 'decided', '迭代目标：上线客户导入', '{"type":"document","relPath":"产品基线/产品基线-2026-12-18.md"}', 0.9, 'confirmed', 'fresh', 'hash-iter', ?, ?, ?)`,
-    project.id, store.now(), store.now(), store.now(),
-  )
+  const boundFact = seedConfirmedFact({
+    kind: 'iteration', iterationId: 'IT-CTX', statement: '迭代目标：上线客户导入',
+    source: { type: 'document', relPath: '产品基线/产品基线-2026-12-18.md' },
+  })
+  const otherFact = seedConfirmedFact({
+    kind: 'iteration', iterationId: 'IT-CTX-B', statement: '迭代目标：上线对账模块',
+    source: { type: 'document', relPath: '产品基线/产品基线-2026-12-18.md' },
+  })
   const pack = contextPack.buildContextPack({ projectId: project.id, requirementId: requirement.id, stage: 'analysis', scene: 'analysis' })
   assert.ok(pack.iterations)
   assert.equal(pack.iterations.id, 'IT-CTX')
   assert.match(pack.text, /当前迭代/)
-  assert.ok(!pack.text.includes('MFT-ITER'))
+  assert.ok(pack.iterations.facts.some((fact) => fact.id === boundFact.id), 'bound iteration facts are assembled')
+  assert.ok(!pack.iterations.facts.some((fact) => fact.id === otherFact.id), 'other iterations never leak in')
+  assert.ok(!pack.text.includes('上线对账模块'))
+
+  // iteration scene: same bound set, no cross-iteration mixing
+  const scenePack = contextPack.buildContextPack({ projectId: project.id, requirementId: requirement.id, scene: 'iteration' })
+  assert.equal(scenePack.iterations.id, 'IT-CTX')
+  assert.ok(scenePack.iterations.facts.some((fact) => fact.id === boundFact.id))
+  assert.ok(!scenePack.iterations.facts.some((fact) => fact.id === otherFact.id))
+
+  // packHash tracks iteration memory updates
+  const before = pack.packHash
+  store.run('UPDATE memory_facts SET updated_at = ? WHERE id = ?', new Date(Date.now() + 60000).toISOString(), boundFact.id)
+  const bumped = contextPack.buildContextPack({ projectId: project.id, requirementId: requirement.id, stage: 'analysis', scene: 'analysis' })
+  assert.notEqual(bumped.packHash, before)
 
   const unbound = contextPack.buildContextPack({ projectId: project.id, mode: 'project', scene: 'analysis' })
   assert.equal(unbound.iterations, null)

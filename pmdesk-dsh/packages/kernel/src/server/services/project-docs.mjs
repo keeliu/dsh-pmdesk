@@ -529,8 +529,8 @@ export function applicationsOfRequirement(projectId, involvedApps = []) {
   for (const entry of involvedApps) {
     if (!entry) continue
     const name = typeof entry === 'string' ? entry : entry.name
-    const code = typeof entry === 'string' ? null : entry.code
-    const id = typeof entry === 'string' ? null : entry.id
+    const code = typeof entry === 'string' ? entry : entry.code
+    const id = typeof entry === 'string' ? entry : entry.id
     const row = all(
       'SELECT * FROM applications WHERE project_id = ? AND (id = ? OR code = ? OR name = ?) ORDER BY (id = ?) DESC LIMIT 1',
       projectId, id || '', code || '', name || '', id || '',

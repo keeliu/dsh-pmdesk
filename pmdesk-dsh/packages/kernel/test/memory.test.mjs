@@ -40,7 +40,7 @@ const PROFILE_V1 = '# 项目画像\n\n- 系统范围：CRM、ERP\n- 通知渠道
 test('memory starts empty and the page cannot write without a skill', async () => {
   const list = await api.handleApi({ method: 'GET', pathname: `/projects/${project.id}/memory`, role: 'pm' })
   assert.equal(list.status, 200)
-  assert.deepEqual(list.body.memory.map((item) => item.status), ['missing', 'missing', 'missing'])
+  assert.deepEqual(list.body.memory.map((item) => item.status), ['missing', 'missing', 'missing', 'missing', 'missing'])
 
   assert.throws(
     () => propose('profile', PROFILE_V1, {}, 'page'),

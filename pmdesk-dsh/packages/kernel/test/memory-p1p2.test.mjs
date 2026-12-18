@@ -52,7 +52,8 @@ test('fact history groups field edits into events and stays scoped', async () =>
   const project = await fixtureProject()
   const proposed = await call('POST', `/projects/${project.id}/memory/facts`, { facts: [{
     kind: 'decision', factType: 'decided', subject: '迭代节奏', predicate: '为', object: '双周',
-    statement: '项目采用双周迭代', source: { type: 'session', sessionId: 'S-1' },
+    statement: '项目采用双周迭代',
+    source: { type: 'session', sessionId: `pmdesk-project-${project.id}-ws-00000000`, messageId: 'M-1', quote: '项目采用双周迭代' },
   }] }, 'pm')
   const factId = proposed.body.items[0].id
 
@@ -79,7 +80,8 @@ test('fact history groups field edits into events and stays scoped', async () =>
   // user facts are not reachable through the project route
   const userProposed = await call('POST', '/memory/user', { facts: [{
     scope: 'user', kind: 'preference', factType: 'preference', subject: '输出语言', predicate: '为', object: '中文',
-    statement: '偏好中文输出', source: { type: 'session', sessionId: 'S-2' },
+    statement: '偏好中文输出',
+    source: { type: 'session', sessionId: 'S-2', messageId: 'M-2', quote: '偏好中文输出' },
   }] }, 'pm')
   const userFactId = userProposed.body.items[0].id
   await call('POST', '/memory/user/decide', { ids: [userFactId], decision: 'adopt' })
@@ -96,7 +98,7 @@ test('manual zone imports as pending candidates without touching the machine zon
   const project = await fixtureProject()
   const proposed = await call('POST', `/projects/${project.id}/memory/facts`, { facts: [{
     kind: 'profile', factType: 'decided', statement: '项目画像事实',
-    source: { type: 'session', sessionId: 'S-1' },
+    source: { type: 'session', sessionId: `pmdesk-project-${project.id}-ws-00000000`, messageId: 'M-1', quote: '项目画像事实' },
   }] })
   await call('POST', `/projects/${project.id}/memory/facts/decide`, { ids: [proposed.body.items[0].id], decision: 'adopt' })
 
@@ -256,7 +258,7 @@ test('release without a confirmed impact surface produces no proposal', async ()
 async function confirmedProjectFact(project, statement = '项目采用双周迭代') {
   const proposed = await call('POST', `/projects/${project.id}/memory/facts`, { facts: [{
     kind: 'decision', factType: 'decided', statement,
-    source: { type: 'session', sessionId: 'S-ORG' },
+    source: { type: 'session', sessionId: `pmdesk-project-${project.id}-ws-00000000`, messageId: 'M-ORG', quote: statement },
   }] })
   await call('POST', `/projects/${project.id}/memory/facts/decide`, { ids: [proposed.body.items[0].id], decision: 'adopt' })
   return get('SELECT * FROM memory_facts WHERE id = ?', proposed.body.items[0].id)
@@ -327,7 +329,7 @@ test('org memory: proposals are rejected unless confirmed; suggestions never aut
   const project = await fixtureProject()
   const proposed = await call('POST', `/projects/${project.id}/memory/facts`, { facts: [{
     kind: 'decision', factType: 'decided', statement: '尚未确认的规范',
-    source: { type: 'session', sessionId: 'S-ORG' },
+    source: { type: 'session', sessionId: `pmdesk-project-${project.id}-ws-00000000`, messageId: 'M-ORG', quote: '尚未确认的规范' },
   }] })
   const pendingFactId = proposed.body.items[0].id
   const attempt = await call('POST', '/memory/org/publish', { factIds: [pendingFactId] }, 'pm')
@@ -339,7 +341,7 @@ test('org memory: proposals are rejected unless confirmed; suggestions never aut
   for (const statement of ['输出使用中文', '输出使用简体中文']) {
     const userProposed = await call('POST', '/memory/user', { facts: [{
       scope: 'user', kind: 'preference', factType: 'preference', subject, predicate: '为',
-      statement, source: { type: 'session', sessionId: 'S-ORG' },
+      statement, source: { type: 'session', sessionId: 'S-ORG', messageId: 'M-ORG', quote: statement },
     }] })
     await call('POST', '/memory/user/decide', { ids: [userProposed.body.items[0].id], decision: 'adopt' })
   }

@@ -292,3 +292,10 @@ state = {
 2. `pmdesk_query kind=impact` 与上下文包共用 `impactPrecheck` 的候选相似度算法：首版使用关键词精确/包含匹配（不引第三方分词），是否扩展中文分词在本轮之外。
 3. `renderFactsDoc` 拆分到 `decision`/`glossary` 文档时，既有 `facts` 文档的历史数据迁移策略：保留原 `facts` 文档行不删除，后续确认的决策/术语事实增量渲染到新文档；是否需要一次性从 `facts` 迁移决策/术语条目由实施时备份并在迁移脚本中幂等处理。
 4. 指标 API 的 UI 展示位置不在本次必做（先提供接口与工具/事件）；如需记忆管理页展示，沿用现有前端卡片直接读取接口。
+
+### 实施结论
+
+1. **注入来源声明方式**：当前宿主版本无 `MessageSourceMap` 注册入口，插件不注册来源。上下文包经宿主 `agent/pre-step` 钩子在 `decision.messages` 中追加用户消息，消息自带 `source.kind='pmdesk-memory'` 与元数据（packHash/projectId/requirementId/stage/scene/mode/budget/injectedAt/refs），见 `context-projection.mjs` 的 `packMessageOf`。采集监听器按 `source.kind` 过滤跳过注入消息（`memory-harvest.mjs`），最小注入测试在 `bundles/pmdesk-agent/test/context-injection.test.mjs`。无需升级宿主。
+2. **影响候选匹配**：`impactPrecheck` 采用关键词精确/包含匹配（`impact.mjs`），不引第三方分词；中文分词扩展不在本轮。
+3. **facts 文档迁移**：不删除原 `facts` 文档行，不做一次性历史迁移；确认的决策/术语事实增量渲染到 决策记录/术语表 专用文档（`renderFactsDoc` 中 `FACT_DOC_EXTRA_KINDS` 循环），人工区保留、外部改动阻断覆盖（`manualZoneOf`）。
+4. **指标 UI**：本轮仅提供 `GET /projects/:id/memory/metrics` 接口与事件/工具统计，不做 UI 页面；后续记忆管理页可直接读取该接口。

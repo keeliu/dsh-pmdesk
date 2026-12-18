@@ -188,6 +188,8 @@ export function buildContextPack({ projectId, requirementId = null, stage = '', 
   const profile = docRefOf(projectId, 'profile', null)
   const projectBaseline = docRefOf(projectId, 'baseline', null)
   const projectDesignSpec = docRefOf(projectId, 'design-spec', null)
+  const projectDecision = docRefOf(projectId, 'decision', null)
+  const projectGlossary = docRefOf(projectId, 'glossary', null)
 
   // --- facts -----------------------------------------------------------------
   const { citable: citableFacts, pendingCount, assumptionCount, staleFactIds } = factPartition(projectId)
@@ -219,7 +221,7 @@ export function buildContextPack({ projectId, requirementId = null, stage = '', 
       ? get('SELECT * FROM iterations WHERE id = ? AND project_id = ?', iterationId, projectId) || null
       : null
     if (iteration) {
-      iterationFacts = listFacts(projectId, { kind: 'iteration', status: 'confirmed', limit: 200, offset: 0 })
+      iterationFacts = listFacts(projectId, { kind: 'iteration', iterationId: iteration.id, status: 'confirmed', limit: 200, offset: 0 })
         .items.filter((f) => isCitableFact(f) && f.scope === 'project')
     }
   }
@@ -266,8 +268,9 @@ export function buildContextPack({ projectId, requirementId = null, stage = '', 
   for (const factId of staleFactIds) {
     gaps.push(`事实 ${factId} 依据已变化，需复核`)
   }
-  for (const kind of ['profile', 'baseline', 'design-spec']) {
-    const doc = kind === 'profile' ? profile : kind === 'baseline' ? projectBaseline : projectDesignSpec
+  for (const kind of ['profile', 'baseline', 'design-spec', 'decision', 'glossary']) {
+    const doc = kind === 'profile' ? profile : kind === 'baseline' ? projectBaseline
+      : kind === 'design-spec' ? projectDesignSpec : kind === 'decision' ? projectDecision : projectGlossary
     if (doc.status === 'stale') gaps.push(`项目级${doc.title}（${doc.relPath}）依据已变化，需复核`)
   }
 
@@ -284,7 +287,8 @@ export function buildContextPack({ projectId, requirementId = null, stage = '', 
     (requirement && requirement.iteration_id) || '',
     `${caps.soft}|${caps.hard}`,
   ]
-  const docRefs = appViews.flatMap((app) => [app.baseline, app.designSpec]).concat([profile, projectBaseline, projectDesignSpec])
+  const docRefs = appViews.flatMap((app) => [app.baseline, app.designSpec])
+    .concat([profile, projectBaseline, projectDesignSpec, projectDecision, projectGlossary])
     .filter((doc) => doc && doc.relPath)
   for (const doc of docRefs.sort((a, b) => String(a.relPath).localeCompare(String(b.relPath)))) {
     hashParts.push(`doc|${doc.kind}|${doc.applicationId || ''}|${doc.relPath}|${doc.version}|${doc.hash || ''}|${doc.status}`)
@@ -321,6 +325,11 @@ export function buildContextPack({ projectId, requirementId = null, stage = '', 
     indexLines.push(`- 项目级${doc.title} v${doc.version}（${doc.status}${doc.hash ? `，hash ${doc.hash.slice(0, 8)}` : ''}）`)
     if (doc.relPath) indexRefs.push({ ref: docRefText(doc), reason: 'L0 索引条目', readTool: 'pmdesk_read_doc' })
   }
+  for (const doc of [projectDecision, projectGlossary]) {
+    if (!doc.relPath) continue
+    indexLines.push(`- 项目级${doc.title} v${doc.version}（${doc.status}${doc.hash ? `，hash ${doc.hash.slice(0, 8)}` : ''}）`)
+    indexRefs.push({ ref: docRefText(doc), reason: 'L0 索引条目', readTool: 'pmdesk_read_doc' })
+  }
   for (const app of appViews) {
     indexLines.push(
       `- 产品 ${app.code || app.name}：功能 ${app.featureCount} 条；基线 v${app.baseline.version}（${app.baseline.status}）；设计规范 v${app.designSpec.version}（${app.designSpec.status}）`,
@@ -345,6 +354,11 @@ export function buildContextPack({ projectId, requirementId = null, stage = '', 
     for (const fact of terms) {
       sceneLines.push(`- ${fact.kind === 'glossary' ? '术语' : '决策'}：${fact.statement.slice(0, 120)}`)
       sceneRefs.push({ ref: factRef(fact), reason: '澄清场景', readTool: 'pmdesk_query kind=facts' })
+    }
+    for (const doc of [projectDecision, projectGlossary]) {
+      if (!doc.relPath) continue
+      sceneLines.push(`- ${doc.title} v${doc.version}：${doc.summary || '（无摘要）'}`)
+      sceneRefs.push({ ref: docRefText(doc), reason: '澄清场景', readTool: 'pmdesk_read_doc' })
     }
   } else if (resolvedScene === 'prototype') {
     for (const app of appViews) {

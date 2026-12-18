@@ -39,7 +39,7 @@ test('rule 20 walks knowledge → read_doc → memory and demands one proposal p
   const rule20 = src.match(/20\. 项目记忆是 markdown[\s\S]*?\n21\./)?.[0] || ''
   assert.ok(rule20, 'rule 20 not found')
   assert.match(rule20, /pmdesk_query kind=knowledge/)
-  assert.match(rule20, /pmdesk_read_doc 按 relPath 逐份深读/)
+  assert.match(rule20, /pmdesk_read_doc 按 relPath 深读/)
   assert.match(rule20, /pmdesk_query kind=memory/)
   assert.match(rule20, /每一类都要各提交一份提案，全部提交完毕后才结束/)
 })
@@ -49,10 +49,10 @@ test('the knowledge hint points truncated documents to pmdesk_read_doc', () => {
   assert.match(src, /pmdesk_read_doc 按 relPath 深读该文件/)
 })
 
-test('rule 17 makes clarification read requirement attachments first', () => {
-  const rule17 = src.match(/17\. 各环节先加载对应技能[\s\S]*?\n18\./)?.[0] || ''
-  assert.ok(rule17, 'rule 17 not found')
-  assert.match(rule17, /pmdesk_query kind=requirement 返回的 attachments/)
-  assert.match(rule17, /pmdesk_read_doc 按 relPath 逐份深读可提取正文的附件/)
-  assert.match(rule17, /只以文件名作出处，不虚构正文/)
+test('rule 18 makes clarification read requirement attachments first', () => {
+  const rule18 = src.match(/18\. 澄清开始前先看[\s\S]*?\n19\./)?.[0] || ''
+  assert.ok(rule18, 'rule 18 not found')
+  assert.match(rule18, /pmdesk_query kind=requirement 返回的 attachments/)
+  assert.match(rule18, /pmdesk_read_doc 按 relPath 逐份深读可提取正文的附件/)
+  assert.match(rule18, /只以文件名作出处，不虚构正文/)
 })

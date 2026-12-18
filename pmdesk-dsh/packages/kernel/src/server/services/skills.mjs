@@ -504,6 +504,19 @@ export const BUILTIN_SKILLS = [
       '引用源哈希与现状不一致的页面先标 stale，用 request_wiki_compile 发起增量重编译。',
     ].join('\n'),
   },
+  {
+    slug: 'pmdesk-memory',
+    name: '记忆事实',
+    description: '把会话中确认的事实整理为结构化候选记忆（范围、类型、陈述、来源与引用原话），以 propose_memory_facts 提案写入待确认事实，等待用户逐条确认。',
+    stages: [],
+    content: [
+      '先用 pmdesk_query kind=facts 与 kind=memory 读取现有事实与记忆文档，避免重复与冲突。',
+      '事实字段用封闭清单：scope（project/product/user）、kind、factType、statement、subject/predicate/object、confidence、source。',
+      '会话来源必须带 sessionId 与 messageId 或 turnId，quote 必须是消息原文逐字连续子串；拿不到原文不编造。',
+      '只能提交 proposed 状态候选事实，绝不直接确认；确认由用户在记忆确认台逐条决策。',
+      '「已实现」需要需求/基线/代码/手册证据，规划与草稿内容只能写假设或待核实。',
+    ].join('\n'),
+  },
 ]
 
 export function ensureBuiltinSkills() {

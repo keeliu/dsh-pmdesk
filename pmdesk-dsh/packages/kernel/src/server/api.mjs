@@ -118,6 +118,7 @@ import {
 } from './services/memory-facts.mjs'
 import { generateLaunchWriteback, listWritebacks, decideWriteback } from './services/memory-writeback.mjs'
 import { publishOrgFacts, listOrgPublishes, listOrgFacts, decideOrgPublish, withdrawOrgPublishes, orgPublishSuggestions } from './services/memory-org.mjs'
+import { memoryMetrics } from './services/memory-metrics.mjs'
 import { remoteVersionInfo, versionInfo } from './services/version.mjs'
 import { resolveActor, ensureBootstrap, ROLES, ROLE_LABELS, normalizeRole } from './identity.mjs'
 import {
@@ -1148,6 +1149,10 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
 
       if (parts[2] === 'memory') {
         const memoryApplicationId = query.applicationId ? String(query.applicationId) : null
+        if (method === 'GET' && parts.length === 4 && parts[3] === 'metrics') {
+          if (!can(actor.role, 'requirement.view')) return fail(403, '无权查看记忆指标', { code: 'FORBIDDEN' })
+          return ok(memoryMetrics(project.id, { from: query.from, to: query.to }))
+        }
         if (method === 'GET' && parts.length === 3) {
           const snapshot = memorySnapshot(project.id, { withContent: false, applicationId: memoryApplicationId })
           return ok({
@@ -1162,6 +1167,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             return ok(listFacts(project.id, {
               scope: query.scope ? String(query.scope) : '',
               applicationId: query.applicationId !== undefined ? String(query.applicationId) : memoryApplicationId,
+              iterationId: query.iterationId ? String(query.iterationId) : '',
               kind: query.kind ? String(query.kind) : '',
               factType: query.factType ? String(query.factType) : '',
               status: query.status ? String(query.status) : '',
@@ -1259,13 +1265,16 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             writebacks: listWritebacks(project.id, {
               requirementId: query.requirementId ? String(query.requirementId) : '',
               status: query.status ? String(query.status) : '',
+              iterationId: query.iterationId ? String(query.iterationId) : '',
             }),
           })
         }
         if (parts.length === 4 && parts[3] === 'writebacks' && method === 'POST') {
           if (role !== 'admin' && role !== 'pm') return fail(403, '只有产品经理或管理员可以生成回写提案', { code: 'FORBIDDEN' })
           try {
-            return ok(generateLaunchWriteback(project.id, String(body.requirementId || ''), actor))
+            return ok(generateLaunchWriteback(project.id, String(body.requirementId || ''), actor, {
+              reason: body.reason ? String(body.reason).slice(0, 500) : '',
+            }))
           } catch (error) {
             return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
           }

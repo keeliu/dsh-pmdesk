@@ -13,6 +13,7 @@ process.env.PMDESK_SKIP_SEED = '1'
 const { api, store } = await import('./helpers.mjs')
 const memoryFacts = await import('../src/server/services/memory-facts.mjs')
 const featureIndex = await import('../src/server/services/feature-index.mjs')
+const harvest = await import('../src/server/services/memory-harvest.mjs')
 
 const call = (method, pathname, body = {}, role = 'pm', query = {}) => api.handleApi({ method, pathname, body, role, query })
 const { run } = store
@@ -37,9 +38,19 @@ function proposeBody(facts) {
   return { facts }
 }
 
+/** A session source bound to the project but without host log rows: kept, unverified. */
+function sessionSource(project, tag, quote) {
+  return {
+    type: 'session',
+    sessionId: `pmdesk-project-${project.id}-ws-00000000`,
+    messageId: `M-${tag}`,
+    quote,
+  }
+}
+
 test('candidate validation rejects bad scope, kind, fact type and missing statement', async () => {
   const project = await fixtureProject()
-  const base = { kind: 'profile', factType: 'decided', statement: '项目采用双周迭代', source: { type: 'session', sessionId: 'S-1' } }
+  const base = { kind: 'profile', factType: 'decided', statement: '项目采用双周迭代', source: { type: 'document', relPath: '产品基线.md', quote: '项目采用双周迭代' } }
 
   const badScope = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{ ...base, scope: 'team' }]))
   assert.equal(badScope.status, 400)
@@ -71,7 +82,7 @@ test('truth rules: implemented needs evidence, no source forces pending', async 
 
   const noEvidence = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
     kind: 'baseline', factType: 'implemented', statement: '订单中心已上线',
-    source: { type: 'session', sessionId: 'S-1' },
+    source: { type: 'document', relPath: '产品基线.md', quote: '订单中心上线' },
   }]))
   assert.equal(noEvidence.status, 400)
   assert.equal(noEvidence.body.code, 'FACT_IMPLEMENTED_EVIDENCE')
@@ -117,7 +128,7 @@ test('product facts bind to an application of the project; user scope rejects pr
     try {
       memoryFacts.proposeFacts(project.id, 'U-LOCAL', 'pm', [{
         scope: 'user', ...binding, kind: 'preference', factType: 'preference',
-        statement: '泄漏项目数据', source: { type: 'session' },
+        statement: '泄漏项目数据', source: { type: 'document', relPath: '产品基线.md' },
       }])
       assert.fail('expected FACT_USER_SCOPE_LEAK')
     } catch (error) {
@@ -130,7 +141,7 @@ test('duplicate candidates are deduped, rival statements form a conflict group',
   const project = await fixtureProject()
   const candidate = {
     kind: 'decision', factType: 'decided', subject: '迭代节奏', predicate: '采用',
-    statement: '项目采用双周迭代', source: { type: 'session', sessionId: 'S-1' },
+    statement: '项目采用双周迭代', source: sessionSource(project, 'S1', '项目采用双周迭代'),
   }
   const first = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([candidate]))
   assert.equal(first.status, 201)
@@ -143,7 +154,7 @@ test('duplicate candidates are deduped, rival statements form a conflict group',
 
   const rival = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
     kind: 'decision', factType: 'decided', subject: '迭代节奏', predicate: '采用',
-    statement: '项目采用四周迭代', source: { type: 'session', sessionId: 'S-2' },
+    statement: '项目采用四周迭代', source: sessionSource(project, 'S2', '项目采用四周迭代'),
   }]))
   assert.equal(rival.status, 201)
   assert.equal(rival.body.inserted, 1)
@@ -159,7 +170,7 @@ test('duplicate candidates are deduped, rival statements form a conflict group',
 test('adopt and reject require project.edit; user facts require ownership', async () => {
   const project = await fixtureProject()
   const proposed = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
-    kind: 'decision', factType: 'decided', statement: '网关走统一鉴权', source: { type: 'session', sessionId: 'S-1' },
+    kind: 'decision', factType: 'decided', statement: '网关走统一鉴权', source: sessionSource(project, 'S1', '网关走统一鉴权'),
   }]))
   const id = proposed.body.items[0].id
 
@@ -179,7 +190,7 @@ test('adopt and reject require project.edit; user facts require ownership', asyn
   assert.equal(history[0].after, 'confirmed')
 
   const rejectTarget = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
-    kind: 'decision', factType: 'assumption', statement: '假设采购模块明年才上', source: { type: 'session', sessionId: 'S-1' },
+    kind: 'decision', factType: 'assumption', statement: '假设采购模块明年才上', source: sessionSource(project, 'S1', '假设采购模块明年才上'),
   }]))
   const rejectId = rejectTarget.body.items[0].id
   const rejected = await call('POST', `/projects/${project.id}/memory/facts/decide`, { ids: [rejectId], decision: 'reject' }, 'pm')
@@ -191,8 +202,8 @@ test('adopt and reject require project.edit; user facts require ownership', asyn
 test('batch decide is atomic: one stale id rejects the whole batch', async () => {
   const project = await fixtureProject()
   const first = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([
-    { kind: 'profile', factType: 'decided', statement: '甲', source: { type: 'session' } },
-    { kind: 'profile', factType: 'decided', statement: '乙', source: { type: 'session' } },
+    { kind: 'profile', factType: 'decided', statement: '甲', source: sessionSource(project, 'A', '这是甲事实') },
+    { kind: 'profile', factType: 'decided', statement: '乙', source: sessionSource(project, 'B', '这是乙事实') },
   ]))
   const [a, b] = first.body.items.map((item) => item.id)
   await call('POST', `/projects/${project.id}/memory/facts/decide`, { ids: [a], decision: 'adopt' }, 'pm')
@@ -206,7 +217,7 @@ test('batch decide is atomic: one stale id rejects the whole batch', async () =>
 test('adopt with edits records field-level history and re-renders', async () => {
   const project = await fixtureProject()
   const proposed = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
-    kind: 'decision', factType: 'decided', subject: '发布窗口', statement: '每周三发布', source: { type: 'session' },
+    kind: 'decision', factType: 'decided', subject: '发布窗口', statement: '每周三发布', source: sessionSource(project, 'S1', '每周三发布'),
   }]))
   const id = proposed.body.items[0].id
 
@@ -225,7 +236,8 @@ test('adopt with edits records field-level history and re-renders', async () => 
 test('user scope: own facts only, delete and export formats', async () => {
   const proposed = await call('POST', '/memory/user', { facts: [{
     scope: 'user', kind: 'preference', factType: 'preference',
-    statement: '偏好：需求文档用 Markdown 交付', source: { type: 'session', sessionId: 'S-1' },
+    statement: '偏好：需求文档用 Markdown 交付',
+    source: { type: 'session', sessionId: 'S-1', messageId: 'M-1', quote: '需求文档用 Markdown 交付' },
   }] }, 'pm')
   assert.equal(proposed.status, 201, JSON.stringify(proposed.body))
   const id = proposed.body.items[0].id
@@ -268,7 +280,7 @@ test('user scope: own facts only, delete and export formats', async () => {
 test('machine zone renders with manual zone preserved', async () => {
   const project = await fixtureProject()
   const first = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
-    kind: 'profile', factType: 'decided', statement: '项目采用双周迭代', source: { type: 'session', sessionId: 'S-1' },
+    kind: 'profile', factType: 'decided', statement: '项目采用双周迭代', source: sessionSource(project, 'S1', '项目采用双周迭代'),
   }]))
   await call('POST', `/projects/${project.id}/memory/facts/decide`, { ids: [first.body.items[0].id], decision: 'adopt' }, 'pm')
 
@@ -285,13 +297,16 @@ test('machine zone renders with manual zone preserved', async () => {
   run('UPDATE project_memory_docs SET content_hash = ? WHERE id = ?', createHash('sha256').update(content, 'utf8').digest('hex'), docRow.id)
 
   const second = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
-    kind: 'decision', factType: 'decided', statement: '接口联调在每周五', source: { type: 'session', sessionId: 'S-2' },
+    kind: 'decision', factType: 'decided', statement: '接口联调在每周五', source: sessionSource(project, 'S2', '接口联调在每周五'),
   }]))
   await call('POST', `/projects/${project.id}/memory/facts/decide`, { ids: [second.body.items[0].id], decision: 'adopt' }, 'pm')
 
   const updated = fs.readFileSync(docPath, 'utf8')
   assert.match(updated, /人工补充：不要删除这一行/, 'manual zone survives re-render')
-  assert.match(updated, /接口联调在每周五/)
+  // decision facts render into the dedicated project doc, not the facts doc
+  const decisionDoc = fs.readFileSync(path.join(project.workspace, '决策记录', '决策记录.md'), 'utf8')
+  assert.match(decisionDoc, /接口联调在每周五/)
+  assert.ok(!updated.includes('接口联调在每周五'))
 
   const status = await call('GET', `/projects/${project.id}/memory/facts/doc`)
   assert.equal(status.status, 200)
@@ -302,7 +317,7 @@ test('machine zone renders with manual zone preserved', async () => {
 test('external modification blocks overwrite and feeds the import flow', async () => {
   const project = await fixtureProject()
   const proposed = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
-    kind: 'profile', factType: 'decided', statement: '先渲染一次', source: { type: 'session' },
+    kind: 'profile', factType: 'decided', statement: '先渲染一次', source: sessionSource(project, 'S1', '先渲染一次'),
   }]))
   await call('POST', `/projects/${project.id}/memory/facts/decide`, { ids: [proposed.body.items[0].id], decision: 'adopt' }, 'pm')
 
@@ -406,7 +421,7 @@ test('missing document sources mark facts source-missing and render the marker',
   assert.equal(status.status, 200)
   const row = store.get('SELECT freshness FROM memory_facts WHERE id = ?', proposed.body.items[0].id)
   assert.equal(row.freshness, 'source-missing')
-  const doc = fs.readFileSync(path.join(project.workspace, '项目记忆', '项目记忆.md'), 'utf8')
+  const doc = fs.readFileSync(path.join(project.workspace, '决策记录', '决策记录.md'), 'utf8')
   assert.match(doc, /来源失效/)
 })
 
@@ -439,4 +454,99 @@ test('confirmed product facts upsert implemented features and render the product
   assert.equal(status.status, 200)
   assert.equal(status.body.scope, 'product')
   assert.equal(status.body.counts.confirmed, 1)
+})
+
+// --- P1: session source verification -----------------------------------------
+
+test('session sources missing locators are rejected with FACT_SESSION_SOURCE_UNVERIFIED', async () => {
+  const project = await fixtureProject()
+  const proposed = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
+    kind: 'profile', factType: 'decided', statement: '缺少会话定位',
+    source: { type: 'session', quote: '缺少会话定位' },
+  }]))
+  assert.equal(proposed.status, 400)
+  assert.equal(proposed.body.code, 'FACT_SESSION_SOURCE_UNVERIFIED')
+  assert.ok(proposed.body.details.missing.includes('sessionId'))
+  assert.ok(proposed.body.details.missing.includes('messageId 或 turnId'))
+  const rows = store.get('SELECT COUNT(*) AS c FROM memory_facts WHERE project_id = ?', project.id)
+  assert.equal(rows.c, 0, 'rejected facts must not be written')
+})
+
+test('session sources with a too-short quote are rejected with FACT_SESSION_QUOTE_TOO_SHORT', async () => {
+  const project = await fixtureProject()
+  const proposed = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
+    kind: 'profile', factType: 'decided', statement: '原话过短',
+    source: { type: 'session', sessionId: `pmdesk-project-${project.id}-ws-00000000`, messageId: 'M-1', quote: '短' },
+  }]))
+  assert.equal(proposed.status, 400)
+  assert.equal(proposed.body.code, 'FACT_SESSION_QUOTE_TOO_SHORT')
+  assert.equal(store.get('SELECT COUNT(*) AS c FROM memory_facts WHERE project_id = ?', project.id).c, 0)
+})
+
+test('session sources bound to another project are rejected', async () => {
+  const project = await fixtureProject()
+  const proposed = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
+    kind: 'profile', factType: 'decided', statement: '跨项目会话来源',
+    source: { type: 'session', sessionId: 'pmdesk-project-OTHERPROJ-ws-00000000', messageId: 'M-1', quote: '跨项目会话来源' },
+  }]))
+  assert.equal(proposed.status, 400)
+  assert.equal(proposed.body.code, 'FACT_SESSION_SOURCE_UNVERIFIED')
+  assert.equal(store.get('SELECT COUNT(*) AS c FROM memory_facts WHERE project_id = ?', project.id).c, 0)
+})
+
+test('a quote that cannot be located in the host log is rejected', async () => {
+  const project = await fixtureProject()
+  const sessionId = `pmdesk-project-${project.id}-ws-00000001`
+  harvest.persistHarvestMessages(sessionId, project.id, null, [
+    { seq: 1, messageId: 'M-Q', role: 'assistant', turn: 1, text: '另一个消息内容而已' },
+  ])
+  const proposed = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
+    kind: 'profile', factType: 'decided', statement: '原话不在日志里',
+    source: { type: 'session', sessionId, messageId: 'M-Q', quote: '完全不存在的原文' },
+  }]))
+  assert.equal(proposed.status, 400)
+  assert.equal(proposed.body.code, 'FACT_SESSION_SOURCE_UNVERIFIED')
+  assert.equal(store.get('SELECT COUNT(*) AS c FROM memory_facts WHERE project_id = ?', project.id).c, 0)
+})
+
+test('session sources verified against the host log are citable after confirmation', async () => {
+  const project = await fixtureProject()
+  const sessionId = `pmdesk-project-${project.id}-ws-00000002`
+  harvest.persistHarvestMessages(sessionId, project.id, null, [
+    { seq: 1, messageId: 'M-V', role: 'assistant', turn: 2, text: '客户资料统一由 CRM 维护' },
+  ])
+  const proposed = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
+    kind: 'profile', factType: 'decided', statement: '客户资料统一由 CRM 维护',
+    source: { type: 'session', sessionId, messageId: 'M-V', turnId: 2, quote: '客户资料统一由 CRM 维护' },
+  }]))
+  assert.equal(proposed.status, 201, JSON.stringify(proposed.body))
+  const id = proposed.body.items[0].id
+
+  const listed = await call('GET', `/projects/${project.id}/memory/facts`)
+  const item = listed.body.items.find((fact) => fact.id === id)
+  assert.equal(item.source.verified, true)
+  assert.deepEqual(item.sessionRef, { sessionId, messageId: 'M-V', turnId: 2 })
+
+  await call('POST', `/projects/${project.id}/memory/facts/decide`, { ids: [id], decision: 'adopt' }, 'pm')
+  const partition = memoryFacts.factPartition(project.id, {})
+  assert.ok(partition.citable.some((fact) => fact.id === id), 'verified session facts become citable evidence')
+})
+
+test('unverified session facts stay out of the citable set even when confirmed', async () => {
+  const project = await fixtureProject()
+  const proposed = await call('POST', `/projects/${project.id}/memory/facts`, proposeBody([{
+    kind: 'preference', factType: 'preference', statement: '偏好：每周三评审',
+    source: sessionSource(project, 'U1', '每周三评审'),
+  }]))
+  assert.equal(proposed.status, 201, JSON.stringify(proposed.body))
+  const id = proposed.body.items[0].id
+
+  const listed = await call('GET', `/projects/${project.id}/memory/facts`)
+  const item = listed.body.items.find((fact) => fact.id === id)
+  assert.equal(item.source.verified, false, 'no host log rows: kept but unverified')
+  assert.deepEqual(item.sessionRef, { sessionId: `pmdesk-project-${project.id}-ws-00000000`, messageId: 'M-U1', turnId: null })
+
+  await call('POST', `/projects/${project.id}/memory/facts/decide`, { ids: [id], decision: 'adopt' }, 'pm')
+  const partition = memoryFacts.factPartition(project.id, {})
+  assert.ok(!partition.citable.some((fact) => fact.id === id), 'unverified session facts are never evidence')
 })

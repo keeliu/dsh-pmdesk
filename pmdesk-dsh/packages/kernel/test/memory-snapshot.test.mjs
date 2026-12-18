@@ -83,7 +83,7 @@ test('project snapshot carries doc metadata, the citable partition and app featu
   seedFeature(app.id)
   seedFact()
   seedFact({ proposed: true, scope: 'project', statement: '待确认的决策' })
-  seedFact({ scope: 'project', kind: 'preference', factType: 'assumption', statement: '假设：后续支持导出', source: { type: 'session', sessionId: 'S-SNAP', messageId: 'M-SNAP', quote: '后续支持导出' } })
+  seedFact({ scope: 'project', kind: 'preference', factType: 'assumption', statement: '假设：后续支持导出', source: { type: 'session', sessionId: `pmdesk-project-${project.id}-ws-00000000`, messageId: 'M-SNAP', quote: '后续支持导出' } })
 
   const snapshot = memory.memorySnapshot(project.id, { withContent: false })
   assert.equal(snapshot.scope, 'project')
