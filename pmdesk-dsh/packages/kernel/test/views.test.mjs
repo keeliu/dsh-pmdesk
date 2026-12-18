@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { strToU8, zipSync } from 'fflate'
 import { store, views, api, identity, docs, deliverables, seedProject, seedRequirement, addMember, seedUser, eventsOf } from './helpers.mjs'
 
 const pm = { id: 'U-PM', role: 'pm', name: '林产品' }
@@ -386,6 +387,51 @@ test('design docs accept raster images but not SVG, and images stay preview-only
   assert.equal(response.status, 200)
   assert.match(response.raw, /^image\/png/)
   assert.equal(Buffer.compare(Buffer.from(response.body), png), 0)
+})
+
+test('previews/doc resolves the application scope from the path when applicationId is absent', async () => {
+  const p = project()
+  store.run('UPDATE projects SET workspace_path = ? WHERE id = ?', store.dataRoot + '/projects/' + p.id, p.id)
+  const created = await api.handleApi({
+    method: 'POST', pathname: `projects/${p.id}/applications`, role: 'pm',
+    body: { name: '收银应用', type: 'android' },
+  })
+  const app = created.body.application
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+    + `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>收银操作</w:t></w:r></w:p></w:body></w:document>`
+  const body = Buffer.from(zipSync({ 'word/document.xml': strToU8(xml) }, { level: 0 }))
+  const saved = docs.saveProjectDoc(p.id, {
+    applicationId: app.id, section: 'manual', name: '前台收银操作手册.docx',
+    contentBase64: body.toString('base64'),
+  })
+  assert.equal(saved.relPath, `应用管理/${app.code}/操作手册/前台收银操作手册.docx`)
+
+  const inferred = await api.handleApi({
+    method: 'GET',
+    pathname: '/previews/doc',
+    query: { projectId: p.id, path: saved.relPath },
+    role: 'pm',
+  })
+  assert.equal(inferred.status, 200, inferred.body && inferred.body.error)
+  assert.match(inferred.raw, /^text\/html/)
+  assert.match(Buffer.from(inferred.body).toString('utf8'), /收银操作/)
+
+  const explicit = await api.handleApi({
+    method: 'GET',
+    pathname: '/previews/doc',
+    query: { projectId: p.id, path: saved.relPath, applicationId: app.id },
+    role: 'pm',
+  })
+  assert.equal(explicit.status, 200)
+
+  const unknownCode = await api.handleApi({
+    method: 'GET',
+    pathname: '/previews/doc',
+    query: { projectId: p.id, path: '应用管理/APP-NOPE/操作手册/前台收银操作手册.docx' },
+    role: 'pm',
+  })
+  assert.equal(unknownCode.status, 400)
+  assert.equal(unknownCode.body.code, 'PREVIEW_PATH_INVALID')
 })
 
 test('version report lists bundles and a restart flag through the route', async () => {

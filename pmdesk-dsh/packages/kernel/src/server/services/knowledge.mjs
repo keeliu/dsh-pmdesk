@@ -15,7 +15,7 @@ import { listUploadedDocs, saveProjectDoc } from './project-docs.mjs'
 
 const SHIPPED_STATUSES = ['全国推广中', '已关闭']
 const TEXT_EXT = new Set(['.md', '.markdown', '.txt', '.html', '.htm', '.json', '.csv'])
-const EXTRACTABLE_EXT = new Set([...TEXT_EXT, '.docx', '.xlsx', '.pdf'])
+const EXTRACTABLE_EXT = new Set([...TEXT_EXT, '.docx', '.xlsx', '.pdf', '.pptx'])
 const FILE_TEXT_LIMIT = 70000
 const TOTAL_TEXT_LIMIT = 200000
 export const BASELINE_PREFIX = '产品基线-'
@@ -47,17 +47,68 @@ function xmlText(xml) {
   return decodeEntities(String(xml).replace(/<[^>]*>/g, ' ')).replace(/[ \t]{2,}/g, ' ').trim()
 }
 
+function headingLevel(style) {
+  const match = String(style).toLowerCase().replace(/\s+/g, '').match(/(?:heading|标题)([1-6])/)
+  return match ? Number(match[1]) : 0
+}
+
+/**
+ * Structural docx extraction: walks paragraphs and tables in document order.
+ * Field instructions (TOC/PAGEREF/HYPERLINK ...) and revision deletions are
+ * dropped, heading styles become markdown headings, paragraphs are separated
+ * by blank lines so chunkers can split on them.
+ */
 function docxText(buffer) {
   const files = unzipSync(new Uint8Array(buffer))
   const raw = files['word/document.xml']
   if (!raw) throw new Error('缺少 word/document.xml')
   const xml = strFromU8(raw)
-    .replace(/<w:tab\/>/g, '\t')
-    .replace(/<\/w:p>/g, '\n')
-  return decodeEntities(xml.replace(/<[^>]*>/g, ''))
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
+    .replace(/<w:instrText[^>]*>[\s\S]*?<\/w:instrText>/g, '')
+    .replace(/<w:delText[^>]*>[\s\S]*?<\/w:delText>/g, '')
+  const lines = []
+  const blockRe = /<w:p\b[\s\S]*?<\/w:p>|<w:tbl\b[\s\S]*?<\/w:tbl>/g
+  let match
+  while ((match = blockRe.exec(xml)) !== null) {
+    const block = match[0]
+    if (block.startsWith('<w:tbl')) {
+      for (const row of block.matchAll(/<w:tr\b[\s\S]*?<\/w:tr>/g)) {
+        const cells = [...row[0].matchAll(/<w:tc\b[\s\S]*?<\/w:tc>/g)]
+          .map((cell) => xmlText(cell[0]).replace(/\s+/g, ' ').trim())
+          .filter(Boolean)
+        if (cells.length) lines.push(cells.join('\t'))
+      }
+      continue
+    }
+    const style = (block.match(/<w:pStyle[^>]*w:val="([^"]+)"/) || [])[1] || ''
+    const level = headingLevel(style)
+    const text = xmlText(block).replace(/[ \t]{2,}/g, ' ').trim()
+    if (!text) continue
+    lines.push(level ? `${'#'.repeat(level)} ${text}` : text)
+  }
+  return lines.join('\n\n').replace(/\n{4,}/g, '\n\n\n').trim()
+}
+
+/**
+ * PPTX extraction: walks ppt/slides/slideN.xml in slide order and collects
+ * every a:t run; runs on a slide are separated by newlines, slides by blank
+ * lines. Notes and layouts are ignored.
+ */
+function pptxText(buffer) {
+  const files = unzipSync(new Uint8Array(buffer))
+  const names = Object.keys(files)
+    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
+    .sort((a, b) => Number(a.match(/slide(\d+)\.xml$/)[1]) - Number(b.match(/slide(\d+)\.xml$/)[1]))
+  if (!names.length) throw new Error('缺少 ppt/slides 内容')
+  const slides = []
+  for (const name of names) {
+    const texts = []
+    for (const match of strFromU8(files[name]).matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)) {
+      const piece = decodeEntities(match[1]).trim()
+      if (piece) texts.push(piece)
+    }
+    if (texts.length) slides.push(texts.join('\n'))
+  }
+  return slides.join('\n\n').replace(/\n{4,}/g, '\n\n\n').trim()
 }
 
 function xlsxText(buffer) {
@@ -155,6 +206,8 @@ export function extractDocumentText(absolute, ext, { limit = FILE_TEXT_LIMIT } =
       text = docxText(fs.readFileSync(absolute))
     } else if (ext === '.xlsx') {
       text = xlsxText(fs.readFileSync(absolute))
+    } else if (ext === '.pptx') {
+      text = pptxText(fs.readFileSync(absolute))
     } else if (ext === '.pdf') {
       const extracted = pdfText(fs.readFileSync(absolute))
       if (extracted.error) return { text: '', truncated: false, error: extracted.error }
@@ -226,9 +279,16 @@ function pendingBaselines(projectId) {
 }
 
 function latestBaseline(projectId) {
-  return listUploadedDocs(projectId)
-    .filter((item) => item.section === 'baseline' && !item.applicationId && item.name.startsWith(BASELINE_PREFIX))
-    .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0] || null
+  // the baseline of record is the memory doc, not a plain upload; memory docs
+  // are excluded from listUploadedDocs by design
+  const row = get(
+    `SELECT * FROM project_memory_docs WHERE project_id = ? AND kind = 'baseline'
+       AND IFNULL(application_id, '') = '' AND status = 'active' ORDER BY version DESC LIMIT 1`,
+    projectId,
+  )
+  if (!row) return null
+  const name = row.rel_path.split('/').pop() || ''
+  return { relPath: row.rel_path, name, title: name.replace(/\.[^.]+$/, ''), updatedAt: row.updated_at }
 }
 
 /**
@@ -344,8 +404,87 @@ export function readDocContent(projectId, relPath, { limit = FILE_TEXT_LIMIT } =
   }
 }
 
+/** Full-text ceiling for paginated reads: enough for any real workspace doc. */
+const PAGE_TEXT_CAP = 500000
+
+/**
+ * Paginated deep read of one workspace file (uploads and memory docs alike).
+ * `offset`/`limit` page over characters; `heading` jumps to a heading's
+ * character offset. Memory docs are resolved through the `project_memory_docs`
+ * whitelist and carry their `kind/version/hash/status` plus a stale warning.
+ */
+export function readDocPage(projectId, relPath, { offset = 0, limit = FILE_TEXT_LIMIT, heading = '' } = {}) {
+  const workspace = get('SELECT workspace_path FROM projects WHERE id = ?', projectId)?.workspace_path || ''
+  const clean = String(relPath || '')
+  const absolute = path.resolve(workspace, clean)
+  const relative = path.relative(workspace, absolute)
+  const cleanPath = relative.split(path.sep).join('/')
+  if (!workspace || !clean || relative.startsWith('..') || path.isAbsolute(relative)) {
+    return { relPath: clean, name: '', ext: '', text: '', offset: 0, limit, total: 0, nextOffset: null, truncated: false, headings: [], heading: null, memory: null, error: '路径无效' }
+  }
+  if (!fs.existsSync(absolute)) {
+    return { relPath: clean, name: '', ext: '', text: '', offset: 0, limit, total: 0, nextOffset: null, truncated: false, headings: [], heading: null, memory: null, error: '文档不存在' }
+  }
+  const ext = path.extname(absolute).toLowerCase()
+  const extracted = extractDocumentText(absolute, ext, { limit: PAGE_TEXT_CAP })
+  const full = extracted.text
+  const headings = []
+  let start = 0
+  while (start <= full.length) {
+    let end = full.indexOf('\n', start)
+    if (end === -1) end = full.length
+    const line = full.slice(start, end).trim()
+    const match = line.match(/^(#{1,6})\s+(.*)$/)
+    if (match) headings.push({ level: match[1].length, title: match[2].trim(), offset: start })
+    if (end === full.length) break
+    start = end + 1
+  }
+  let headingHit = null
+  let effectiveOffset = offset
+  if (heading) {
+    const target = String(heading).trim()
+    headingHit = headings.find((item) => item.title === target) || null
+    if (!headingHit) {
+      return { relPath: cleanPath, name: path.basename(relative), ext, text: '', offset, limit, total: full.length, nextOffset: null, truncated: false, headings, heading: null, memory: null, error: '标题不存在' }
+    }
+    effectiveOffset = headingHit.offset
+  }
+  const total = full.length
+  const safeOffset = Math.min(effectiveOffset, total)
+  const slice = safeOffset >= total ? '' : full.slice(safeOffset, safeOffset + limit)
+  const nextOffset = safeOffset + slice.length < total ? safeOffset + slice.length : null
+  const memoryRow = get(
+    'SELECT * FROM project_memory_docs WHERE project_id = ? AND rel_path = ? ORDER BY version DESC, created_at DESC LIMIT 1',
+    projectId, cleanPath,
+  ) || null
+  return {
+    relPath: cleanPath,
+    name: path.basename(relative),
+    ext,
+    text: slice,
+    offset: safeOffset,
+    limit,
+    total,
+    nextOffset,
+    truncated: nextOffset !== null,
+    headings,
+    heading: headingHit ? { title: headingHit.title, level: headingHit.level, offset: headingHit.offset } : null,
+    memory: memoryRow
+      ? {
+          kind: memoryRow.kind,
+          version: memoryRow.version,
+          hash: memoryRow.content_hash || '',
+          status: memoryRow.status,
+          stale: memoryRow.status === 'stale',
+          warning: memoryRow.status === 'stale' ? '该记忆文档已标记 stale，依据可能已变化，请复核后再作为确定结论' : '',
+        }
+      : null,
+    error: extracted.error,
+  }
+}
+
 /** Write a baseline document; same-name history is kept by saveProjectDoc. */
-export function writeBaseline(projectId, { name, content, basis, applicationId } = {}, actor) {
+export function writeBaseline(projectId, { name, content, basis, applicationId, registerKnowledge = true } = {}, actor) {
   requireAction(actor && actor.role, 'project.edit')
   const text = String(content || '').trim()
   if (!text) fail(400, '基线正文不能为空', 'BASELINE_EMPTY')
@@ -363,6 +502,7 @@ export function writeBaseline(projectId, { name, content, basis, applicationId }
     applicationId: applicationId || null,
     name: fileName,
     contentBase64: Buffer.from(text, 'utf8').toString('base64'),
+    registerKnowledge,
   })
   const applicationName = doc.applicationName || ''
   logEvent({

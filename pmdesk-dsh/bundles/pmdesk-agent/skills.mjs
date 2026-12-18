@@ -59,7 +59,7 @@ export const SKILLS = [
     stages: ['clarify'],
     description: '按角色目标/范围/边界/验收口径五维补齐澄清信息，并识别提出方与涉及应用。',
     whenToUse: '需求处于「需求调研中」，或用户继续补充需求背景时。',
-    content: `${base}\n一次最多问 4 个问题，每题 2–4 个选项；缺口补齐后用 update_clarification 提交提案。`,
+    content: `${base}\n一次最多问 4 个问题，每题 2–4 个选项；缺口补齐后用 update_clarification 提交提案。澄清开始前先看 pmdesk_query kind=requirement 返回的 attachments：非空时用 pmdesk_read_doc 按 relPath 逐份深读可提取正文的附件，提炼诉求要点与候选澄清问题；不可提取的附件（截图、.ppt 等）只以文件名作出处，不虚构正文。`,
   },
   {
     name: 'grill-me',

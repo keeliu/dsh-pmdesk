@@ -14,24 +14,26 @@ const wikiSkill = fs.readFileSync(new URL('../skills/pmdesk-wiki/SKILL.md', impo
 const analysisSkill = fs.readFileSync(new URL('../skills/prd-analysis/SKILL.md', import.meta.url), 'utf8')
 
 test('the wiki proposal actions are in the closed action list', () => {
-  for (const action of ['publish_wiki_pages', 'request_wiki_compile', 'archive_wiki_page']) {
+  for (const action of ['publish_wiki_pages', 'request_wiki_compile', 'save_wiki_drafts', 'archive_wiki_page']) {
     assert.match(src, new RegExp(`'${action}',`), `${action} missing from ACTIONS`)
   }
 })
 
 test('the wiki proposal actions require the pmdesk-wiki skill', () => {
-  for (const action of ['publish_wiki_pages', 'request_wiki_compile', 'archive_wiki_page']) {
+  for (const action of ['publish_wiki_pages', 'request_wiki_compile', 'save_wiki_drafts', 'archive_wiki_page']) {
     assert.match(src, new RegExp(`${action}: \\{ any: \\['pmdesk-wiki'\\]`), `${action} missing from SKILL_GATES`)
   }
 })
 
 test('the wiki actions are project-scoped in the proposal tool', () => {
-  assert.match(src, /'publish_wiki_pages', 'request_wiki_compile', 'archive_wiki_page'\]\.includes\(args\.action\)/)
+  assert.match(src, /'publish_wiki_pages', 'request_wiki_compile', 'save_wiki_drafts', 'archive_wiki_page'\]\.includes\(args\.action\)/)
 })
 
 test('pmdesk_kb is registered with read-only knowledge ops', () => {
   assert.match(src, /name: 'pmdesk_kb'/)
-  const enumLine = src.match(/enum: \['sources'[\s\S]*?\]/)?.[0] || ''
+  const enumLine = src.match(/export const KB_OPS = \[[\s\S]*?\]/)?.[0] || ''
+  assert.ok(enumLine, 'KB_OPS registry not found')
+  assert.match(src, /enum: KB_OPS/)
   for (const op of ['sources', 'search', 'pages', 'page', 'ask', 'askHistory', 'gaps', 'graph', 'coverage', 'jobs', 'job', 'ontology']) {
     assert.match(enumLine, new RegExp(`'${op}'`), `pmdesk_kb op ${op} missing`)
   }
@@ -86,6 +88,7 @@ test('the pmdesk-wiki skill enforces citations, closed types and publish honesty
   assert.match(wikiSkill, /page:<页面id>/)
   assert.match(wikiSkill, /unverified 页面并标注「待核实」/)
   assert.match(wikiSkill, /action=publish_wiki_pages/)
+  assert.match(wikiSkill, /action=save_wiki_drafts/)
   assert.match(wikiSkill, /action=request_wiki_compile/)
   assert.match(wikiSkill, /action=archive_wiki_page/)
   assert.match(wikiSkill, /状态是 draft 时只能说「待发布」/)

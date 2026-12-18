@@ -6,11 +6,18 @@
  * apart. No permission checks live here: callers pass an already-authorized
  * `user` and the services do the gating.
  */
+import path from 'node:path'
+import fs from 'node:fs'
 import { get, all, run, now, uid, parseJson, tx, logEvent } from './db.mjs'
 import { requirementView, projectView } from './core.mjs'
 import { normalizeRequester, requesterComplete } from './services/requester.mjs'
 import { ACTION_NAMES, MEMORY_SKILLS } from './services/actions-list.mjs'
 import { projectWorkspaceRoot } from './services/workspace.mjs'
+import { saveProjectDoc } from './services/project-docs.mjs'
+import { extractDocumentText } from './services/knowledge.mjs'
+
+/** The only file types a requirement intake may attach (requirement-intake). */
+const ATTACH_EXT = new Set(['.doc', '.docx', '.pdf', '.ppt', '.pptx', '.md', '.markdown', '.html', '.htm'])
 
 export const CLARIFY_LABELS = {
   requester: '提出方信息',
@@ -580,7 +587,7 @@ export function createIteration({ projectId, name, goal = '', startDate = '', en
   return listIterations(projectId).find((item) => item.id === id)
 }
 
-export function createRequirement({ projectId, title, sourceText = '', description = '', originType = '会话', actorId = null }) {
+export function createRequirement({ projectId, title, sourceText = '', description = '', originType = '会话', actorId = null, attachments = [] }) {
   const project = getProject(projectId)
   if (!project) throw Object.assign(new Error('项目不存在'), { statusCode: 404, code: 'PROJECT_NOT_FOUND' })
   if (project.status === 'archived') throw Object.assign(new Error('项目已归档，数据只读；请先恢复项目'), { statusCode: 409, code: 'PROJECT_ARCHIVED' })
@@ -588,27 +595,78 @@ export function createRequirement({ projectId, title, sourceText = '', descripti
   if (!clean) throw Object.assign(new Error('需求标题不能为空'), { statusCode: 400, code: 'TITLE_REQUIRED' })
   const id = uid('R-')
   const stamp = now()
-  run(
-    `INSERT INTO requirements (id, project_id, title, status, origin_type, source_json, description, created_at, updated_at, stall_since)
-     VALUES (?,?,?,?,?,?,?,?,?,?)`,
-    id,
-    projectId,
-    clean,
-    '需求调研中',
-    originType,
-    JSON.stringify({ text: sourceText, excerpt: sourceText.slice(0, 200) }),
-    description,
-    stamp,
-    stamp,
-    stamp,
-  )
-  logEvent({
-    projectId,
-    requirementId: id,
-    type: 'intake',
-    message: `登记需求：${clean}`,
-    payload: { originType, hasSource: Boolean(sourceText) },
-    actorId,
-  })
-  return getRequirement(id)
+  // Files land on disk inside the transaction; on any failure the written
+  // files are removed and the DB rows roll back, so no orphan stays behind.
+  const written = []
+  try {
+    tx(() => {
+      let mergedText = String(sourceText || '')
+      const names = []
+      for (const item of Array.isArray(attachments) ? attachments : []) {
+        const ext = path.extname(String(item && item.name ? item.name : '')).toLowerCase()
+        if (!ATTACH_EXT.has(ext)) {
+          throw Object.assign(new Error(`附件类型不支持：${item && item.name ? item.name : ext}（支持 word / pdf / ppt / md / html）`), {
+            statusCode: 400,
+            code: 'ATTACH_TYPE_UNSUPPORTED',
+          })
+        }
+        const saved = saveProjectDoc(projectId, {
+          section: 'materials',
+          applicationId: null,
+          name: item.name,
+          contentBase64: item.contentBase64,
+        })
+        const absolute = path.resolve(projectWorkspaceRoot(projectId), saved.relPath)
+        written.push(absolute)
+        const extracted = extractDocumentText(absolute, path.extname(saved.name).toLowerCase())
+        if (extracted.text) {
+          mergedText += `\n\n【附件《${saved.name}》正文】\n${extracted.text}${extracted.truncated ? '\n（正文过长，仅并入开头部分）' : ''}`
+        }
+        run(
+          `INSERT INTO requirement_docs (id, project_id, requirement_id, rel_path, name, section, created_at)
+           VALUES (?,?,?,?,?,?,?)`,
+          uid('D-'),
+          projectId,
+          id,
+          saved.relPath,
+          saved.name,
+          saved.section,
+          stamp,
+        )
+        names.push(saved.name)
+      }
+      run(
+        `INSERT INTO requirements (id, project_id, title, status, origin_type, source_json, description, created_at, updated_at, stall_since)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`,
+        id,
+        projectId,
+        clean,
+        '需求调研中',
+        originType,
+        JSON.stringify({ text: mergedText, excerpt: mergedText.slice(0, 200) }),
+        description,
+        stamp,
+        stamp,
+        stamp,
+      )
+      logEvent({
+        projectId,
+        requirementId: id,
+        type: 'intake',
+        message: `登记需求：${clean}`,
+        payload: { originType, hasSource: Boolean(mergedText), attachments: names },
+        actorId,
+      })
+    })
+    return getRequirement(id)
+  } catch (error) {
+    for (const file of written) {
+      try {
+        fs.rmSync(file, { force: true })
+      } catch {
+        // best-effort cleanup only
+      }
+    }
+    throw error
+  }
 }

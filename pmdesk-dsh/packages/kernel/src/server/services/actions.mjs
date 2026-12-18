@@ -19,8 +19,8 @@ import { createProject } from './projects.mjs'
 import { createIteration, assignRequirement } from './iterations.mjs'
 import { exportDeliverable } from './deliverables.mjs'
 import { resolveRequirementDocs, resolveDesignSpecSource, applicationsOfRequirement } from './project-docs.mjs'
-import { writeBaseline } from './knowledge.mjs'
 import { writeMemoryDoc, MEMORY_KINDS } from './memory.mjs'
+import { purgeMemoryKnowledgeSources } from './knowledge-base.mjs'
 import { listApplications, createApplication } from './applications.mjs'
 import { normalizeFlowchartSteps, renderFlowchartHtml } from './flowchart-html.mjs'
 import { latestSkillEvidence, saveSpecQuality, latestSpecQuality } from '../repo.mjs'
@@ -1624,20 +1624,25 @@ registerAction('export_deliverable', ({ payload, project, user, role }) => {
   return { exportId: exported.export.id, fileName: exported.export.fileName, sha256: exported.export.sha256 }
 })
 
-registerAction('publish_baseline', ({ payload, project, user, role }) => {
+registerAction('publish_baseline', ({ payload, project, user }) => {
   if (!project) throw new ProposalError('生成产品基线需要项目上下文', { code: 'PROJECT_REQUIRED' })
-  const written = writeBaseline(project.id, {
+  // a confirmed baseline is a memory artifact: it lands in the memory card and
+  // stays out of the knowledge base, same as baselines from 立即整理
+  const written = writeMemoryDoc(project.id, {
+    kind: 'baseline',
     name: payload.name,
     content: payload.content,
     basis: payload.basis,
     applicationId: payload.applicationId || null,
   }, user)
   return {
-    relPath: written.doc.relPath,
-    name: written.doc.name,
-    applicationId: written.doc.applicationId || null,
-    bytes: written.doc.bytes,
-    backup: written.doc.backup,
+    relPath: written.relPath,
+    name: written.title,
+    applicationId: written.applicationId || null,
+    bytes: Buffer.byteLength(String(payload.content || ''), 'utf8'),
+    backup: written.backup || null,
+    version: written.version,
+    unchanged: written.unchanged,
   }
 })
 
@@ -1650,6 +1655,9 @@ registerAction('generate_memory_doc', ({ payload, project, user }) => {
     })
   }
   const written = writeMemoryDoc(project.id, { ...payload, kind }, user)
+  // Memory docs never enter the knowledge base; sweep any legacy rows that a
+  // pre-2026-12-15 rescan may have registered for their paths.
+  purgeMemoryKnowledgeSources(project.id)
   return {
     kind: written.kind,
     applicationId: written.applicationId || null,

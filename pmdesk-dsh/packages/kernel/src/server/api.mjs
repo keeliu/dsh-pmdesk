@@ -99,7 +99,7 @@ import './services/actions.mjs'
 import { nextStatuses, gateIssues } from './services/status.mjs'
 import { milestoneView } from './services/milestones.mjs'
 import { listProjectDocs, readProjectDoc, readProjectDocFile, registerDocLink, resolveRequirementDocs, saveProjectDoc, listDocProducts, replaceDocProducts } from './services/project-docs.mjs'
-import { knowledgeSnapshot, readDocContent } from './services/knowledge.mjs'
+import { knowledgeSnapshot, readDocPage, canExtractText } from './services/knowledge.mjs'
 import {
   listKnowledgeSources, rescanKnowledgeSources, searchKnowledge, listWikiPages, getWikiPage,
   wikiThemeTree, wikiPageDiff, saveWikiDraft, publishWikiPage, archiveWikiPage, rollbackWikiPage,
@@ -109,7 +109,7 @@ import {
   shareWikiPage, listPageShares, decidePageShare,
 } from './services/knowledge-base.mjs'
 import { API_VERSION } from './api-version.mjs'
-import { listMemory, readMemory, memoryRefreshPrompt, memorySnapshot } from './services/memory.mjs'
+import { listMemory, readMemory, reviseMemoryDoc, memoryRefreshPrompt, memorySnapshot, materialsFor } from './services/memory.mjs'
 import { listMemoryProposals, decideMemoryProposals } from './services/memory-proposals.mjs'
 import {
   proposeFacts, listFacts, decideFacts, listConflicts, supersedeFact,
@@ -253,15 +253,17 @@ function artifactPreviewPage(kind, id, query) {
       id,
     )
     if (!row) throw Object.assign(new Error('分析版本不存在'), { statusCode: 404, code: 'PREVIEW_NOT_FOUND' })
+    const body = renderAnalysisHtml({
+      title: row.title + ' · 分析 v' + row.version,
+      code: row.code,
+      version: row.version,
+      createdAt: row.created_at,
+      analysis: parseJsonSafe(row.analysis_json, {}),
+    })
     return {
       mime: 'text/html; charset=utf-8',
-      body: renderAnalysisHtml({
-        title: row.title + ' · 分析 v' + row.version,
-        code: row.code,
-        version: row.version,
-        createdAt: row.created_at,
-        analysis: parseJsonSafe(row.analysis_json, {}),
-      }),
+      body: annotate ? injectAnnotation(body, { pageId: artifactAnnoPageId(kind, id) }).html : body,
+      csp: annotate ? 'prototype' : undefined,
     }
   }
   throw Object.assign(new Error('该产物类型不支持网页预览：' + kind), {
@@ -308,6 +310,22 @@ function impactOf(text, analysis) {
     if (head && haystack.includes(head)) impacts.push({ kind: 'rule', label: String(label) })
   }
   return impacts
+}
+
+function requirementDocs(requirementId) {
+  return all(
+    'SELECT * FROM requirement_docs WHERE requirement_id = ? ORDER BY created_at ASC, id ASC',
+    requirementId,
+  ).map((row) => ({
+    id: row.id,
+    name: row.name,
+    relPath: row.rel_path,
+    section: row.section,
+    sectionLabel: '需求原始材料',
+    bytes: 0,
+    extractable: canExtractText(path.extname(row.name)),
+    createdAt: row.created_at,
+  }))
 }
 
 function requirementDossier(id, role) {
@@ -366,6 +384,7 @@ function requirementDossier(id, role) {
     requester: requirement.requester || null,
     involvedApps: requirement.involvedApps || [],
     docSources: resolveRequirementDocs(detail.project.id, requirement.involvedApps || []),
+    attachments: requirementDocs(id),
     analysis: detail.versions.length ? { version: detail.versions[0].version, analysis: detail.versions[0].analysis } : null,
     analysisVersions: (detail.versions || []).map((item) => ({
       version: item.version, note: item.note, createdAt: item.createdAt,
@@ -519,6 +538,7 @@ function requirementDetail(id, role) {
     relations,
     iter: requirement.iteration_id || null,
     outputs: listOutputs(id),
+    attachments: requirementDocs(id),
   }
 }
 
@@ -860,8 +880,27 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         }
         if (parts[3] === 'content') return ok(readProjectDoc(project.id, query.path, { applicationId }))
         if (parts[3] === 'extract') {
-          const limit = Math.min(Math.max(Number(query.limit) || 70000, 1000), 200000)
-          const result = readDocContent(project.id, String(query.path || ''), { limit })
+          const parsePageNumber = (name) => {
+            if (query[name] === undefined || query[name] === '') return null
+            const raw = String(query[name])
+            if (!/^\d+$/.test(raw)) return 'invalid'
+            return Number(raw)
+          }
+          const limitRaw = parsePageNumber('limit')
+          const offsetRaw = parsePageNumber('offset')
+          if (limitRaw === 'invalid' || (limitRaw !== null && limitRaw < 1)) {
+            return fail(400, 'limit 必须是正整数', { code: 'DOC_LIMIT_INVALID' })
+          }
+          if (offsetRaw === 'invalid' || (offsetRaw !== null && offsetRaw < 0)) {
+            return fail(400, 'offset 必须是非负整数', { code: 'DOC_OFFSET_INVALID' })
+          }
+          const limit = Math.min(Math.max(limitRaw === null ? 70000 : limitRaw, 1), 200000)
+          const offset = offsetRaw === null ? 0 : Math.min(offsetRaw, 100000000)
+          const result = readDocPage(project.id, String(query.path || ''), {
+            limit,
+            offset,
+            heading: query.heading !== undefined ? String(query.heading) : '',
+          })
           if (result.error === '路径无效') return fail(400, '文档路径无效', { code: 'DOC_PATH_INVALID' })
           return ok(result)
         }
@@ -925,11 +964,14 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
         }
         if (method === 'GET' && parts[3] === 'sources') {
           try {
-            return ok({ sources: listKnowledgeSources(project.id, {
+            const result = listKnowledgeSources(project.id, {
               origin: query.origin ? String(query.origin) : '',
               applicationId: query.applicationId ? String(query.applicationId) : '',
               status: query.status ? String(query.status) : '',
-            }) })
+              limit: query.limit,
+              offset: query.offset,
+            })
+            return ok({ sources: result.items, total: result.total, limit: result.limit, offset: result.offset })
           } catch (error) {
             return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
           }
@@ -1107,10 +1149,12 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
       if (parts[2] === 'memory') {
         const memoryApplicationId = query.applicationId ? String(query.applicationId) : null
         if (method === 'GET' && parts.length === 3) {
+          const snapshot = memorySnapshot(project.id, { withContent: false, applicationId: memoryApplicationId })
           return ok({
             memory: listMemory(project.id, { applicationId: memoryApplicationId }),
             applicationId: memoryApplicationId,
-            stale: memorySnapshot(project.id, { withContent: false, applicationId: memoryApplicationId }).stale,
+            stale: snapshot.stale,
+            snapshot,
           })
         }
         if (parts.length >= 4 && parts[3] === 'facts') {
@@ -1121,6 +1165,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
               kind: query.kind ? String(query.kind) : '',
               factType: query.factType ? String(query.factType) : '',
               status: query.status ? String(query.status) : '',
+              keyword: query.keyword ? String(query.keyword) : '',
               limit: query.limit, offset: query.offset,
             }))
           }
@@ -1233,8 +1278,24 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
           }
         }
+        if (method === 'GET' && parts.length === 5 && parts[4] === 'materials') {
+          return ok({ materials: materialsFor(project.id, parts[3], memoryApplicationId) })
+        }
         if (method === 'GET' && parts.length === 4) {
           return ok(readMemory(project.id, parts[3], { applicationId: memoryApplicationId }))
+        }
+        if (method === 'POST' && parts.length === 4 && parts[3] !== 'refresh') {
+          if (!can(actor.role, 'project.edit')) return fail(403, '无权修订记忆文档', { code: 'FORBIDDEN' })
+          try {
+            return ok(reviseMemoryDoc(project.id, {
+              kind: parts[3],
+              applicationId: body.applicationId || memoryApplicationId,
+              content: body.content,
+              baseHash: body.baseHash,
+            }, actor))
+          } catch (error) {
+            return fail(error.statusCode || 400, error.message, { code: error.code, details: error.details })
+          }
         }
         if (method === 'POST' && parts.length === 4 && parts[3] === 'refresh') {
           const typedApplicationId = body.applicationId || memoryApplicationId
@@ -1529,6 +1590,7 @@ export async function handleApi({ method = 'GET', pathname = '/', query = {}, bo
             description: body.description || '',
             originType: body.originType || '会话',
             actorId: actor.id,
+            attachments: Array.isArray(body.attachments) ? body.attachments : [],
           })
           return { status: 201, body: { requirement: created } }
         }

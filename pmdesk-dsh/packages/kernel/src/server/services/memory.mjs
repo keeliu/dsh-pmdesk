@@ -11,9 +11,11 @@ import { all, get, now, run, uid, logEvent } from '../db.mjs'
 import { recordAudit, requireAction } from '../core.mjs'
 import { listUploadedDocs, saveProjectDoc } from './project-docs.mjs'
 import { canExtractText, writeBaseline } from './knowledge.mjs'
-import { registerKnowledgeSource } from './knowledge-base.mjs'
 import { projectWorkspaceRoot } from './workspace.mjs'
 import { MEMORY_SKILLS } from './actions-list.mjs'
+import { factPartition } from './memory-facts.mjs'
+import { queryFeatures } from './feature-index.mjs'
+import { docDigest, fileHash } from './doc-digest.mjs'
 
 export const MEMORY_KINDS = {
   profile: { label: '项目画像', dir: '项目画像', file: '项目画像.md', skill: MEMORY_SKILLS.profile[0] },
@@ -82,6 +84,7 @@ function rowView(row) {
     confirmedAt: row.confirmed_at,
     confirmedBy: row.confirmed_by,
     updatedAt: row.updated_at,
+    contentHash: row.content_hash || '',
   }
 }
 
@@ -180,6 +183,58 @@ export function listMemory(projectId, { refresh = true, applicationId } = {}) {
   })
 }
 
+/**
+ * Paginated index of confirmed memory docs (latest version per kind and
+ * scope) for `pmdesk_query kind=docs`: metadata plus the heading index, no
+ * body text. An `applicationId` restricts to that application's baseline /
+ * design spec rows.
+ */
+export function memoryDocsIndex(projectId, { kind = '', applicationId = '', limit = 100, offset = 0 } = {}) {
+  const app = applicationOf(projectId, applicationId)
+  const kinds = Object.keys(MEMORY_KINDS).concat('facts')
+  if (kind && !kinds.includes(kind)) fail(400, `未知记忆类型：${kind}`, 'MEMORY_KIND_INVALID', { kinds })
+  if (app && kind && !APPLICATION_MEMORY_KINDS.includes(kind)) {
+    fail(400, `应用级记忆只支持产品基线与设计规范：${kind}`, 'MEMORY_KIND_NOT_APPLICATION', { kinds: APPLICATION_MEMORY_KINDS })
+  }
+  const where = ["project_id = ? AND status <> 'superseded'"]
+  const args = [projectId]
+  if (kind) { where.push('kind = ?'); args.push(kind) }
+  if (app) { where.push('application_id = ?'); args.push(app.id) }
+  const rows = all(
+    `SELECT * FROM project_memory_docs WHERE ${where.join(' AND ')} ORDER BY kind, application_id, version DESC, created_at DESC`,
+    ...args,
+  )
+  const seen = new Set()
+  const items = []
+  for (const row of rows) {
+    const key = `${row.kind}|${row.application_id || ''}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const appRow = row.application_id ? get('SELECT * FROM applications WHERE id = ?', row.application_id) : null
+    const digest = docDigest(projectId, row.rel_path)
+    items.push({
+      kind: row.kind,
+      scope: row.application_id ? 'application' : 'project',
+      applicationId: row.application_id || null,
+      applicationName: appRow ? appRow.name : '',
+      relPath: row.rel_path,
+      title: row.title,
+      version: row.version,
+      status: row.status,
+      updatedAt: row.updated_at,
+      hash: row.content_hash || fileHash(projectId, row.rel_path),
+      headings: digest.headings,
+      summary: row.summary || digest.summary,
+    })
+  }
+  const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500)
+  const safeOffset = Math.min(Math.max(Number(offset) || 0, 0), 100000)
+  const total = items.length
+  const page = items.slice(safeOffset, safeOffset + safeLimit)
+  const nextOffset = safeOffset + page.length < total ? safeOffset + page.length : null
+  return { items: page, total, limit: safeLimit, offset: safeOffset, nextOffset, truncated: nextOffset !== null }
+}
+
 function readContent(root, relPath, limit) {
   const absolute = path.resolve(root, relPath)
   const relative = path.relative(root, absolute)
@@ -219,7 +274,9 @@ export function readMemory(projectId, kind, { withContent = true, limit = CONTEN
   }
 }
 
-function snapshotDoc(hit) {
+function snapshotDoc(projectId, hit) {
+  const row = hit.doc
+  const digest = row && row.relPath ? docDigest(projectId, row.relPath) : { headings: [], summary: '' }
   return {
     kind: hit.kind,
     label: MEMORY_KINDS[hit.kind].label,
@@ -228,44 +285,73 @@ function snapshotDoc(hit) {
     resolvedFrom: hit.resolvedFrom,
     fallback: hit.fallback,
     status: hit.status,
-    version: hit.doc ? hit.doc.version : 0,
-    title: hit.doc ? hit.doc.title : MEMORY_KINDS[hit.kind].file,
-    relPath: hit.doc ? hit.doc.relPath : '',
-    confirmedAt: hit.doc ? hit.doc.confirmedAt : null,
+    version: row ? row.version : 0,
+    title: row ? row.title : MEMORY_KINDS[hit.kind].file,
+    relPath: row ? row.relPath : '',
+    hash: row ? row.contentHash || fileHash(projectId, row.relPath) : null,
+    confirmedAt: row ? row.confirmedAt : null,
+    updatedAt: row ? row.updatedAt : null,
+    headings: digest.headings,
+    summary: row ? row.summary || digest.summary : '',
     content: hit.content,
+  }
+}
+
+/** Feature index counts plus the first implemented entries by name. */
+function featureSummary(projectId, applicationId) {
+  const counts = { total: 0, implemented: 0, planned: 0, pending: 0 }
+  for (const row of all(
+    'SELECT status, COUNT(*) AS c FROM application_features WHERE project_id = ? AND application_id = ? GROUP BY status',
+    projectId, applicationId,
+  )) {
+    counts.total += row.c
+    if (Object.prototype.hasOwnProperty.call(counts, row.status)) counts[row.status] = row.c
+  }
+  const implemented = queryFeatures(projectId, { applicationId, status: 'implemented', limit: 10, offset: 0 }).items
+  return {
+    total: counts.total,
+    implemented: counts.implemented,
+    planned: counts.planned,
+    pending: counts.pending,
+    summary: implemented.map((feature) => `${feature.name}${feature.module ? `（${feature.module}）` : ''}`),
   }
 }
 
 /**
  * What the analysis skill reads: project docs, each application's own docs
- * (and the project fallback when it has none), plus the active bodies.
+ * (and the project fallback when it has none), the citable fact partition and
+ * the feature index counts. Facts never leak across projects or scopes.
  */
 export function memorySnapshot(projectId, { withContent = true, applicationId } = {}) {
   if (applicationId) {
     const app = applicationOf(projectId, applicationId)
-    const docs = APPLICATION_MEMORY_KINDS.map((kind) => snapshotDoc(readMemory(projectId, kind, { withContent, applicationId: app.id })))
+    const docs = APPLICATION_MEMORY_KINDS.map((kind) => snapshotDoc(projectId, readMemory(projectId, kind, { withContent, applicationId: app.id })))
     return {
       projectId,
       scope: 'application',
       application: { id: app.id, code: app.code, name: app.name },
       docs,
+      facts: factPartition(projectId, { scope: 'product', applicationId: app.id }),
+      features: featureSummary(projectId, app.id),
       stale: docs.filter((doc) => doc.status === 'stale').map((doc) => doc.kind),
       applications: [],
     }
   }
-  const docs = Object.keys(MEMORY_KINDS).map((kind) => snapshotDoc(readMemory(projectId, kind, { withContent })))
+  const docs = Object.keys(MEMORY_KINDS).map((kind) => snapshotDoc(projectId, readMemory(projectId, kind, { withContent })))
   const applications = all('SELECT id, code, name FROM applications WHERE project_id = ? ORDER BY created_at ASC', projectId)
     .map((app) => ({
       id: app.id,
       code: app.code,
       name: app.name,
-      docs: APPLICATION_MEMORY_KINDS.map((kind) => snapshotDoc(readMemory(projectId, kind, { withContent: false, applicationId: app.id }))),
+      docs: APPLICATION_MEMORY_KINDS.map((kind) => snapshotDoc(projectId, readMemory(projectId, kind, { withContent: false, applicationId: app.id }))),
+      features: featureSummary(projectId, app.id),
     }))
   return {
     projectId,
     scope: 'project',
     application: null,
     docs,
+    facts: factPartition(projectId, { scope: 'project' }),
     stale: docs.filter((doc) => doc.status === 'stale').map((doc) => doc.kind),
     applications,
   }
@@ -326,6 +412,7 @@ export function writeMemoryDoc(projectId, payload = {}, actor) {
   } else if (kind === 'baseline') {
     const published = writeBaseline(projectId, {
       name, content: text, basis: payload.basis, applicationId: app ? app.id : null,
+      registerKnowledge: false,
     }, actor).doc
     written = { relPath: published.relPath, name: published.name, backup: published.backup || null }
     name = published.name
@@ -335,6 +422,7 @@ export function writeMemoryDoc(projectId, payload = {}, actor) {
       applicationId: app ? app.id : null,
       name,
       contentBase64: body.toString('base64'),
+      registerKnowledge: false,
     })
   }
 
@@ -369,19 +457,6 @@ export function writeMemoryDoc(projectId, payload = {}, actor) {
     payload: { kind, applicationId: app ? app.id : null, relPath: written.relPath, version, bytes: body.length, basis },
     actorId: actor && actor.id ? actor.id : null,
   })
-  try {
-    registerKnowledgeSource(projectId, {
-      origin: 'memory',
-      applicationId: app ? app.id : null,
-      relPath: written.relPath,
-      title: name.replace(/\.[^.]+$/, ''),
-      ext: path.extname(written.relPath).toLowerCase(),
-      bytes: body.length,
-      contentHash: hash,
-    })
-  } catch (error) {
-    logEvent({ projectId, requirementId: null, type: 'knowledge-register-failed', message: `记忆文档登记失败：${error.message}` })
-  }
   recordAudit({ projectId, user: actor }, 'memory.confirm', 'document', written.relPath, null,
     { kind, applicationId: app ? app.id : null, version, bytes: body.length })
   return {
@@ -396,11 +471,92 @@ export function writeMemoryDoc(projectId, payload = {}, actor) {
   }
 }
 
-function materialsFor(projectId, kind, applicationId) {
+/**
+ * Manual revision of a confirmed memory document: rewrites the same file in
+ * place with a history backup, bumps the version and re-registers the
+ * knowledge source. `baseHash` guards against concurrent edits.
+ */
+export function reviseMemoryDoc(projectId, payload = {}, actor) {
+  requireAction(actor && actor.role, 'project.edit')
+  const kind = String(payload.kind || '').trim()
+  const meta = MEMORY_KINDS[kind]
+  if (!meta) fail(400, `未知记忆类型：${kind || '(空)'}`, 'MEMORY_KIND_INVALID', { kinds: Object.keys(MEMORY_KINDS) })
+  const app = applicationOf(projectId, payload.applicationId)
+  if (app && !APPLICATION_MEMORY_KINDS.includes(kind)) {
+    fail(400, `应用级记忆只支持产品基线与设计规范：${kind}`, 'MEMORY_KIND_NOT_APPLICATION', { kinds: APPLICATION_MEMORY_KINDS })
+  }
+  const text = String(payload.content || '').trim()
+  if (!text) fail(400, '记忆文档正文不能为空', 'MEMORY_EMPTY')
+  const hash = hashOf(text)
+  const latest = memoryRow(projectId, kind, app ? app.id : null)
+  if (!latest) fail(404, '记忆文档不存在，请先生成后再修订', 'MEMORY_MISSING')
+  if (payload.baseHash !== undefined && String(payload.baseHash) !== latest.content_hash) {
+    fail(409, '记忆文档已被修改，请重新加载后再编辑', 'MEMORY_CONFLICT', { version: latest.version, updatedAt: latest.updated_at })
+  }
+  const root = projectWorkspaceRoot(projectId)
+  const absolute = path.resolve(root, latest.rel_path)
+  const relative = path.relative(root, absolute)
+  if (relative.startsWith('..') || path.isAbsolute(relative)) fail(400, '记忆文档路径无效', 'MEMORY_PATH_INVALID')
+  if (!fs.existsSync(absolute)) fail(404, '记忆文档文件缺失，请重新生成', 'MEMORY_FILE_MISSING')
+  if (latest.content_hash === hash) {
+    return { unchanged: true, kind, applicationId: app ? app.id : null, version: latest.version, relPath: latest.rel_path, title: latest.title }
+  }
+  const historyDir = path.join(path.dirname(absolute), '.history')
+  fs.mkdirSync(historyDir, { recursive: true })
+  const backup = path.join(historyDir, `${new Date().toISOString().replace(/[:.]/g, '-')}-${path.basename(absolute)}`)
+  fs.copyFileSync(absolute, backup)
+  fs.writeFileSync(absolute, text, 'utf8')
+  const stamp = now()
+  const version = latest.version + 1
+  run(
+    `UPDATE project_memory_docs SET status = 'superseded'
+     WHERE project_id = ? AND kind = ? AND IFNULL(application_id, '') = ? AND status <> 'superseded'`,
+    projectId, kind, app ? app.id : '',
+  )
+  const id = uid('MEM-')
+  const source = { manual: true, basedOn: latest.id, skill: meta.skill }
+  run(
+    `INSERT INTO project_memory_docs
+      (id, project_id, application_id, kind, title, rel_path, status, version, summary, content_hash, source_json,
+       confirmed_at, confirmed_by, created_at, updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    id, projectId, app ? app.id : null, kind, latest.title, latest.rel_path, 'active', version,
+    summaryOf(text), hash, JSON.stringify(source), stamp, actor && actor.id ? actor.id : null, stamp, stamp,
+  )
+  logEvent({
+    projectId,
+    requirementId: null,
+    type: 'memory-doc-revised',
+    message: `${app ? `${app.name} ` : ''}${meta.label}已人工修订：V${version}`,
+    payload: { kind, applicationId: app ? app.id : null, relPath: latest.rel_path, version, bytes: Buffer.byteLength(text, 'utf8'), backup: path.relative(root, backup).split(path.sep).join('/') },
+    actorId: actor && actor.id ? actor.id : null,
+  })
+  recordAudit({ projectId, user: actor }, 'memory.revise', 'document', latest.rel_path, null,
+    { kind, applicationId: app ? app.id : null, version, basedOn: latest.id, bytes: Buffer.byteLength(text, 'utf8') })
+  return {
+    unchanged: false,
+    kind,
+    applicationId: app ? app.id : null,
+    version,
+    relPath: latest.rel_path,
+    title: latest.title,
+    summary: summaryOf(text),
+    backup: path.relative(root, backup).split(path.sep).join('/'),
+  }
+}
+
+export function materialsFor(projectId, kind, applicationId) {
+  if (!MEMORY_KINDS[kind]) fail(400, `未知记忆类型：${kind}`, 'MEMORY_KIND_INVALID', { kinds: Object.keys(MEMORY_KINDS) })
   const sections = UPLOAD_SECTIONS[kind] || []
+  const linked = applicationId
+    ? new Set(all(
+        'SELECT rel_path FROM doc_products WHERE project_id = ? AND application_id = ?',
+        projectId, applicationId,
+      ).map((row) => row.rel_path))
+    : new Set()
   return listUploadedDocs(projectId)
     .filter((doc) => sections.includes(doc.section))
-    .filter((doc) => (applicationId ? doc.applicationId === applicationId : true))
+    .filter((doc) => (applicationId ? (doc.applicationId === applicationId || linked.has(doc.relPath)) : true))
     .map((doc) => ({
       name: doc.name,
       relPath: doc.relPath,

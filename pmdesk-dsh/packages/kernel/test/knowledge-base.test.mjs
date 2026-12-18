@@ -120,7 +120,7 @@ test('identical re-upload does not duplicate the index and keeps chunks', async 
 test('hash change resets the index, stales citing pages and queues a source-change job', async () => {
   const project = seedProject({ name: '失效传播' })
   ensureWorkspace(project)
-  const doc = await uploadDoc(project, { name: '功能清单.md', content: '# 功能\n旧版功能描述。' })
+  const doc = await uploadDoc(project, { name: '功能清单.md', content: '# 功能\n旧版功能描述。客户资料支持 Excel 批量导入。' })
   const res = await saveDraft(project, { pages: [validDraft(project, doc.relPath)] })
   assert.equal(res.status, 200, `draft failed: ${JSON.stringify(res.body)}`)
   const pageId = res.body.pages[0].id
@@ -163,21 +163,26 @@ test('images and link-only sources stay without fake chunks', async () => {
   assert.equal(linked.extractStatus, 'unsupported')
 })
 
-test('memory docs and generated outputs register under their origins', async () => {
+test('memory docs stay out of the knowledge base while outputs register under their origin', async () => {
   const project = seedProject({ name: '产物登记' })
   ensureWorkspace(project)
-  memory.writeMemoryDoc(project.id, { kind: 'profile', content: '# 项目画像\n统一采购平台项目。' }, { id: 'U-PM', role: 'pm' })
+  const written = memory.writeMemoryDoc(project.id, { kind: 'profile', content: '# 项目画像\n统一采购平台项目。' }, { id: 'U-PM', role: 'pm' })
   outputs.writeOutput({
     projectId: project.id, requirementId: null, kind: 'flowchart', refId: 'flow-1', version: null,
     label: '流程图', relPath: '05-visuals/rendered/flow-1.html', content: '<h1>开户流程</h1><p>提交资料后进入审核。</p>',
   })
   const sources = await listSources(project)
-  const memorySource = sources.find((item) => item.origin === 'memory')
-  assert.ok(memorySource, 'memory source registered')
-  assert.equal(memorySource.extractStatus, 'indexed')
+  assert.ok(!sources.some((item) => item.relPath === written.relPath), 'memory doc must not be registered')
+  assert.ok(!sources.some((item) => item.origin === 'memory'), 'no memory origin rows remain')
   const outputSource = sources.find((item) => item.origin === 'output')
   assert.ok(outputSource, 'output source registered')
   assert.equal(outputSource.extractStatus, 'indexed')
+  const cards = memory.listMemory(project.id)
+  assert.ok(cards.find((item) => item.kind === 'profile' && item.relPath === written.relPath), 'profile card still lists the doc')
+  const read = memory.readMemory(project.id, 'profile')
+  assert.match(read.content, /统一采购平台项目/)
+  const uploaded = docs.listUploadedDocs(project.id)
+  assert.ok(!uploaded.some((item) => item.relPath === written.relPath), 'memory doc excluded from uploaded docs')
 })
 
 test('search respects project scope, origin filters and two-character queries', async () => {
@@ -209,7 +214,7 @@ test('wiki drafts are validated and never auto-publish', async () => {
   assert.equal(badWithJob.status, 400)
   const failedJob = get('SELECT * FROM wiki_jobs WHERE id = ?', jobId)
   assert.equal(failedJob.status, 'failed')
-  const ok = await saveDraft(project, { pages: [validDraft(project, doc.relPath)] })
+  const ok = await saveDraft(project, { pages: [validDraft(project, doc.relPath, { citations: [{ source: doc.relPath, quote: '内容。', heading: '手册' }] })] })
   assert.equal(ok.status, 200)
   const pageId = ok.body.pages[0].id
   const search = await call('GET', `/projects/${project.id}/knowledge/search`, {}, 'pm', { q: '客户资料' })
@@ -221,7 +226,7 @@ test('wiki drafts are validated and never auto-publish', async () => {
 test('publish enters search and qa, versions accumulate and rollback restores content', async () => {
   const project = seedProject({ name: '发布流程' })
   ensureWorkspace(project)
-  const doc = await uploadDoc(project, { name: '功能清单.md', content: '# 功能\n支持批量导入客户资料。' })
+  const doc = await uploadDoc(project, { name: '功能清单.md', content: '# 功能\n支持批量导入客户资料。客户资料支持 Excel 批量导入。' })
   const draft = await saveDraft(project, { pages: [validDraft(project, doc.relPath)] })
   const pageId = draft.body.pages[0].id
   const pub = await call('POST', `/projects/${project.id}/wiki/pages/${pageId}/publish`)
@@ -252,10 +257,10 @@ test('publish enters search and qa, versions accumulate and rollback restores co
   assert.equal(page.body.page.history.length, 3)
 })
 
-test('job lifecycle: cancel queued, drafts land in review, publish completes the job', async () => {
+test('job lifecycle: cancel queued, session start defers drafting, drafts land in review, publish completes the job', async () => {
   const project = seedProject({ name: '编译任务' })
   ensureWorkspace(project)
-  const doc = await uploadDoc(project, { name: '手册.md', content: '# 手册\n账户开户流程。' })
+  const doc = await uploadDoc(project, { name: '手册.md', content: '# 手册\n账户开户流程。客户资料支持 Excel 批量导入。' })
   const sourceId = get('SELECT id FROM knowledge_sources WHERE project_id = ?', project.id).id
   const created = await call('POST', `/projects/${project.id}/wiki/jobs`, { trigger: 'manual', sourceIds: [sourceId] })
   const jobId = created.body.job.id
@@ -265,13 +270,22 @@ test('job lifecycle: cancel queued, drafts land in review, publish completes the
   assert.equal(cancelled.body.job.error, '已取消')
   const retried = await call('POST', `/projects/${project.id}/wiki/jobs/${jobId}/retry`)
   assert.equal(retried.body.job.status, 'queued')
+  // a session start hands drafting to the attached agent session: no
+  // deterministic skeleton is compiled, steps wait for draft submission
   const started = await call('POST', `/projects/${project.id}/wiki/jobs/${jobId}/start`, { sessionId: 'session-1' })
-  assert.equal(started.body.job.status, 'review')
+  assert.equal(started.body.job.status, 'running')
+  assert.equal(started.body.job.pages.length, 0)
+  const steps = started.body.job.steps
+  assert.ok(Array.isArray(steps) && steps.length >= 4)
+  assert.equal(steps[1].status, 'done')
+  assert.equal(steps[2].status, 'running')
+  assert.equal(steps[3].status, 'pending')
+  // the session's drafts land through saveWikiDraft and move the job to review
+  const draft = await saveDraft(project, { jobId, pages: [validDraft(project, doc.relPath)] })
+  assert.equal(draft.status, 200)
   const job = await call('GET', `/projects/${project.id}/wiki/jobs/${jobId}`)
   assert.equal(job.body.job.status, 'review')
   assert.ok(job.body.job.pages.length >= 1)
-  assert.ok(Array.isArray(job.body.job.steps) && job.body.job.steps.length >= 4)
-  assert.ok(job.body.job.steps.every((step) => step.status === 'done'))
   const published = await call('POST', `/projects/${project.id}/wiki/jobs/${jobId}/publish`)
   assert.equal(published.status, 200)
   assert.equal(published.body.job.status, 'published')
@@ -294,7 +308,7 @@ test('uncovered questions become gaps, gaps turn into jobs and close on page pub
   assert.equal(jobRes.status, 200)
   assert.equal(jobRes.body.job.trigger, 'gap')
   // publish a page covering the topic closes the gap
-  const doc = await uploadDoc(project, { name: '规则手册.md', content: '# 对账\n对账规则说明。' })
+  const doc = await uploadDoc(project, { name: '规则手册.md', content: '# 对账\n对账规则说明。客户资料支持 Excel 批量导入。' })
   const draft = await saveDraft(project, { pages: [validDraft(project, doc.relPath, { title: '对账规则说明', contentMd: '## 结论\n对账规则是什么：按日对账。' })] })
   assert.equal((await call('POST', `/projects/${project.id}/wiki/pages/${draft.body.pages[0].id}/publish`)).status, 200)
   const after = await call('GET', `/projects/${project.id}/knowledge/gaps`)
@@ -335,7 +349,7 @@ test('cross-project shares need both admins and withdrawal invalidates citations
   const projectB = seedProject({ name: '目标项目' })
   ensureWorkspace(projectA)
   ensureWorkspace(projectB)
-  const doc = await uploadDoc(projectA, { name: '共享手册.md', content: '# 共享\n共享知识内容。' })
+  const doc = await uploadDoc(projectA, { name: '共享手册.md', content: '# 共享\n共享知识内容。客户资料支持 Excel 批量导入。' })
   const draft = await saveDraft(projectA, { pages: [validDraft(projectA, doc.relPath, { title: '共享页面' })] })
   const pageId = draft.body.pages[0].id
   assert.equal((await call('POST', `/projects/${projectA.id}/wiki/pages/${pageId}/publish`)).status, 200)
@@ -369,7 +383,7 @@ test('cross-project shares need both admins and withdrawal invalidates citations
 test('theme tree, coverage and graph seed queries expose navigation views', async () => {
   const project = seedProject({ name: '视图演示' })
   ensureWorkspace(project)
-  const doc = await uploadDoc(project, { name: '手册.md', content: '# 手册\n开户流程说明。' })
+  const doc = await uploadDoc(project, { name: '手册.md', content: '# 手册\n开户流程说明。客户资料支持 Excel 批量导入。' })
   const draft = await saveDraft(project, { pages: [validDraft(project, doc.relPath, { title: '开户流程', pageType: 'process', module: '账户' })] })
   const pageId = draft.body.pages[0].id
   assert.equal((await call('POST', `/projects/${project.id}/wiki/pages/${pageId}/publish`)).status, 200)
@@ -418,7 +432,7 @@ test('wiki proposal actions: compile job, publish pages, archive page and gates'
   const project = seedProject({ name: '提案动作' })
   ensureWorkspace(project)
   const pm = seedUser({ id: 'U-ACT-PM', role: 'pm' })
-  const doc = await uploadDoc(project, { name: '手册.md', content: '# 手册\n账户开户流程。' })
+  const doc = await uploadDoc(project, { name: '手册.md', content: '# 手册\n账户开户流程。客户资料支持 Excel 批量导入。' })
   const sourceId = get('SELECT id FROM knowledge_sources WHERE project_id = ?', project.id).id
   const compileRow = repo.createProposal({ action: 'request_wiki_compile', payload: { projectId: project.id, sourceIds: [sourceId] }, summary: '发起编译', actorId: pm.id })
   const compileResult = proposals.applyProposal({ proposalId: compileRow.id, user: pm, role: 'pm' })
@@ -489,7 +503,7 @@ test('ontology: preset vocab with page-type mapping, CQ induction from QA and pa
   assert.ok(after.body.cqs.some((item) => item.topic === '积分兑换比例是多少' && item.sourceKind === 'qa'))
   // publishing a page inducts a CQ with source kind page
   const doc = await uploadDoc(project, { name: '积分.md', content: '# 积分\n积分按消费金额累计。' })
-  const draft = await saveDraft(project, { pages: [validDraft(project, doc.relPath, { title: '积分规则说明' })] })
+  const draft = await saveDraft(project, { pages: [validDraft(project, doc.relPath, { title: '积分规则说明', citations: [{ source: doc.relPath, quote: '积分按消费金额累计。', heading: '积分' }] })] })
   await call('POST', `/projects/${project.id}/wiki/pages/${draft.body.pages[0].id}/publish`)
   after = await call('GET', `/projects/${project.id}/knowledge/ontology`)
   assert.ok(after.body.cqs.some((item) => item.topic === '积分规则说明' && item.sourceKind === 'page'))
@@ -498,6 +512,102 @@ test('ontology: preset vocab with page-type mapping, CQ induction from QA and pa
   const relationTypes = new Set(ontology.body.relations.map((item) => item.type))
   const edgeRelations = graph.body.edges ? graph.body.edges.map((item) => item.relation) : []
   assert.ok(edgeRelations.every((relation) => relationTypes.has(relation)))
+})
+
+function docxWith(paragraphsXml) {
+  return Buffer.from(zipSync({
+    'word/document.xml': strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphsXml}</w:body></w:document>`),
+  }))
+}
+
+test('docx extraction strips field codes and maps heading styles', async () => {
+  const project = seedProject({ name: '域代码清洗' })
+  ensureWorkspace(project)
+  const xml = [
+    '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>客户资料导入</w:t></w:r></w:p>',
+    '<w:p><w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u </w:instrText></w:r><w:r><w:t>目录正文</w:t></w:r></w:p>',
+    '<w:p><w:r><w:t>支持</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _Toc27880 \\h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t> Excel 批量导入客户资料。</w:t></w:r></w:p>',
+    '<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>查重规则</w:t></w:r></w:p>',
+    '<w:p><w:r><w:t>按证件号查重。</w:t></w:r></w:p>',
+  ].join('')
+  await uploadDoc(project, { name: '域代码手册.docx', content: docxWith(xml) })
+  const sources = await listSources(project)
+  assert.equal(sources.length, 1)
+  assert.equal(sources[0].extractStatus, 'indexed')
+  const source = get('SELECT * FROM knowledge_sources WHERE id = ?', sources[0].id)
+  const texts = all('SELECT text FROM knowledge_chunks WHERE source_id = ?', source.id).map((row) => row.text).join('\n')
+  assert.ok(texts.includes('Excel 批量导入客户资料'), 'visible run text survives')
+  assert.ok(texts.includes('目录正文'), 'text beside field instruction survives')
+  assert.ok(!/TOC\s*\\o/.test(texts), 'TOC field instruction stripped')
+  assert.ok(!/PAGEREF/.test(texts), 'PAGEREF field instruction stripped')
+  assert.ok(!/_Toc27880/.test(texts), 'bookmark field instruction stripped')
+  const headings = all('SELECT heading FROM knowledge_chunks WHERE source_id = ? AND heading IS NOT NULL', source.id).map((row) => row.heading)
+  assert.ok(headings.some((heading) => heading.includes('客户资料导入')), 'Heading1 becomes a markdown heading')
+  assert.ok(headings.some((heading) => heading.includes('查重规则')), 'Heading2 becomes a markdown heading')
+})
+
+test('sources listing pages by limit and offset with real totals', async () => {
+  const project = seedProject({ name: '分页演示' })
+  ensureWorkspace(project)
+  for (const [name, text] of [
+    ['甲手册.md', '# 甲\n甲系统登录说明。'],
+    ['乙手册.md', '# 乙\n乙系统登录说明。'],
+    ['丙手册.md', '# 丙\n丙系统登录说明。'],
+  ]) await uploadDoc(project, { name, content: text })
+  const first = await call('GET', `/projects/${project.id}/knowledge/sources`, {}, 'pm', { limit: 2, offset: 0 })
+  assert.equal(first.status, 200)
+  assert.equal(first.body.sources.length, 2)
+  assert.equal(first.body.total, 3)
+  assert.equal(first.body.limit, 2)
+  assert.equal(first.body.offset, 0)
+  const second = await call('GET', `/projects/${project.id}/knowledge/sources`, {}, 'pm', { limit: 2, offset: 2 })
+  assert.equal(second.body.sources.length, 1)
+  assert.equal(second.body.total, 3)
+  const firstIds = first.body.sources.map((item) => item.id)
+  const secondIds = second.body.sources.map((item) => item.id)
+  assert.ok(!secondIds.some((id) => firstIds.includes(id)), 'pages must not overlap')
+  const all = await call('GET', `/projects/${project.id}/knowledge/sources`, {}, 'pm', { limit: 100, offset: 0 })
+  assert.equal(all.body.sources.length, 3)
+})
+
+test('extractor version bump requeues indexed sources and rebuilds chunks', async () => {
+  const project = seedProject({ name: '重抽取' })
+  ensureWorkspace(project)
+  const doc = await uploadDoc(project, { name: '手册.md', content: '# 手册\n账户开户流程。' })
+  const source = get('SELECT * FROM knowledge_sources WHERE id = ?', get('SELECT id FROM knowledge_sources WHERE project_id = ? AND rel_path = ?', project.id, doc.relPath).id)
+  assert.equal(source.extractor_version, 2, 'indexed rows carry the current extractor version')
+  run("UPDATE knowledge_sources SET extractor_version = 1, extract_status = 'indexed' WHERE id = ?", source.id)
+  run('DELETE FROM knowledge_chunks WHERE source_id = ?', source.id)
+  run('DELETE FROM knowledge_chunks_fts WHERE source_id = ?', source.id)
+  const refreshed = await call('GET', `/projects/${project.id}/knowledge/sources`, {}, 'pm', {})
+  assert.equal(refreshed.status, 200)
+  const after = refreshed.body.sources.find((item) => item.id === source.id)
+  assert.equal(after.extractStatus, 'indexed')
+  assert.ok(after.chunkCount >= 1, 'chunks rebuilt by the newer extractor')
+  const row = get('SELECT * FROM knowledge_sources WHERE id = ?', source.id)
+  assert.equal(row.extractor_version, 2)
+  // already current sources are not requeued
+  const again = await call('GET', `/projects/${project.id}/knowledge/sources`, {}, 'pm', {})
+  assert.equal(again.body.sources.find((item) => item.id === source.id).extractStatus, 'indexed')
+})
+
+test('draft quality gates: field residue, unverifiable quotes and shell bodies are rejected', async () => {
+  const project = seedProject({ name: '质量门禁' })
+  ensureWorkspace(project)
+  const doc = await uploadDoc(project, { name: '功能清单.md', content: '# 功能\n客户资料支持 Excel 批量导入。' })
+  const cite = (quote) => [{ source: doc.relPath, quote, heading: '功能' }]
+  const residue = await saveDraft(project, { pages: [validDraft(project, doc.relPath, { contentMd: '## 结论\n客户资料支持 Excel 批量导入。TOC \\o "1-3" \\h', citations: cite('客户资料支持 Excel 批量导入') })] })
+  assert.equal(residue.status, 400)
+  assert.equal(residue.body.code, 'KB_DRAFT_INVALID')
+  assert.ok(residue.body.details.issues.some((issue) => issue.includes('TOC 目录域')), `issues: ${JSON.stringify(residue.body.details.issues)}`)
+  const badQuote = await saveDraft(project, { pages: [validDraft(project, doc.relPath, { citations: cite('不存在的引用片段XYZ') })] })
+  assert.equal(badQuote.status, 400)
+  assert.ok(badQuote.body.details.issues.some((issue) => issue.includes('引用片段在源文档分块中未找到')))
+  const shell = await saveDraft(project, { pages: [validDraft(project, doc.relPath, { contentMd: '## 概述\n- 待补充\n- 待补充', citations: cite('客户资料支持 Excel 批量导入') })] })
+  assert.equal(shell.status, 400)
+  assert.ok(shell.body.details.issues.some((issue) => issue.includes('正文缺少实质信息')))
+  const okDraft = await saveDraft(project, { pages: [validDraft(project, doc.relPath)] })
+  assert.equal(okDraft.status, 200)
 })
 
 test('compile job failure marks steps failed and retry resets them', async () => {

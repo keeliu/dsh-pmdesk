@@ -31,6 +31,7 @@ export const ACTION_NAMES = [
   'generate_memory_doc',
   'publish_wiki_pages',
   'request_wiki_compile',
+  'save_wiki_drafts',
   'archive_wiki_page',
 ]
 

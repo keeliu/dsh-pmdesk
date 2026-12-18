@@ -1,12 +1,13 @@
 /**
  * Knowledge base (sub-change 2026-12-11-mem-knowledge-base): every uploaded
- * document, generated output, memory doc, registered link and screenshot is
- * registered as a knowledge source. Sources are extracted and chunked into a
- * FTS5-trigram index; Wiki pages are compiled from sources by agent jobs,
- * validated by the kernel, kept as drafts and only published by a human.
- * QA answers prefer published pages, fall back to source chunks and record
- * gaps when nothing supports an answer. The knowledge graph, gap ledger and
- * cross-project shares all live in the same SQLite database.
+ * document, generated output, registered link and screenshot is registered as
+ * a knowledge source. Sources are extracted and chunked into a FTS5-trigram
+ * index; Wiki pages are compiled from sources by agent jobs, validated by the
+ * kernel, kept as drafts and only published by a human. QA answers prefer
+ * published pages, fall back to source chunks and record gaps when nothing
+ * supports an answer. The knowledge graph, gap ledger and cross-project
+ * shares all live in the same SQLite database. Memory-generated documents
+ * stay out of the knowledge base entirely (sub-change 2026-12-15).
  */
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -15,6 +16,7 @@ import { all, get, now, run, tx, uid, parseJson, logEvent } from '../db.mjs'
 import { recordAudit } from '../core.mjs'
 import { extractDocumentText } from './knowledge.mjs'
 import { listUploadedDocs, workspaceOf } from './project-docs.mjs'
+import { memorySearch, isMemoryDocPath } from './memory-search.mjs'
 
 export const SOURCE_ORIGINS = [
   { value: 'upload', label: '上传资料' },
@@ -62,6 +64,9 @@ const PAGE_STATUSES_SET = new Set(WIKI_PAGE_STATUSES.map((item) => item.value))
 const NODE_TYPES = new Set(['product', 'module', 'feature', 'term', 'rule', 'role', 'system', 'document', 'page', 'requirement'])
 const EDGE_RELATIONS = new Set(['contains', 'depends_on', 'integrates_with', 'implements', 'mentions', 'defines', 'conflicts_with', 'derived_from', 'related_to'])
 const STRUCTURAL_RELATIONS = new Set(['contains', 'depends_on', 'integrates_with', 'implements'])
+// Bump when extraction/chunking rules change; sources indexed by an older
+// extractor are re-extracted on the next knowledge-base touch.
+export const EXTRACTOR_VERSION = 2
 
 function fail(status, message, code, details) {
   const error = new Error(message)
@@ -279,6 +284,9 @@ function chunkPlain(text) {
   const chunks = []
   let buffer = []
   let size = 0
+  const push = (paragraph) => {
+    chunks.push({ heading: null, text: paragraph })
+  }
   const flush = () => {
     if (!buffer.length) return
     chunks.push({ heading: null, text: buffer.join('\n\n') })
@@ -289,8 +297,8 @@ function chunkPlain(text) {
     if (size + paragraph.length > MAX_CHUNK_CHARS && buffer.length) flush()
     if (paragraph.length > MAX_CHUNK_CHARS) {
       flush()
-      for (let i = 0; i < paragraph.length; i += MAX_CHUNK_CHARS) {
-        chunks.push({ heading: null, text: paragraph.slice(i, i + MAX_CHUNK_CHARS) })
+      for (const part of splitLongParagraph(paragraph, MAX_CHUNK_CHARS)) {
+        push(part)
         if (chunks.length >= MAX_CHUNKS_PER_SOURCE) return chunks
       }
       continue
@@ -301,6 +309,21 @@ function chunkPlain(text) {
   }
   flush()
   return chunks.slice(0, MAX_CHUNKS_PER_SOURCE)
+}
+
+/** Cut an oversized paragraph at the last sentence boundary before the limit. */
+function splitLongParagraph(paragraph, limit) {
+  const parts = []
+  let rest = paragraph
+  while (rest.length > limit) {
+    const window = rest.slice(0, limit)
+    const boundaries = [...window.matchAll(/[。；;！？!?.\n]/g)]
+    const cut = boundaries.length ? boundaries[boundaries.length - 1].index + 1 : limit
+    parts.push(rest.slice(0, cut))
+    rest = rest.slice(cut)
+  }
+  if (rest.trim()) parts.push(rest)
+  return parts
 }
 
 /** Reindex one source: extract, chunk, fill FTS. Never throws; status lands in the row. */
@@ -338,6 +361,7 @@ export function indexKnowledgeSource(projectId, sourceId) {
   let chunks
   if (ext === '.html' || ext === '.htm') chunks = chunkMarkdown(htmlToMarkdownish(extracted.text))
   else if (ext === '.md' || ext === '.markdown') chunks = chunkMarkdown(extracted.text)
+  else if (ext === '.docx' && /^#{1,6}\s+/m.test(extracted.text)) chunks = chunkMarkdown(extracted.text)
   else chunks = chunkPlain(extracted.text)
   if (!chunks.length) {
     run("UPDATE knowledge_sources SET extract_status = 'unsupported', extract_error = '未抽取到可索引文本，未生成空块', indexed_at = NULL, updated_at = ? WHERE id = ?", stamp, sourceId)
@@ -357,7 +381,7 @@ export function indexKnowledgeSource(projectId, sourceId) {
         chunk.text, chunk.heading || '', sourceId, id)
     })
   })
-  run("UPDATE knowledge_sources SET extract_status = 'indexed', extract_error = NULL, indexed_at = ? WHERE id = ?", stamp, sourceId)
+  run("UPDATE knowledge_sources SET extract_status = 'indexed', extract_error = NULL, indexed_at = ?, extractor_version = ? WHERE id = ?", stamp, EXTRACTOR_VERSION, sourceId)
   return { id: sourceId, status: 'indexed', chunks: chunks.length }
 }
 
@@ -390,16 +414,23 @@ function sourceView(row) {
   }
 }
 
-/** Index pending sources (bounded) then list with filters. */
-export function listKnowledgeSources(projectId, { origin = '', applicationId = '', status = '', autoIndex = true, limit = 200 } = {}) {
-  if (autoIndex) indexPendingSources(projectId, 30)
+/** Index pending sources (bounded) then list with filters and paging. */
+export function listKnowledgeSources(projectId, { origin = '', applicationId = '', status = '', autoIndex = true, limit = 200, offset = 0 } = {}) {
+  if (autoIndex) {
+    ensureExtractorReindex(projectId)
+    indexPendingSources(projectId, 30)
+  }
   const where = ['project_id = ?']
   const args = [projectId]
   if (origin) { where.push('origin = ?'); args.push(origin) }
   if (applicationId) { where.push('application_id = ?'); args.push(applicationId) }
   if (status) { where.push('extract_status = ?'); args.push(status) }
-  const rows = all(`SELECT * FROM knowledge_sources WHERE ${where.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`, ...args, Number(limit) || 200)
-  return rows.map(sourceView)
+  const total = Number(get(`SELECT COUNT(*) AS n FROM knowledge_sources WHERE ${where.join(' AND ')}`, ...args)?.n || 0)
+  const items = all(
+    `SELECT * FROM knowledge_sources WHERE ${where.join(' AND ')} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
+    ...args, Number(limit) || 200, Number(offset) || 0,
+  ).map(sourceView)
+  return { items, total, limit: Number(limit) || 200, offset: Number(offset) || 0 }
 }
 
 export function indexPendingSources(projectId, limit = 50) {
@@ -418,9 +449,19 @@ export function indexPendingSources(projectId, limit = 50) {
   return results
 }
 
+/** Queue re-extraction for sources indexed before the current extractor rules. */
+export function ensureExtractorReindex(projectId) {
+  return run(
+    `UPDATE knowledge_sources SET extract_status = 'pending', extract_error = NULL, indexed_at = NULL
+     WHERE project_id = ? AND IFNULL(extractor_version, 1) < ? AND extract_status IN ('indexed', 'failed')`,
+    projectId, EXTRACTOR_VERSION,
+  ).changes || 0
+}
+
 /**
- * Rescan every registration domain (uploads, outputs, memory docs, link files,
- * application screenshots) and register what is missing, then index pending.
+ * Rescan every registration domain (uploads, outputs, link files, application
+ * screenshots) and register what is missing, then index pending. Memory docs
+ * are never registered.
  */
 export function rescanKnowledgeSources(projectId, actor) {
   const registered = []
@@ -441,11 +482,6 @@ export function rescanKnowledgeSources(projectId, actor) {
       origin: 'output', relPath: row.rel_path, title: row.rel_path.split('/').pop() || '', ext: path.extname(row.rel_path).toLowerCase(),
     }))
   }
-  for (const row of all('SELECT rel_path, title, project_id FROM project_memory_docs WHERE project_id = ? AND status = ?', projectId, 'active')) {
-    registered.push(registerKnowledgeSource(projectId, {
-      origin: 'memory', relPath: row.rel_path, title: row.title || '', ext: path.extname(row.rel_path).toLowerCase(),
-    }))
-  }
   for (const row of all("SELECT kind, location, title FROM application_sources WHERE application_id IN (SELECT id FROM applications WHERE project_id = ?) AND kind IN ('screenshot','link','document','manual','feature-list')", projectId)) {
     if (!row.location) continue
     const absolute = resolveSourceFile(projectId, row.location)
@@ -463,6 +499,22 @@ export function rescanKnowledgeSources(projectId, actor) {
       { registered: registered.length, created, changed, indexed: indexed.length })
   }
   return { registered: registered.length, created, changed, indexed }
+}
+
+/**
+ * Remove knowledge registrations that belong to memory-generated documents
+ * (origin memory, or any rel_path recorded in project_memory_docs), then drop
+ * chunks that lost their source. Scoped by project so equal relative paths in
+ * other projects are untouched.
+ */
+export function purgeMemoryKnowledgeSources(projectId) {
+  run(
+    `DELETE FROM knowledge_sources WHERE project_id = ? AND (
+       origin = 'memory' OR rel_path IN (SELECT rel_path FROM project_memory_docs WHERE project_id = ?))`,
+    projectId, projectId,
+  )
+  run('DELETE FROM knowledge_chunks WHERE source_id NOT IN (SELECT id FROM knowledge_sources)')
+  run('DELETE FROM knowledge_chunks_fts WHERE source_id NOT IN (SELECT id FROM knowledge_sources)')
 }
 
 /* ------------------------------------------------------------------ */
@@ -520,13 +572,19 @@ function sharedPagesFor(projectId) {
  * Full-text search over source chunks and published pages. FTS5 trigram drives
  * ranking; a LIKE pass keeps two-character Chinese queries from returning
  * nothing (spec: 中文短词兜底). Filters never leak rows from other projects.
+ * Confirmed memory docs and facts surface as read-only virtual hits in
+ * `memoryHits`; `origin='memory'` asks for memory hits only.
  */
 export function searchKnowledge(projectId, { q = '', applicationId = '', pageType = '', origin = '', from = '', to = '', limit = 20 } = {}) {
   const question = String(q || '').trim()
   const cap = Math.min(Number(limit) || 20, 50)
   const items = []
   const seen = new Set()
-  if (!question) return { q: question, total: 0, items }
+  const memoryHits = memorySearch(projectId, { q: question, applicationId, limit: cap })
+  if (origin === 'memory') {
+    return { q: question, total: memoryHits.length, items: [], memoryHits }
+  }
+  if (!question) return { q: question, total: 0, items, memoryHits }
 
   const appWhere = applicationId ? 'AND s.application_id = ?' : ''
   const appArg = applicationId ? [applicationId] : []
@@ -559,7 +617,7 @@ export function searchKnowledge(projectId, { q = '', applicationId = '', pageTyp
   const likeArgs = [projectId]
   const likeWhere = ['s.project_id = ?', `s.extract_status = 'indexed'`]
   if (!patterns.length) {
-    return { q: question, total: 0, items }
+    return { q: question, total: 0, items, memoryHits }
   }
   likeWhere.push(`(${patterns.map(() => 'c.text LIKE ?').join(' OR ')})`)
   for (const pattern of patterns) likeArgs.push(`%${pattern}%`)
@@ -585,7 +643,7 @@ export function searchKnowledge(projectId, { q = '', applicationId = '', pageTyp
     )
     for (const row of ftsChunkRows) pushItem(items, seen, chunkItem(row, question))
   }
-  return { q: question, total: items.length, items: items.slice(0, cap) }
+  return { q: question, total: items.length, items: items.slice(0, cap), memoryHits }
 }
 
 function pushItem(items, seen, item) {
@@ -740,6 +798,15 @@ export function getWikiPage(projectId, pageId) {
   return view
 }
 
+// Word field-code residue that a faithful extraction must never carry into
+// page bodies; their presence means raw docx internals leaked into the draft.
+const FIELD_CODE_PATTERNS = [
+  { re: /TOC\s*\\o/i, label: 'TOC 目录域' },
+  { re: /PAGEREF/i, label: 'PAGEREF 交叉引用域' },
+  { re: /HYPERLINK/i, label: 'HYPERLINK 超链接域' },
+  { re: /_Toc\d+/i, label: '书签域' },
+]
+
 function validateDraftPage(projectId, page, { allowPageRefs = new Set() } = {}) {
   const issues = []
   const title = String(page.title || '').trim().slice(0, 200)
@@ -749,9 +816,26 @@ function validateDraftPage(projectId, page, { allowPageRefs = new Set() } = {}) 
   const contentMd = String(page.contentMd || page.content || '').trim()
   if (!contentMd) issues.push('正文为空')
   if (Buffer.byteLength(contentMd, 'utf8') > 200 * 1024) issues.push('正文超过 200KB 上限')
+  for (const pattern of FIELD_CODE_PATTERNS) {
+    if (pattern.re.test(contentMd)) { issues.push(`正文含 ${pattern.label} 残留`); break }
+  }
+  // Substance floor: strip headings, blockquotes, list markers, links and
+  // citation markers; a page whose remaining text is below this length is a
+  // structural shell rather than content. Kept low enough for kernel skeleton
+  // drafts citing short chunks (e.g. "手册：账户开户流程。").
+  const substantialText = contentMd
+    .replace(/^[ \t]*#{1,6}[ \t]+[^\n]*$/gm, '')
+    .replace(/^[ \t]*>[ \t]?[^\n]*$/gm, '')
+    .replace(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/gm, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/[*_~`]/g, '')
+    .replace(/\s+/g, '')
+  if (substantialText.length < 9) issues.push('正文缺少实质信息，仅有标题或列表骨架')
   const citations = Array.isArray(page.citations) ? page.citations : []
   if (!citations.length) issues.push('缺少引用：每条页面至少一条来源引用')
   const sourceHashes = {}
+  const chunkTextBySource = new Map()
   for (const citation of citations.slice(0, 100)) {
     const ref = String(citation && (citation.source || citation.sourceRef || citation.pageId || '')).trim()
     if (!ref) { issues.push('引用缺少来源'); continue }
@@ -769,6 +853,20 @@ function validateDraftPage(projectId, page, { allowPageRefs = new Set() } = {}) 
     const hash = citation.hash || page.sourceHashes?.[ref] || null
     if (hash && hash !== source.content_hash) issues.push(`引用源文档已变化：${ref}`)
     sourceHashes[ref] = source.content_hash
+    const quote = String(citation.quote || '').trim()
+    if (!quote) continue
+    const quoteNorm = quote.replace(/\s+/g, '')
+    const residue = FIELD_CODE_PATTERNS.find((pattern) => pattern.re.test(quote))
+    if (residue) { issues.push(`引用片段含 ${residue.label} 残留：${ref}`); continue }
+    if (quoteNorm.length >= 2) {
+      if (!chunkTextBySource.has(source.id)) {
+        const rows = all('SELECT text FROM knowledge_chunks WHERE source_id = ?', source.id)
+        chunkTextBySource.set(source.id, rows.map((row) => String(row.text || '').replace(/\s+/g, '')).join(''))
+      }
+      if (!chunkTextBySource.get(source.id).includes(quoteNorm)) {
+        issues.push(`引用片段在源文档分块中未找到：${ref} :: ${quote.slice(0, 40)}`)
+      }
+    }
   }
   const providedHashes = page.sourceHashes && typeof page.sourceHashes === 'object' ? page.sourceHashes : null
   if (providedHashes) {
@@ -1085,9 +1183,11 @@ export function createWikiJob(projectId, { trigger = 'manual', sourceIds = [], p
   if (trigger === 'manual') {
     if (sources.length) {
       for (const id of sources.slice(0, 100)) {
-        if (!get('SELECT id FROM knowledge_sources WHERE id = ? AND project_id = ?', id, projectId)) {
-          fail(404, `源文档不存在：${id}`, 'KB_SOURCE_NOT_FOUND')
+        if (get('SELECT id FROM knowledge_sources WHERE id = ? AND project_id = ?', id, projectId)) continue
+        if (isMemoryDocPath(projectId, id)) {
+          fail(409, `记忆文档不能作为编译源：${id}`, 'SOURCE_NOT_COMPILABLE', { relPath: id })
         }
+        fail(404, `源文档不存在：${id}`, 'KB_SOURCE_NOT_FOUND')
       }
     }
     if (pages.length) {
@@ -1129,10 +1229,11 @@ export function getWikiJob(projectId, jobId) {
 }
 
 /**
- * Deterministic, LLM-free compilation: one draft page per indexed source,
- * with the page type mapped from the source section/origin and the body built
- * from chunk heading hierarchy. Every line cites its chunk; drafts never enter
- * search, QA or the graph until published.
+ * Deterministic, LLM-free compilation fallback: one skeleton draft page per
+ * indexed source, with the page type mapped from the source section/origin
+ * and the body built from chunk heading hierarchy. Every line cites its
+ * chunk; drafts never enter search, QA or the graph until published. When a
+ * session is attached to the job the agent drafts the pages instead.
  */
 function structuredCompile(projectId, job) {
   const pageTypeFor = (source) => {
@@ -1143,11 +1244,6 @@ function structuredCompile(projectId, job) {
     if (section === 'design') return 'design-spec'
     if (section === 'baseline') return 'overview'
     if (section === 'spec') return 'overview'
-    if (source.origin === 'memory') {
-      if (title.includes('画像')) return 'overview'
-      if (title.includes('设计规范')) return 'design-spec'
-      if (title.includes('基线')) return 'overview'
-    }
     if (source.origin === 'output') {
       if (title.includes('说明书')) return 'overview'
       if (title.includes('流程图')) return 'process'
@@ -1173,7 +1269,7 @@ function structuredCompile(projectId, job) {
     const bodyLines = []
     const seenHeadings = new Set()
     for (const chunk of chunks) {
-      const quote = String(chunk.text || '').replace(/\s+/g, ' ').trim().slice(0, 160)
+      const quote = String(chunk.text || '').replace(/\s+/g, ' ').trim().slice(0, 500)
       if (!quote) continue
       citations.push({ source: source.rel_path, heading: chunk.heading || '', quote })
       bodyLines.push(`- ${chunk.heading ? `${chunk.heading}：` : ''}${quote}`)
@@ -1188,7 +1284,7 @@ function structuredCompile(projectId, job) {
       applicationId: source.application_id || undefined,
       module: '',
       summary: summary.slice(0, 500),
-      contentMd: `> 本页由内核结构化编译生成，结论均引用自源文档分块，发布前请人工确认。\n\n${bodyLines.join('\n')}`,
+      contentMd: `> 本页为内核结构化编译的骨架草稿，供人工确认或由 Wiki 会话改写；结论均引用自源文档分块。\n\n${bodyLines.join('\n')}`,
       citations: citations.slice(0, 100),
     })
   }
@@ -1205,13 +1301,22 @@ export function startWikiJob(projectId, jobId, sessionId) {
   setJobStep(jobId, 2, '抽取文本', 'running', '读取已索引源文档分块')
   try {
     const job = get('SELECT * FROM wiki_jobs WHERE id = ?', jobId)
+    if (sessionId) {
+      // The attached agent session drafts pages via the wiki skill (which
+      // reads the ontology and source chunks); drafts land through
+      // saveWikiDraft and move the job to review. No deterministic draft here.
+      setJobStep(jobId, 2, '抽取文本', 'done', '已索引源文档分块可供 Wiki 会话读取')
+      setJobStep(jobId, 3, '生成草稿', 'running', '由 Wiki 技能会话按本体与页面模板起草')
+      setJobStep(jobId, 4, '待发布', 'pending', '等待草稿提交')
+      return jobView(get('SELECT * FROM wiki_jobs WHERE id = ?', jobId))
+    }
     const compiled = structuredCompile(projectId, job)
     setJobStep(jobId, 2, '抽取文本', 'done', `已索引源文档 ${compiled.sourceCount} 份`)
-    setJobStep(jobId, 3, '生成草稿', 'running', '按标题层级生成页面草稿')
+    setJobStep(jobId, 3, '生成草稿', 'running', '按标题层级生成骨架草稿')
     let saved = { pages: [] }
     if (compiled.pages.length) {
       saved = saveWikiDraft(projectId, { jobId, pages: compiled.pages }, { id: 'kernel', name: '结构化编译' })
-      setJobStep(jobId, 3, '生成草稿', 'done', `生成草稿 ${saved.pages.length} 个`)
+      setJobStep(jobId, 3, '生成草稿', 'done', `生成骨架草稿 ${saved.pages.length} 个`)
       setJobStep(jobId, 4, '待发布', 'done', '草稿待人工确认发布')
     } else {
       const err = new Error('没有可编译的已索引源文档，请先上传或重新扫描')

@@ -25,7 +25,7 @@ import { confirmRequirement } from './confirm-core.mjs'
 import { transitionRequirement } from './status.mjs'
 import { syncRequirementOutputs } from './outputs.mjs'
 import { warmThumbnail } from './thumbnails.mjs'
-import { createWikiJob, publishWikiPage, archiveWikiPage, getWikiPage } from './knowledge-base.mjs'
+import { createWikiJob, publishWikiPage, archiveWikiPage, getWikiPage, saveWikiDraft } from './knowledge-base.mjs'
 
 export { ACTION_NAMES } from './actions-list.mjs'
 import { ACTION_NAMES } from './actions-list.mjs'
@@ -366,6 +366,15 @@ registerAction('request_wiki_compile', ({ payload, project, user, role }) => {
     applicationId: payload.applicationId || null,
   }, user)
   return { job }
+})
+
+registerAction('save_wiki_drafts', ({ payload, project, user, role }) => {
+  requireAction(role, 'project.edit')
+  const target = project || wikiProject(payload)
+  const pages = Array.isArray(payload.pages) ? payload.pages : []
+  if (!pages.length) throw new ProposalError('没有页面草稿', { code: 'KB_DRAFT_EMPTY' })
+  const jobId = payload.jobId ? String(payload.jobId) : null
+  return { pages: saveWikiDraft(target.id, { jobId, pages }, user).pages }
 })
 
 registerAction('publish_wiki_pages', ({ payload, project, user, role }) => {

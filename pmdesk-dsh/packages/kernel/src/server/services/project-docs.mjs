@@ -10,6 +10,7 @@ import { all, get, now, run, uid, logEvent } from '../db.mjs'
 import { APPLICATIONS_DIR } from './applications.mjs'
 import { projectWorkspaceRoot } from './workspace.mjs'
 import { registerKnowledgeSource } from './knowledge-base.mjs'
+import { docDigest, fileHash } from './doc-digest.mjs'
 
 export const DOC_SECTIONS = {
   baseline: '产品基线',
@@ -21,6 +22,7 @@ export const UPLOAD_SECTIONS = {
   functions: '功能清单',
   manual: '操作手册',
   spec: '需求规格说明书',
+  materials: '需求原始材料',
 }
 
 const ALL_DOC_SECTIONS = { ...DOC_SECTIONS, ...UPLOAD_SECTIONS }
@@ -100,6 +102,7 @@ export function docDirs(projectId, applicationId) {
         functions: path.join(workspace, UPLOAD_SECTIONS.functions),
         manual: path.join(workspace, UPLOAD_SECTIONS.manual),
         spec: path.join(workspace, UPLOAD_SECTIONS.spec),
+        materials: path.join(workspace, UPLOAD_SECTIONS.materials),
       },
     }
   }
@@ -117,6 +120,7 @@ export function docDirs(projectId, applicationId) {
       functions: path.join(base, UPLOAD_SECTIONS.functions),
       manual: path.join(base, UPLOAD_SECTIONS.manual),
       spec: path.join(base, UPLOAD_SECTIONS.spec),
+      materials: path.join(base, UPLOAD_SECTIONS.materials),
     },
   }
 }
@@ -143,12 +147,19 @@ export function listProjectDocs(projectId, { applicationId } = {}) {
 
 function resolveDocPath(projectId, relPath, { applicationId } = {}) {
   if (!relPath || typeof relPath !== 'string') fail(400, '缺少文件路径', 'DOC_PATH_REQUIRED')
-  const resolved = docDirs(projectId, applicationId)
+  let resolved = docDirs(projectId, applicationId)
   const absolute = path.resolve(resolved.workspace, relPath)
   const relative = path.relative(resolved.workspace, absolute)
   if (relative.startsWith('..') || path.isAbsolute(relative)) fail(400, '文件路径超出项目工作区', 'DOC_PATH_UNSAFE')
-  const allowed = Object.values(resolved.dirs).map((dir) => path.relative(resolved.workspace, dir).split(path.sep).join('/'))
   const normalized = relative.split(path.sep).join('/')
+  if (!applicationId && normalized.startsWith(`${APPLICATIONS_DIR}/`)) {
+    const code = normalized.split('/')[1]
+    if (code) {
+      const app = get('SELECT id FROM applications WHERE code = ? AND project_id = ?', code, projectId)
+      if (app) resolved = docDirs(projectId, app.id)
+    }
+  }
+  const allowed = Object.values(resolved.dirs).map((dir) => path.relative(resolved.workspace, dir).split(path.sep).join('/'))
   const inside = allowed.some((dir) => normalized === dir || normalized.startsWith(dir + '/'))
   if (!inside) fail(400, '只允许读取当前范围的产品基线或设计规范目录下的文件', 'DOC_PATH_NOT_ALLOWED')
   if (!fs.existsSync(absolute)) fail(404, '文件不存在', 'DOC_MISSING')
@@ -233,6 +244,8 @@ function appDoc(projectId, app, kind) {
       return {
         scope: 'application', kind, applicationId: app.id, applicationName: app.name, applicationCode: app.code,
         relPath: row.content_path, version: row.version, title: `产品基线 V${row.version}`, content,
+        hash: fileHash(projectId, row.content_path), status: 'active', freshness: 'fresh',
+        updatedAt: row.confirmed_at, headings: docDigest(projectId, row.content_path).headings, error: null,
       }
     }
   }
@@ -244,6 +257,8 @@ function appDoc(projectId, app, kind) {
   return {
     scope: 'application', kind, applicationId: app.id, applicationName: app.name, applicationCode: app.code,
     relPath: found.relPath, version: null, title: found.title, updatedAt: found.updatedAt, content,
+    hash: fileHash(projectId, found.relPath), status: 'active', freshness: 'fresh',
+    headings: docDigest(projectId, found.relPath).headings, error: null,
   }
 }
 
@@ -257,22 +272,28 @@ function globalDoc(projectId, kind) {
   return {
     scope: 'global', kind, applicationId: null, applicationName: '', applicationCode: '',
     relPath: found.relPath, version: null, title: found.title, updatedAt: found.updatedAt, content,
+    hash: fileHash(projectId, found.relPath), status: 'active', freshness: 'fresh',
+    headings: docDigest(projectId, found.relPath).headings, error: null,
   }
 }
 
 /**
  * Application-specific document → project-level document → missing. The caller
  * sees which level answered, so analysis can record the hit instead of guessing.
+ * Every hit carries hash/status/freshness/updatedAt/headings; an unreadable
+ * entry keeps the record with `status:'missing'`, `hash:null` and an error.
  */
 export function resolveProjectDoc(projectId, applicationId, kind) {
   if (!DOC_SECTIONS[kind]) fail(400, `未知文档类型：${kind}`, 'DOC_KIND_INVALID', { kinds: Object.keys(DOC_SECTIONS) })
   const project = get('SELECT workspace_path FROM projects WHERE id = ?', projectId)
   if (!project) fail(404, '项目不存在', 'PROJECT_NOT_FOUND')
+  const missing = (error) => ({
+    scope: 'missing', kind, applicationId: applicationId || null, applicationName: '', applicationCode: '',
+    relPath: null, version: null, title: '', content: null,
+    hash: null, status: 'missing', freshness: 'missing', updatedAt: null, headings: [], error,
+  })
   if (!project.workspace_path) {
-    return {
-      scope: 'missing', kind, applicationId: applicationId || null, applicationName: '', applicationCode: '',
-      relPath: null, version: null, title: '', content: null,
-    }
+    return missing('workspace-missing')
   }
   if (applicationId) {
     const app = get('SELECT * FROM applications WHERE id = ? AND project_id = ?', applicationId, projectId)
@@ -283,10 +304,7 @@ export function resolveProjectDoc(projectId, applicationId, kind) {
   }
   const fallback = globalDoc(projectId, kind)
   if (fallback) return fallback
-  return {
-    scope: 'missing', kind, applicationId: applicationId || null, applicationName: '', applicationCode: '',
-    relPath: null, version: null, title: '', content: null,
-  }
+  return missing('missing')
 }
 
 /**
@@ -320,12 +338,17 @@ export function listUploadedDocs(projectId) {
   const scopes = apps
     .map((app) => ({ app, base: path.join(workspace, APPLICATIONS_DIR, app.code) }))
     .concat([{ app: null, base: workspace }])
+  // memory-generated docs (项目画像/产品基线/设计规范) stay out of the
+  // knowledge base; every version keeps a row in project_memory_docs
+  const memoryPaths = new Set(
+    all('SELECT rel_path FROM project_memory_docs WHERE project_id = ?', projectId).map((row) => row.rel_path),
+  )
   const out = []
   for (const { app, base } of scopes) {
     for (const [section, folder] of Object.entries(ALL_DOC_SECTIONS)) {
       const items = []
       walk(path.join(base, folder), workspace, items)
-      for (const item of items.filter((entry) => !entry.relPath.includes('/assets/'))) {
+      for (const item of items.filter((entry) => !entry.relPath.includes('/assets/') && !memoryPaths.has(entry.relPath))) {
         out.push({
           ...item,
           section,
@@ -340,7 +363,7 @@ export function listUploadedDocs(projectId) {
 }
 
 const UPLOAD_EXT = new Set(['.md', '.markdown', '.txt', '.html', '.htm', '.json', '.csv', '.doc', '.pdf', '.docx', '.xlsx',
-  '.png', '.jpg', '.jpeg', '.gif', '.webp'])
+  '.ppt', '.pptx', '.png', '.jpg', '.jpeg', '.gif', '.webp'])
 export const DOC_UPLOAD_LIMIT = 50 * 1024 * 1024
 
 function safeDocName(value) {
@@ -350,7 +373,7 @@ function safeDocName(value) {
 }
 
 /** Store an uploaded file in one section; an older file with the same name is kept under .history. */
-export function saveProjectDoc(projectId, { section, applicationId, name, contentBase64, productIds = [] } = {}) {
+export function saveProjectDoc(projectId, { section, applicationId, name, contentBase64, productIds = [], registerKnowledge = true } = {}) {
   if (!ALL_DOC_SECTIONS[section]) fail(400, `未知文档区：${section}`, 'DOC_SECTION_INVALID', { sections: Object.keys(ALL_DOC_SECTIONS) })
   const resolved = docDirs(projectId, applicationId)
   const fileName = safeDocName(name)
@@ -378,19 +401,21 @@ export function saveProjectDoc(projectId, { section, applicationId, name, conten
   fs.writeFileSync(target, body)
   const relPath = path.relative(resolved.workspace, target).split(path.sep).join('/')
   const linked = associateDocProducts(projectId, relPath, resolved.application ? [resolved.application.id] : productIds)
-  try {
-    registerKnowledgeSource(projectId, {
-      origin: 'upload',
-      section,
-      applicationId: resolved.application ? resolved.application.id : null,
-      relPath,
-      title: fileName,
-      ext,
-      bytes: body.length,
-      contentHash: crypto.createHash('sha256').update(body).digest('hex'),
-    })
-  } catch (error) {
-    logEvent({ projectId, requirementId: null, type: 'knowledge-register-failed', message: `源文档登记失败：${error.message}` })
+  if (registerKnowledge) {
+    try {
+      registerKnowledgeSource(projectId, {
+        origin: 'upload',
+        section,
+        applicationId: resolved.application ? resolved.application.id : null,
+        relPath,
+        title: fileName,
+        ext,
+        bytes: body.length,
+        contentHash: crypto.createHash('sha256').update(body).digest('hex'),
+      })
+    } catch (error) {
+      logEvent({ projectId, requirementId: null, type: 'knowledge-register-failed', message: `源文档登记失败：${error.message}` })
+    }
   }
   return {
     relPath,
@@ -535,6 +560,12 @@ export function resolveRequirementDocs(projectId, involvedApps = []) {
         relPath: hit.relPath,
         version: hit.version,
         title: hit.title,
+        hash: hit.hash,
+        status: hit.status,
+        freshness: hit.freshness,
+        updatedAt: hit.updatedAt,
+        headings: hit.headings,
+        error: hit.error,
       }
       docs.push(record)
       if (hit.scope === 'missing') {

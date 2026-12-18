@@ -8,3 +8,6 @@ chat.json
 chatres.json
 .DS_Store
 Thumbs.db
+
+# local requirements workspace (runtime data, not source)
+requirements/dsh-pm-workbench/

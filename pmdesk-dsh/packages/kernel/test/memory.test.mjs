@@ -173,3 +173,66 @@ test('the memory preview renders the confirmed markdown', async () => {
   assert.equal(page.status, 200)
   assert.match(String(page.body), /项目画像/)
 })
+
+test('manual revision rewrites the doc with a backup, bumps the version and guards conflicts', async () => {
+  const read = await api.handleApi({ method: 'GET', pathname: `/projects/${project.id}/memory/profile`, role: 'pm' })
+  assert.equal(read.status, 200)
+  assert.match(read.body.content, /项目画像/)
+  const baseHash = read.body.doc.contentHash
+  assert.ok(baseHash, 'read exposes the content hash for optimistic locking')
+
+  const next = `${read.body.content.trim()}\n- 人工修订：支持批量导入\n`
+  const revised = await api.handleApi({
+    method: 'POST', pathname: `/projects/${project.id}/memory/profile`, role: 'pm',
+    body: { content: next, baseHash },
+  })
+  assert.equal(revised.status, 200)
+  assert.equal(revised.body.unchanged, false)
+  assert.ok(revised.body.version > read.body.doc.version)
+  assert.equal(revised.body.relPath, read.body.doc.relPath)
+  assert.ok(revised.body.backup, 'revision keeps a history backup')
+  const ws = workspace.projectWorkspaceRoot(project.id)
+  assert.ok(fs.existsSync(path.join(ws, revised.body.relPath)))
+  assert.match(fs.readFileSync(path.join(ws, revised.body.relPath), 'utf8'), /人工修订/)
+  assert.ok(fs.existsSync(path.join(ws, revised.body.backup)), 'backup file lands next to the doc')
+
+  const after = await api.handleApi({ method: 'GET', pathname: `/projects/${project.id}/memory/profile`, role: 'pm' })
+  assert.equal(after.body.doc.version, revised.body.version)
+  assert.match(after.body.content, /人工修订/)
+  assert.ok(after.body.doc.contentHash)
+
+  // same content again is a no-op
+  const same = await api.handleApi({
+    method: 'POST', pathname: `/projects/${project.id}/memory/profile`, role: 'pm',
+    body: { content: next, baseHash: after.body.doc.contentHash },
+  })
+  assert.equal(same.status, 200)
+  assert.equal(same.body.unchanged, true)
+  assert.equal(same.body.version, revised.body.version)
+
+  // a stale base hash is rejected without touching the doc
+  const conflict = await api.handleApi({
+    method: 'POST', pathname: `/projects/${project.id}/memory/profile`, role: 'pm',
+    body: { content: `${next}\n- 并发修改\n`, baseHash },
+  })
+  assert.equal(conflict.status, 409)
+  assert.equal(conflict.body.code, 'MEMORY_CONFLICT')
+
+  // empty bodies and unknown kinds are rejected, guests cannot revise
+  const empty = await api.handleApi({
+    method: 'POST', pathname: `/projects/${project.id}/memory/profile`, role: 'pm',
+    body: { content: '   ', baseHash: after.body.doc.contentHash },
+  })
+  assert.equal(empty.status, 400)
+  assert.equal(empty.body.code, 'MEMORY_EMPTY')
+  const unknown = await api.handleApi({
+    method: 'POST', pathname: `/projects/${project.id}/memory/refresh`, role: 'pm',
+    body: { content: 'x', baseHash: '' },
+  })
+  assert.equal(unknown.status, 200, 'refresh keeps its own route')
+  const guest = await api.handleApi({
+    method: 'POST', pathname: `/projects/${project.id}/memory/profile`, role: 'guest',
+    body: { content: next, baseHash: after.body.doc.contentHash },
+  })
+  assert.equal(guest.status, 403)
+})

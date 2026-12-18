@@ -96,3 +96,75 @@ test('POST doc-links enforces project.edit and records the link', async () => {
   assert.equal(bad.status, 400)
   assert.equal(bad.body.code, 'DOC_LINK_INVALID')
 })
+
+test('resolveRequirementDocs carries hash/status/freshness/updatedAt/headings and keeps missing entries', () => {
+  const designDir = path.join(workspace, '设计规范')
+  fs.mkdirSync(designDir, { recursive: true })
+  fs.writeFileSync(path.join(designDir, '设计规范.md'), '# 设计规范\n\n## 色彩\n\n- 主色 #2f54eb\n\n## 字体\n\n- 标题 16px\n')
+
+  const { docs: globalDocs, gaps, matchedApplications } = docs.resolveRequirementDocs(project.id, [])
+  assert.deepEqual(matchedApplications, [])
+  assert.equal(globalDocs.length, 2)
+
+  const design = globalDocs.find((doc) => doc.kind === 'design')
+  assert.equal(design.scope, 'global')
+  assert.match(design.hash, /^[0-9a-f]{64}$/)
+  assert.equal(design.status, 'active')
+  assert.equal(design.freshness, 'fresh')
+  assert.ok(design.updatedAt)
+  assert.equal(design.error, null)
+  assert.ok(design.headings.some((heading) => heading.title === '色彩'))
+
+  const baseline = globalDocs.find((doc) => doc.kind === 'baseline')
+  assert.equal(baseline.scope, 'missing')
+  assert.equal(baseline.hash, null)
+  assert.equal(baseline.status, 'missing')
+  assert.equal(baseline.freshness, 'missing')
+  assert.equal(baseline.updatedAt, null)
+  assert.deepEqual(baseline.headings, [])
+  assert.equal(baseline.error, 'missing')
+  assert.ok(gaps.includes('缺少产品基线'))
+})
+
+test('application baseline resolution prefers the confirmed version and returns version metadata', () => {
+  store.run(
+    'INSERT INTO applications (id, project_id, code, name, type, description, workspace_path, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
+    'APP-DOCS', project.id, 'CRM', '客户App', 'pc-web', '客户管理', workspace, store.now(), store.now(),
+  )
+  const baselineFile = '产品基线/客户App基线.md'
+  fs.mkdirSync(path.join(workspace, '产品基线'), { recursive: true })
+  fs.writeFileSync(path.join(workspace, baselineFile), '# 产品基线 V1\n\n## 模块\n\n- 客户管理\n')
+  const confirmedAt = '2026-12-18T03:00:00.000Z'
+  store.run(
+    `INSERT INTO application_baselines (id, application_id, version, status, content_path, features_json, sources_json, confirmed_by, confirmed_at, created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    'ABL-DOCS-1', 'APP-DOCS', 1, 'confirmed', baselineFile, null, null, pm.id, confirmedAt, store.now(),
+  )
+  store.run(
+    `INSERT INTO application_baselines (id, application_id, version, status, content_path, features_json, sources_json, confirmed_by, confirmed_at, created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?)`,
+    'ABL-DOCS-2', 'APP-DOCS', 2, 'draft', '产品基线/草稿.md', null, null, null, null, store.now(),
+  )
+
+  const hit = docs.resolveProjectDoc(project.id, 'APP-DOCS', 'baseline')
+  assert.equal(hit.scope, 'application')
+  assert.equal(hit.version, 1, 'draft v2 must not shadow confirmed v1')
+  assert.equal(hit.title, '产品基线 V1')
+  assert.equal(hit.updatedAt, confirmedAt)
+  assert.match(hit.hash, /^[0-9a-f]{64}$/)
+  assert.equal(hit.status, 'active')
+  assert.equal(hit.freshness, 'fresh')
+  assert.ok(hit.headings.some((heading) => heading.title === '模块'))
+
+  const { docs: appDocs } = docs.resolveRequirementDocs(project.id, ['客户App'])
+  const baselineRecord = appDocs.find((doc) => doc.kind === 'baseline')
+  assert.equal(baselineRecord.version, 1)
+  assert.equal(baselineRecord.applicationId, 'APP-DOCS')
+  assert.match(baselineRecord.hash, /^[0-9a-f]{64}$/)
+  assert.ok(baselineRecord.headings.some((heading) => heading.title === '模块'))
+
+  const designRecord = appDocs.find((doc) => doc.kind === 'design')
+  assert.equal(designRecord.scope, 'global', 'design falls back to the project-level doc')
+  assert.match(designRecord.hash, /^[0-9a-f]{64}$/)
+  assert.equal(designRecord.status, 'active')
+})

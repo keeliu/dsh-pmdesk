@@ -51,3 +51,11 @@ test('annotated copy sections land in assemble, visuals and quality skills', () 
   assert.match(skillFile('prd-quality'), /ANN-01/)
   assert.match(skillFile('prd-quality'), /ANN-02/)
 })
+
+test('prd-discovery reads requirement attachments before grilling', () => {
+  const entry = SKILLS.find((item) => item.name === 'prd-discovery')
+  assert.ok(entry, 'prd-discovery is not registered')
+  assert.match(entry.content, /attachments/)
+  assert.match(entry.content, /pmdesk_read_doc 按 relPath 逐份深读/)
+  assert.match(entry.content, /不虚构正文/)
+})

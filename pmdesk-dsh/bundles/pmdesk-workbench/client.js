@@ -1312,6 +1312,9 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const EVENT_TONES = { intake: C.brand, proposal: C.warn, 'proposal-apply': C.ok, status: C.warn, 'skill-loaded': C.idle, review: C.warn }
+    const eventTone = (type) => EVENT_TONES[type] || C.idle
+
     function OverviewPanel({ projectId, onRegister, onOpenPool }) {
       const data = useApi(projectId ? '/projects/' + projectId + '/overview' : '')
       if (data.error) return h(Notice, { text: data.error, tone: 'error' })
@@ -1322,12 +1325,31 @@ window.__ModuleLoader__.load({
       const risks = view.risks || []
       const events = view.recentEvents || []
       const summary = view.summary || { lines: [] }
-      const metric = (key, title, value, tone) =>
-        h('div', { key, style: Object.assign({}, card, { padding: '12px 14px', flex: '1 1 150px', minWidth: 150 }) }, [
-          h('div', { key: 'l', style: { fontSize: T.font.meta, color: C.sub } }, title),
-          h('strong', { key: 'v', style: { fontSize: 22, color: tone || C.text } }, String(value ?? 0)),
-        ])
+      const kpi = (key, title, value, tone) => h('div', {
+        key,
+        style: Object.assign({}, card, {
+          padding: '12px 16px 14px', flex: '1 1 150px', minWidth: 150, position: 'relative',
+          overflow: 'hidden', transition: 'transform .15s ease, box-shadow .15s ease',
+        }),
+        onMouseEnter: (event) => {
+          event.currentTarget.style.transform = 'translateY(-2px)'
+          event.currentTarget.style.boxShadow = '0 6px 18px rgba(15, 23, 42, 0.10)'
+        },
+        onMouseLeave: (event) => {
+          event.currentTarget.style.transform = ''
+          event.currentTarget.style.boxShadow = C.shadow
+        },
+      }, [
+        h('span', { key: 'bar', style: { position: 'absolute', top: 0, left: 0, right: 0, height: 3, background: tone || C.brand } }),
+        h('div', { key: 'l', style: { fontSize: T.font.meta, color: C.sub, marginBottom: 4 } }, title),
+        h('strong', { key: 'v', style: { fontSize: 28, fontWeight: 700, color: tone || C.text, lineHeight: 1.15 } }, String(value ?? 0)),
+      ])
       const percent = iteration && iteration.totalDays ? Math.min(100, Math.round((iteration.usedDays / iteration.totalDays) * 100)) : 0
+      const riskTone = (level) => (level === 'high' ? C.err : C.warn)
+      const boxed = (key, title, children) => h('div', { key, style: card }, [
+        h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: '0 0 ' + T.space.md + 'px', color: C.text } }, title),
+        children,
+      ])
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: T.space.md } }, [
         h('div', { key: 'head', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
           h('span', { key: 'h', style: { fontSize: T.font.sub, fontWeight: 600 } }, 'PM 工作台'),
@@ -1337,49 +1359,104 @@ window.__ModuleLoader__.load({
           h(Btn, { key: 'f', small: true, onClick: () => data.reload() }, '刷新'),
         ]),
         h('div', { key: 'kpi', style: { display: 'flex', gap: 12, flexWrap: 'wrap' } }, [
-          metric('a', '需求总数', totals.total),
-          metric('b', '待澄清', totals.pendingClarify, (totals.pendingClarify || 0) > 0 ? C.warn : C.text),
-          metric('c', '需求池', totals.pool),
-          metric('d', '知识库产物', totals.knowledge),
-          metric('e', '未闭环建议', totals.openSuggestions, (totals.openSuggestions || 0) > 0 ? C.warn : C.text),
-          metric('f', '完成率', (view.completion || 0) + '%'),
+          kpi('a', '需求总数', totals.total),
+          kpi('b', '待澄清', totals.pendingClarify, (totals.pendingClarify || 0) > 0 ? C.warn : null),
+          kpi('c', '需求池', totals.pool),
+          kpi('d', '知识库产物', totals.knowledge),
+          kpi('e', '未闭环建议', totals.openSuggestions, (totals.openSuggestions || 0) > 0 ? C.warn : null),
+          kpi('f', '完成率', (view.completion || 0) + '%', (view.completion || 0) >= 80 ? C.ok : null),
         ]),
         h('div', { key: 'main', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: T.space.md, alignItems: 'start' } }, [
-          h(Section, { key: 'it', title: '当前迭代' }, iteration
+          boxed('it', '当前迭代', iteration
             ? [
-                h('div', { key: 'n', style: { display: 'flex', alignItems: 'baseline', gap: 8 } }, [
+                h('div', { key: 'n', style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } }, [
                   h('strong', { key: 't', style: { fontSize: T.font.body } }, iteration.name),
                   h('span', { key: 'd', style: { fontSize: T.font.meta, color: C.sub } }, iteration.startDate + ' ~ ' + iteration.endDate),
                 ]),
-                h('div', { key: 'bar', style: { height: 10, borderRadius: 999, background: C.layer2, overflow: 'hidden', margin: '8px 0' } }, [
-                  h('span', { key: 'i', style: { display: 'block', height: '100%', width: percent + '%', background: iteration.over ? C.warn : C.brand } }),
+                h('div', { key: 'barrow', style: { display: 'flex', alignItems: 'center', gap: 10, margin: '10px 0 8px' } }, [
+                  h('div', { key: 'bar', style: { flex: 1, height: 8, borderRadius: 999, background: C.layer2, overflow: 'hidden' } }, [
+                    h('span', {
+                      key: 'i',
+                      style: {
+                        display: 'block', height: '100%', width: percent + '%', borderRadius: 999,
+                        background: iteration.over ? C.warn : percent >= 80 ? C.ok : C.brand,
+                      },
+                    }),
+                  ]),
+                  h('span', { key: 'p', style: { fontSize: T.font.meta, color: iteration.over ? C.warn : C.sub, whiteSpace: 'nowrap' } }, percent + '%'),
                 ]),
-                h('div', { key: 'meta', style: { fontSize: T.font.small, color: C.sub } },
-                  `进行 ${iteration.usedDays}/${iteration.totalDays} 天 · ${iteration.requirementCount} 条需求 · 计划 ${iteration.plannedDays}/${iteration.capacityDays} 人天`),
-                iteration.over ? h('div', { key: 'w', style: { fontSize: T.font.meta, color: C.warn, marginTop: 4 } }, '计划人天已超出容量') : null,
+                h('div', { key: 'meta', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
+                  h(Chip, { key: 'days', tone: C.idle }, '进行 ' + iteration.usedDays + '/' + iteration.totalDays + ' 天'),
+                  h(Chip, { key: 'reqs', tone: C.idle }, iteration.requirementCount + ' 条需求'),
+                  h(Chip, { key: 'md', tone: iteration.over ? C.warn : C.idle }, '计划 ' + iteration.plannedDays + '/' + iteration.capacityDays + ' 人天'),
+                ]),
+                iteration.over ? h('div', {
+                  key: 'w',
+                  style: {
+                    fontSize: T.font.small, color: C.warn, background: C.warn + '14',
+                    border: '1px solid ' + C.warn + '40', borderRadius: T.radius.control, padding: '6px 10px', marginTop: 8,
+                  },
+                }, '计划人天已超出容量，建议调整排期或缩减范围') : null,
               ]
             : h('div', { key: 'e', style: { fontSize: T.font.small, color: C.sub } }, '暂无进行中的迭代，可在「迭代」页创建。')),
-          h(Section, { key: 'risk', title: '风险与待办（' + risks.length + '）' }, risks.length
-            ? risks.map((item) => h('div', { key: item.type + ':' + (item.requirementId || item.title), style: { display: 'flex', gap: 8, alignItems: 'baseline', padding: '4px 0', fontSize: T.font.small } }, [
-                h(Chip, { key: 'l', tone: item.level === 'high' ? C.err : C.warn }, item.level === 'high' ? '高' : '中'),
-                item.code ? h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, item.code) : null,
-                h('span', { key: 't', style: { flex: 1 } }, item.title + ' · ' + item.detail),
-              ]))
+          boxed('risk', '风险与待办（' + risks.length + '）', risks.length
+            ? h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                risks.map((item) => h('div', {
+                  key: item.type + ':' + (item.requirementId || item.title),
+                  style: {
+                    display: 'flex', gap: 10, alignItems: 'flex-start', padding: '8px 10px',
+                    border: '1px solid ' + C.border, borderLeft: '3px solid ' + riskTone(item.level),
+                    borderRadius: T.radius.control, background: C.layer2, fontSize: T.font.small,
+                  },
+                }, [
+                  h(Chip, { key: 'l', tone: riskTone(item.level) }, item.level === 'high' ? '高风险' : '中风险'),
+                  h('div', { key: 'b', style: { flex: 1, minWidth: 0 } }, [
+                    h('div', { key: 't', style: { display: 'flex', gap: 6, alignItems: 'baseline', flexWrap: 'wrap' } }, [
+                      item.code ? h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.sub } }, item.code) : null,
+                      h('span', { key: 'n', style: { fontWeight: 500 } }, item.title),
+                    ]),
+                    h('div', { key: 'd', style: { fontSize: T.font.meta, color: C.sub, marginTop: 2 } }, item.detail),
+                  ]),
+                ])))
             : h('div', { key: 'e', style: { fontSize: T.font.small, color: C.sub } }, '暂无风险提示。')),
         ]),
         h('div', { key: 'lower', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: T.space.md, alignItems: 'start' } }, [
-          h(Section, { key: 'ev', title: '近期动态' }, events.length
-            ? events.map((item) => h('div', { key: item.id, style: { display: 'flex', gap: 8, alignItems: 'baseline', padding: '3px 0', fontSize: T.font.small } }, [
-                h('span', { key: 't', style: { fontSize: T.font.meta, color: C.sub, width: 118, flexShrink: 0 } }, fmt(item.at)),
-                item.requirementCode ? h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.brand } }, item.requirementCode) : null,
-                h('span', { key: 'm', style: { flex: 1 } }, item.message),
-                item.actorName ? h('span', { key: 'a', style: { fontSize: T.font.meta, color: C.sub } }, item.actorName) : null,
+          boxed('ev', '近期动态', events.length
+            ? events.map((item, index) => h('div', {
+                key: item.id,
+                style: { display: 'flex', gap: 12, position: 'relative', paddingBottom: index < events.length - 1 ? 14 : 0 },
+              }, [
+                h('div', { key: 'time', style: { width: 78, flexShrink: 0, textAlign: 'right', fontSize: T.font.meta, color: C.sub, paddingTop: 2 } },
+                  fmtShort(item.at).slice(5, 16)),
+                h('div', { key: 'rail', style: { position: 'relative', width: 10, flexShrink: 0 } }, [
+                  h('span', {
+                    key: 'dot',
+                    style: { position: 'absolute', top: 5, left: 2, width: 8, height: 8, borderRadius: '50%', background: eventTone(item.type) },
+                  }),
+                  index < events.length - 1
+                    ? h('span', { key: 'line', style: { position: 'absolute', top: 14, bottom: -14, left: 5, width: 2, background: C.border } })
+                    : null,
+                ]),
+                h('div', { key: 'body', style: { flex: 1, minWidth: 0, paddingTop: 1 } }, [
+                  h('div', { key: 'm', style: { fontSize: T.font.small, lineHeight: 1.5 } }, [
+                    item.requirementCode ? h('code', { key: 'c', style: { fontSize: T.font.meta, color: C.brand, marginRight: 6 } }, item.requirementCode) : null,
+                    item.message,
+                  ]),
+                  item.actorName ? h('span', { key: 'a', style: { fontSize: T.font.meta, color: C.sub } }, item.actorName) : null,
+                ]),
               ]))
             : h('div', { key: 'e', style: { fontSize: T.font.small, color: C.sub } }, '暂无动态。')),
-          h(Section, { key: 'sum', title: '项目摘要' }, [
-            ...(summary.lines || []).map((line, index) => h('div', { key: index, style: { fontSize: T.font.small, lineHeight: 1.7 } }, line)),
-            h('div', { key: 'w', style: { fontSize: T.font.meta, color: C.sub, marginTop: 6 } },
-              '近 7 天：登记 ' + view.weekly.intake + ' · 提案写入 ' + view.weekly.applied + ' · 状态变更 ' + view.weekly.status),
+          boxed('sum', '项目摘要', [
+            h('div', { key: 'lines', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+              (summary.lines || []).map((line, index) => h('div', {
+                key: index,
+                style: { fontSize: T.font.small, lineHeight: 1.7, padding: '6px 10px', background: C.layer2, border: '1px solid ' + C.border, borderRadius: T.radius.control },
+              }, line))),
+            h('div', { key: 'w', style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 } }, [
+              h(Chip, { key: 'i', tone: C.brand }, '近7天登记 ' + view.weekly.intake),
+              h(Chip, { key: 'a', tone: C.ok }, '提案写入 ' + view.weekly.applied),
+              h(Chip, { key: 's', tone: C.warn }, '状态变更 ' + view.weekly.status),
+            ]),
           ]),
         ]),
       ])
@@ -1767,6 +1844,58 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    const ATTACH_ACCEPT = '.doc,.docx,.pdf,.ppt,.pptx,.md,.markdown,.html,.htm'
+    const ATTACH_MAX_BYTES = 50 * 1024 * 1024
+
+    /** 需求附件选择区：word / pdf / ppt / md / html，单个不超过 50MB，随需求创建一起上传。 */
+    function AttachmentPicker({ files, setFiles }) {
+      const [error, setError] = useState('')
+      const fileRef = React.useRef(null)
+      function pick(list) {
+        const errors = []
+        const picked = []
+        Array.from(list || []).forEach((file) => {
+          const ext = ('.' + String(file.name || '').split('.').pop()).toLowerCase()
+          if (file.size > ATTACH_MAX_BYTES) { errors.push(file.name + ' 超过 50MB'); return }
+          if (!ATTACH_ACCEPT.split(',').includes(ext)) { errors.push(file.name + ' 类型不支持'); return }
+          picked.push(file)
+        })
+        setError(errors.join('；'))
+        if (!picked.length) return
+        Promise.all(picked.map((file) => new Promise((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve({ file, base64: String(reader.result || '').split(',')[1] || '' })
+          reader.onerror = () => reject(new Error('读取文件失败：' + file.name))
+          reader.readAsDataURL(file)
+        }))).then((read) => {
+          setFiles((prev) => prev.concat(read.filter((entry) => entry.base64)))
+        }).catch((err) => setError(err.message))
+      }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, [
+        h('div', { key: 'bar', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
+          h(Btn, { key: 'p', small: true, onClick: () => fileRef.current && fileRef.current.click() }, '选择附件…'),
+          h('input', {
+            key: 'f', ref: fileRef, type: 'file', multiple: true, style: { display: 'none' },
+            accept: ATTACH_ACCEPT,
+            onChange: (event) => { pick(event.target.files); event.target.value = '' },
+          }),
+          h('span', { key: 'h', style: { fontSize: 11, color: C.sub } }, '支持 word / pdf / ppt / md / html，单个不超过 50MB'),
+        ]),
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError('') }) : null,
+        files.length
+          ? h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+              files.map((entry, index) => h('div', {
+                key: index,
+                style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, padding: '4px 8px', border: '1px solid ' + C.border, borderRadius: 6 },
+              }, [
+                h('span', { key: 'n', style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.file.name),
+                h('span', { key: 's', style: { fontSize: 11, color: C.sub } }, Math.round(entry.file.size / 1024) + ' KB'),
+                h(Btn, { key: 'x', small: true, danger: true, onClick: () => setFiles((prev) => prev.filter((item) => item !== entry)) }, '移除'),
+              ])))
+          : null,
+      ])
+    }
+
     function KnowledgeSourcesView({ projectId, filters, setFilters, tick, onCompiled, openPage }) {
       const [pageSize, setPageSize] = useState(kbPageSize)
       const [category, setCategory] = useState('all')
@@ -1784,21 +1913,54 @@ window.__ModuleLoader__.load({
       const [importing, setImporting] = useState(false)
       const [busy, setBusy] = useState('')
       const [error, setError] = useState('')
-      const query = '?limit=' + pageSize + '&offset=' + ((page - 1) * pageSize) +
-        '&category=' + encodeURIComponent(category) +
-        (keyword ? '&keyword=' + encodeURIComponent(keyword) : '') +
-        (iterationId ? '&iterationId=' + encodeURIComponent(iterationId) : '') +
-        (pm ? '&pm=' + encodeURIComponent(pm) : '') +
-        (from ? '&from=' + encodeURIComponent(from) : '') +
-        (to ? '&to=' + encodeURIComponent(to) : '')
+      // 客户端合并分页：一次性拉取全部交付物（分页循环补足）与源文档，合并后按每页条数切片。
+      const LIST_PAGE = 100
+      const SOURCES_LIMIT = 1000
+      function listQuery(offset) {
+        return '?limit=' + LIST_PAGE + '&offset=' + offset +
+          '&category=' + encodeURIComponent(category) +
+          (keyword ? '&keyword=' + encodeURIComponent(keyword) : '') +
+          (iterationId ? '&iterationId=' + encodeURIComponent(iterationId) : '') +
+          (pm ? '&pm=' + encodeURIComponent(pm) : '') +
+          (from ? '&from=' + encodeURIComponent(from) : '') +
+          (to ? '&to=' + encodeURIComponent(to) : '')
+      }
+      const query = listQuery(0)
       const list = useApi(projectId ? '/projects/' + projectId + '/deliverables' + query : '')
-      const sourceQs = []
+      const [listExtra, setListExtra] = useState([])
+      useEffect(() => {
+        let cancelled = false
+        async function gather() {
+          const first = list.data
+          if (!first || first.total <= first.items.length) {
+            if (!cancelled) setListExtra([])
+            return
+          }
+          const rest = []
+          let offset = first.items.length
+          while (offset < first.total && rest.length + first.items.length < 1000) {
+            try {
+              const next = await api('/projects/' + projectId + '/deliverables' + listQuery(offset))
+              const pageItems = (next && next.items) || []
+              if (!pageItems.length) break
+              rest.push(...pageItems)
+              offset += pageItems.length
+            } catch (err) {
+              break
+            }
+          }
+          if (!cancelled) setListExtra(rest)
+        }
+        gather()
+        return () => { cancelled = true }
+      }, [list.data])
+      const sourceQs = ['limit=' + SOURCES_LIMIT]
       if (filters.origin) sourceQs.push('origin=' + encodeURIComponent(filters.origin))
       if (filters.applicationId) sourceQs.push('applicationId=' + encodeURIComponent(filters.applicationId))
       if (filters.status) sourceQs.push('status=' + encodeURIComponent(filters.status))
       sourceQs.push('_=' + tick)
       const sourcesApi = useApi(projectId ? '/projects/' + projectId + '/knowledge/sources?' + sourceQs.join('&') : '')
-      const allSourcesApi = useApi(projectId ? '/projects/' + projectId + '/knowledge/sources?_=' + tick : '')
+      const allSourcesApi = useApi(projectId ? '/projects/' + projectId + '/knowledge/sources?limit=' + SOURCES_LIMIT + '&_=' + tick : '')
       const coverage = useApi(projectId ? '/projects/' + projectId + '/knowledge/coverage?_=' + tick : '')
       const apps = useApi(projectId ? '/projects/' + projectId + '/applications' : '')
       useEffect(() => { setPage(1) }, [category, keyword, iterationId, pm, from, to, pageSize])
@@ -1807,7 +1969,7 @@ window.__ModuleLoader__.load({
         try { window.localStorage.setItem('pmdesk.deliverablesPageSize', String(size)) } catch (err) { /* ignore */ }
       }
       const data = list.data || {}
-      const items = data.items || []
+      const items = ((data.items || []).concat(listExtra))
       const counts = data.counts || {}
       const tabs = data.categories || [
         { key: 'all', label: '全部' }, { key: 'flowchart', label: '流程图' }, { key: 'prototype', label: '原型' },
@@ -1825,6 +1987,10 @@ window.__ModuleLoader__.load({
       const indexedCount = coverageStats ? (coverageStats.byOrigin || []).reduce((sum, item) => sum + (item.indexed || 0), 0) : null
       const shownDeliverableRel = new Set(items.map((item) => (item.doc && item.doc.relPath) || '').filter(Boolean))
       const sourceOnly = sources.filter((source) => !shownDeliverableRel.has(source.relPath))
+      const merged = items.concat(sourceOnly)
+      const mergedTotal = merged.length
+      const safePage = Math.min(page, Math.max(1, Math.ceil(mergedTotal / pageSize)))
+      const paged = merged.slice((safePage - 1) * pageSize, safePage * pageSize)
 
       async function run(label, task) {
         setBusy(label)
@@ -1865,7 +2031,7 @@ window.__ModuleLoader__.load({
           if (!item.doc.previewable) return word(item)
           return openPreview(docFilePath(item))
         }
-        if (HTML_KINDS[item.kind]) return openPreview(previewPathOf(item.kind, { id: item.id }))
+        if (HTML_KINDS[item.kind]) return openPreview(previewPathOf(item.kind, { id: item.id, annotated: true }))
         return open(item)
       }
       async function word(item) {
@@ -1910,13 +2076,14 @@ window.__ModuleLoader__.load({
         return source && source.extractStatus === 'indexed' ? source.id : null
       }
       const visibleIds = []
-      for (const item of items) {
-        if (!item.doc) continue
-        const id = sourceIdOf(item.doc.relPath)
-        if (id) visibleIds.push(id)
-      }
-      for (const source of sourceOnly) {
-        if (source.extractStatus === 'indexed') visibleIds.push(source.id)
+      for (const row of paged) {
+        if (row.kind) {
+          if (!row.doc) continue
+          const id = sourceIdOf(row.doc.relPath)
+          if (id) visibleIds.push(id)
+        } else if (row.extractStatus === 'indexed') {
+          visibleIds.push(row.id)
+        }
       }
       const uniqueVisible = Array.from(new Set(visibleIds))
       const allVisibleSelected = uniqueVisible.length > 0 && uniqueVisible.every((id) => picked.includes(id))
@@ -1972,6 +2139,9 @@ window.__ModuleLoader__.load({
           h('td', { key: 'ua', style: Object.assign({}, kbTd, kbMuted) }, item.updatedAt ? fmt(item.updatedAt) : '—'),
           h('td', { key: 'x', style: kbTd }, h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } }, [
             h(Btn, { key: 'p', small: true, onClick: () => preview(item) }, item.doc && !item.doc.previewable ? '下载' : '预览'),
+            item.kind && HTML_KINDS[item.kind]
+              ? h(Btn, { key: 'po', small: true, onClick: () => openPreview(previewPathOf(item.kind, { id: item.id })), title: '打开原始页面（不带标注）' }, '原版')
+              : null,
             h(Btn, { key: 'w', small: true, onClick: () => word(item) }, 'Word'),
             item.doc ? h(Btn, { key: 'l', small: true, onClick: () => setDocLink(item.doc) }, '关联产品') : null,
           ])),
@@ -2077,12 +2247,12 @@ window.__ModuleLoader__.load({
               onCompiled()
             }),
           }, '发起编译' + (picked.length ? '（' + picked.length + '）' : '')),
-          h('span', { key: 'n', style: kbMuted }, '共 ' + ((data.total || 0) + sourceOnly.length) + ' 项'),
+          h('span', { key: 'n', style: kbMuted }, '共 ' + mergedTotal + ' 项'),
           coverageStats ? h('span', { key: 'c', style: kbMuted },
             '源文档 ' + coverageStats.total + ' · 已索引 ' + (indexedCount == null ? '—' : indexedCount)) : null,
         ]),
         error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError('') }) : null,
-        !list.data ? h(Spinner, { key: 'l' }) : items.length === 0 && !sourceOnly.length
+        !list.data ? h(Spinner, { key: 'l' }) : mergedTotal === 0
           ? h(Empty, { key: 'empty', text: hasFilters ? '没有匹配的产物，可清空筛选后重试。' : '暂无源文档：上传资料、生成产物或登记链接后会自动登记并索引。' })
           : h('div', { key: 'table' }, [
               h('div', { key: 'wrap', style: Object.assign({}, card, { padding: 0, overflowX: 'auto' }) },
@@ -2092,10 +2262,10 @@ window.__ModuleLoader__.load({
                         key: text, style: Object.assign({ width: 36 }, kbTh),
                       }, h('input', { type: 'checkbox', checked: allVisibleSelected, onChange: toggleVisible, title: '全选本页可编译源' }))
                     : h('th', { key: text, style: kbTh }, text)))),
-                  h('tbody', { key: 'b' }, items.map(deliverableRow).concat(sourceOnly.map(sourceRow))),
+                  h('tbody', { key: 'b' }, paged.map((row) => (row.kind ? deliverableRow(row) : sourceRow(row)))),
                 ])),
               h(Pager, {
-                key: 'pg', page, total: data.total || 0, size: pageSize,
+                key: 'pg', page: safePage, total: mergedTotal, size: pageSize,
                 onChange: setPage, alwaysShow: true,
                 sizeOptions: [10, 20, 50, 100], onSizeChange: changePageSize,
               }),
@@ -2943,7 +3113,7 @@ window.__ModuleLoader__.load({
         setError('')
         setPreviewBusy(true)
         try {
-          openPreview(previewPathOf('spec', { id: latestSpec.id }))
+          openPreview(previewPathOf('spec', { id: latestSpec.id, annotated: true }))
         } catch (err) {
           setError(err.message)
         } finally {
@@ -2991,7 +3161,7 @@ window.__ModuleLoader__.load({
                   h(Chip, { key: 'q', tone: qTone }, qText),
                   q && q.suggestions ? h('span', { key: 'sug', style: { fontSize: 11, color: C.sub } }, '建议 ' + q.suggestions + ' 项') : null,
                   h(Btn, { key: 'v', busy: previewBusy, onClick: openSpec }, '预览'),
-                  h(Btn, { key: 'va', onClick: () => openPreview(previewPathOf('spec', { id: latestSpec.id, annotated: true })), title: '打开可标注页面，在页面上点选元素写修改意见' }, '标注版'),
+                  h(Btn, { key: 'va', onClick: () => openPreview(previewPathOf('spec', { id: latestSpec.id })), title: '打开原始页面（不带标注）' }, '原版'),
                   h(Btn, {
                     key: 'qc', busy: busy === 'spec-quality',
                     onClick: () => act('spec-quality', () => api('/requirements/' + detail.requirement.id + '/actions', {
@@ -3364,8 +3534,13 @@ window.__ModuleLoader__.load({
           h('td', { key: 'x', style: td }, h('div', { style: Object.assign({}, rowCss, { gap: 8 }) }, [
             h(Btn, {
               key: 'pv', small: true,
-              onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id })),
+              onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id, annotated: true })),
             }, '预览'),
+            h(Btn, {
+              key: 'po', small: true,
+              onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id })),
+              title: '打开原始页面（不带标注）',
+            }, '原版'),
             fileLink('docx', 'Word'),
             fileLink('pdf', 'PDF'),
             fileLink('md', 'Markdown'),
@@ -4598,8 +4773,13 @@ window.__ModuleLoader__.load({
           actions: [
             h(Btn, {
               key: 'f', small: true, tone: 'primary',
-              onClick: () => openFullPreview('flowchart', { id: item.id }),
+              onClick: () => openFullPreview('flowchart', { id: item.id, annotated: true }),
             }, '预览'),
+            h(Btn, {
+              key: 'o', small: true,
+              onClick: () => openFullPreview('flowchart', { id: item.id }),
+              title: '打开原始页面（不带标注）',
+            }, '原版'),
           ],
         }))
         const specCount = latest && latest.designSpec && Array.isArray(latest.designSpec.applications)
@@ -4615,8 +4795,13 @@ window.__ModuleLoader__.load({
           actions: [
             h(Btn, {
               key: 'f', small: true, tone: 'primary',
-              onClick: () => openFullPreview('prototype', { id: latest.id, page: page.index }),
+              onClick: () => openFullPreview('prototype', { id: latest.id, page: page.index, annotated: true }),
             }, '预览'),
+            h(Btn, {
+              key: 'o', small: true,
+              onClick: () => openFullPreview('prototype', { id: latest.id, page: page.index }),
+              title: '打开原始页面（不带标注）',
+            }, '原版'),
           ],
         })) : []
         return h('div', { key: 'design', style: { display: 'flex', flexDirection: 'column' } }, [
@@ -5748,13 +5933,13 @@ window.__ModuleLoader__.load({
               h('span', { key: 'v' }, 'V' + spec.version + ' · ' + spec.status + (spec.stale ? ' · 已过期' : '')),
               h(Btn, {
                 key: 'f', tone: 'primary',
-                onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id })),
+                onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id, annotated: true })),
               }, '预览'),
               h(Btn, {
                 key: 'fa',
-                onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id, annotated: true })),
-                title: '打开可标注页面，在页面上点选元素写修改意见',
-              }, '标注版'),
+                onClick: () => openPreview(previewPathOf('iteration-spec', { id: spec.id })),
+                title: '打开原始页面（不带标注）',
+              }, '原版'),
               h('a', {
                 key: 'w',
                 href: absoluteHostUrl(API + '/iterations/' + detailId + '/specs/' + spec.id + '/export?format=docx'),
@@ -5808,7 +5993,7 @@ window.__ModuleLoader__.load({
         }
       }
       return h(Modal, {
-        title: '关联产品 · ' + doc.name,
+        title: '关联产品 · ' + (doc.name || doc.title || doc.relPath),
         onClose,
         footer: h(Btn, { key: 's', small: true, tone: 'primary', busy: busy === 'save', onClick: save }, '保存'),
       }, [
@@ -5832,14 +6017,13 @@ window.__ModuleLoader__.load({
           h(Btn, { key: 'f', tone: 'primary', onClick: () => openPreview(path) }, '预览'),
           annotated ? h(Btn, {
             key: 'fa',
-            onClick: () => openPreview(previewPathOf(artifactKind, { id: item.id, annotated: true })),
-            title: '打开可标注页面，在页面上点选元素写修改意见',
-          }, '标注版') : null,
+            onClick: () => openPreview(previewPathOf(artifactKind, { id: item.id })),
+            title: '打开原始页面（不带标注）',
+          }, '原版') : null,
         ]),
       ])
       if (artifactKind) {
-        const annotatable = artifactKind !== 'analysis'
-        return htmlBlock(previewPathOf(artifactKind, { id: item.id }), item.title || '预览', annotatable)
+        return htmlBlock(previewPathOf(artifactKind, { id: item.id, annotated: true }), item.title || '预览', true)
       }
       if (preview.type === 'markdown' && preview.htmlUrl) {
         return htmlBlock(preview.htmlUrl, detail.item?.title || '预览')
@@ -6340,7 +6524,7 @@ window.__ModuleLoader__.load({
         skill: 'prd-design-spec',
       },
     }
-    const UPLOAD_ACCEPT = '.md,.markdown,.txt,.html,.htm,.json,.csv,.doc,.pdf,.docx,.xlsx,.png,.jpg,.jpeg,.gif,.webp'
+    const UPLOAD_ACCEPT = '.md,.markdown,.txt,.html,.htm,.json,.csv,.doc,.pdf,.docx,.xlsx,.ppt,.pptx,.png,.jpg,.jpeg,.gif,.webp'
 
     /** 记忆卡通用片段：状态、契约说明、待确认记忆与来源补充入口。 */
     const MEMORY_STATUS_LABEL = { active: '当前', stale: '待更新', missing: '未生成' }
@@ -6734,7 +6918,160 @@ window.__ModuleLoader__.load({
       ])
     }
 
-    /** 一类记忆的卡片组：状态、契约说明与来源补充入口；查看始终走独立预览页。 */
+    /** 记忆文档查看/编辑弹窗：载入工作区正文；编辑保存走人工修订接口（baseHash 冲突校验）。 */
+    function MemoryDocModal({ projectId, applicationId, kind, label, startMode, onClose, onSaved }) {
+      const memPath = '/projects/' + projectId + '/memory/' + encodeURIComponent(kind)
+        + (applicationId ? '?applicationId=' + encodeURIComponent(applicationId) : '')
+      const [doc, setDoc] = useState(null)
+      const [mode, setMode] = useState(startMode === 'edit' ? 'edit' : 'view')
+      const [draft, setDraft] = useState('')
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState(null)
+      const [notice, setNotice] = useState(null)
+
+      async function load() {
+        setBusy('load')
+        setError(null)
+        setNotice(null)
+        try {
+          const res = await api(memPath)
+          setDoc(res)
+          setDraft(res.content || '')
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy('')
+        }
+      }
+      useEffect(() => { load() }, [])
+
+      async function save() {
+        const text = String(draft || '').trim()
+        if (!text) { setError('正文不能为空。'); return }
+        setBusy('save')
+        setError(null)
+        setNotice(null)
+        try {
+          const body = { content: text, baseHash: doc.doc && doc.doc.contentHash }
+          if (applicationId) body.applicationId = applicationId
+          const result = await api(memPath, { method: 'POST', body })
+          if (result.unchanged) {
+            setNotice({ text: '内容没有变化，未产生新版本。', tone: 'warn' })
+          } else {
+            setNotice({ text: '已保存 V' + result.version + '；修改前版本已备份：' + (result.backup || '—'), tone: 'ok' })
+            if (onSaved) onSaved()
+          }
+          await load()
+        } catch (err) {
+          if (err.code === 'MEMORY_CONFLICT') {
+            setError('记忆文档已被修改，请点「重新加载」获取最新内容后再编辑。')
+          } else {
+            setError(err.message)
+          }
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const meta = doc && doc.doc
+      const missing = !doc || !meta || doc.status === 'missing'
+      const missingFile = doc && meta && doc.status === 'missing-file'
+      const title = meta && meta.label ? meta.label + (kind === 'facts' ? '（事实文档）' : '') : (label || kind)
+      const bodyCss = { width: '100%', minHeight: '40vh', padding: '10px', fontSize: 12, lineHeight: 1.7, fontFamily: 'Consolas, "Courier New", monospace', boxSizing: 'border-box', border: '1px solid ' + C.border, borderRadius: T.radius.box, background: C.bg, color: C.text, resize: 'vertical' }
+      return h(Modal, {
+        title: title + ' · ' + (mode === 'edit' ? '编辑' : '查看'),
+        onClose, wide: true,
+        footer: [
+          mode === 'view'
+            ? h(Btn, {
+                key: 'ed', small: true, tone: 'primary', disabled: missing || missingFile,
+                onClick: () => { setMode('edit'); setError(null); setNotice(null) },
+              }, '编辑')
+            : h(Btn, { key: 'rl', small: true, busy: busy === 'load', title: '放弃当前修改，重新载入最新正文', onClick: load }, '重新加载'),
+          mode === 'edit'
+            ? h(Btn, { key: 'sv', small: true, tone: 'primary', disabled: missing || missingFile, busy: busy === 'save', onClick: save }, '保存')
+            : null,
+          mode === 'edit'
+            ? h(Btn, { key: 'cc', small: true, onClick: () => { setMode('view'); setError(null); setNotice(null); setDraft(doc && doc.content ? doc.content : '') } }, '取消')
+            : h(Btn, { key: 'cl', small: true, onClick: onClose }, '关闭'),
+        ],
+      }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError(null) }) : null,
+        notice ? h(Notice, { key: 'n', text: notice.text, tone: notice.tone, onClose: () => setNotice(null) }) : null,
+        busy === 'load' && !doc ? h(Spinner, { key: 's' })
+          : missing
+            ? h(Empty, { key: 'm', text: '该记忆文档尚未生成，可先在记忆管理点「立即整理」生成后再查看。' })
+            : h('div', { key: 'b', style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+                missingFile
+                  ? h('div', { key: 'mf', style: { fontSize: 12, color: C.warn } }, '工作区文件缺失，建议重新生成记忆文档。')
+                  : null,
+                h('div', { key: 'meta', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12, color: C.sub } }, [
+                  h('span', { key: 'v' }, 'V' + meta.version + ' · 更新于 ' + fmtShort(meta.updatedAt)),
+                  h('code', { key: 'p', style: { fontSize: T.font.meta } }, meta.relPath),
+                  doc.fallback ? h(Chip, { key: 'fb', tone: C.warn }, '内容来自项目级回退') : null,
+                ]),
+                mode === 'view'
+                  ? h('pre', { key: 'pre', style: { whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: 1.7, background: C.bg, padding: 12, borderRadius: T.radius.box, maxHeight: '60vh', overflow: 'auto', margin: 0 } },
+                      doc.content || '（正文为空）')
+                  : h('textarea', {
+                      key: 'ta', value: draft, style: bodyCss,
+                      onChange: (event) => setDraft(event.target.value),
+                    }),
+              ]),
+      ])
+    }
+
+    /** 一类记忆的已上传材料清单：原文预览 / 下载 / 无材料提示。 */
+    function MemoryMaterialsModal({ projectId, applicationId, kind, label, onClose }) {
+      const path = '/projects/' + projectId + '/memory/' + encodeURIComponent(kind) + '/materials'
+        + (applicationId ? '?applicationId=' + encodeURIComponent(applicationId) : '')
+      const [busy, setBusy] = useState(true)
+      const [error, setError] = useState(null)
+      const [items, setItems] = useState([])
+
+      async function load() {
+        setBusy(true)
+        setError(null)
+        try {
+          const res = await api(path)
+          setItems(Array.isArray(res.materials) ? res.materials : [])
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setBusy(false)
+        }
+      }
+      useEffect(() => { load() }, [])
+
+      return h(Modal, {
+        title: label + ' · 已上传材料（' + items.length + '）',
+        onClose,
+        footer: [
+          h(Btn, { key: 'rl', small: true, busy, onClick: load }, '刷新'),
+          h(Btn, { key: 'cl', small: true, onClick: onClose }, '关闭'),
+        ],
+      }, [
+        error ? h(Notice, { key: 'e', text: error, tone: 'error', onClose: () => setError(null) }) : null,
+        busy
+          ? h(Spinner, { key: 's' })
+          : items.length === 0
+            ? h(Empty, { key: 'm', text: '尚无上传材料：先在上方「补充来源」上传材料，或点「立即整理」生成记忆。' })
+            : h('div', { key: 'l', style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                items.map((item) => h('div', {
+                  key: item.relPath,
+                  style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 10px', border: '1px solid ' + C.border2, borderRadius: T.radius.box, background: C.layer1 },
+                }, [
+                  h('span', { key: 'n', style: { flex: 1, fontSize: 12, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.name),
+                  h(Chip, { key: 's', tone: C.idle }, item.sectionLabel || item.section),
+                  h('span', { key: 'r', style: { fontSize: 11, color: C.sub } }, item.readable ? '可提取正文' : '截图或不可提取'),
+                  h(Btn, { key: 'o', small: true, onClick: () => openSourceFile(projectId, item.relPath) }, '原文'),
+                  h(Btn, { key: 'd', small: true, onClick: () => downloadFile('/projects/' + projectId + '/docs/file?path=' + encodeURIComponent(item.relPath), item.name) }, '下载'),
+                ])),
+              ),
+      ])
+    }
+
+    /** 一类记忆的卡片组：状态、契约说明与来源补充入口；查看详情/编辑走弹窗，卡片点击打开独立预览页。 */
     function MemoryPanel({ projectId, applicationId }) {
       const query = applicationId ? '?applicationId=' + encodeURIComponent(applicationId) : ''
       const data = useApi(projectId ? '/projects/' + projectId + '/memory' + query : '')
@@ -6750,6 +7087,8 @@ window.__ModuleLoader__.load({
       const [linkProducts, setLinkProducts] = useState([])
       const [uploadPick, setUploadPick] = useState(null)
       const [confirmDoc, setConfirmDoc] = useState(null)
+      const [memView, setMemView] = useState(null)
+      const [materialsDoc, setMaterialsDoc] = useState(null)
       const [followup, setFollowup] = useState('')
       const [factsModal, setFactsModal] = useState(null)
       const [importBusy, setImportBusy] = useState(false)
@@ -6984,8 +7323,12 @@ window.__ModuleLoader__.load({
                     '已上传 ' + doc.materials + ' 份材料，点「立即整理」生成提案')
                 : null,
               h('div', { key: 'ops', style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }, onClick: (event) => event.stopPropagation() }, [
+                h(Btn, { key: 'mat', small: true, onClick: () => setMaterialsDoc(doc.kind) }, '查看材料（' + (doc.materials || 0) + '）'),
                 doc.status !== 'missing' && doc.relPath
-                  ? h(Btn, { key: 'view', small: true, onClick: () => openPreview(viewUrl(doc.kind)) }, '查看详情')
+                  ? h(Btn, { key: 'view', small: true, onClick: () => setMemView({ kind: doc.kind, label: doc.label, mode: 'view' }) }, '查看详情')
+                  : null,
+                doc.status !== 'missing' && doc.relPath
+                  ? h(Btn, { key: 'edit', small: true, onClick: () => setMemView({ kind: doc.kind, label: doc.label, mode: 'edit' }) }, '编辑')
                   : null,
                 h(Btn, {
                   key: 'cf', small: true, disabled: pending === 0,
@@ -7039,6 +7382,21 @@ window.__ModuleLoader__.load({
               items: proposals,
               onReload: () => { proposalApi.reload(); data.reload(); checkFollowup() },
               onClose: () => setConfirmDoc(null),
+            })
+          : null,
+        memView
+          ? h(MemoryDocModal, {
+              key: 'mv', projectId, applicationId, kind: memView.kind, label: memView.label,
+              startMode: memView.mode,
+              onSaved: () => { data.reload() },
+              onClose: () => setMemView(null),
+            })
+          : null,
+        materialsDoc
+          ? h(MemoryMaterialsModal, {
+              key: 'mm', projectId, applicationId, kind: materialsDoc,
+              label: ((docs.find((doc) => doc.kind === materialsDoc) || {}).label || materialsDoc),
+              onClose: () => setMaterialsDoc(null),
             })
           : null,
         factsModal === 'tray'
@@ -7840,6 +8198,7 @@ window.__ModuleLoader__.load({
     function ClarifyPage({ projectId, onManage }) {
       const reqs = useApi(projectId ? '/projects/' + projectId + '/requirements?limit=200' : '')
       const [draft, setDraft] = useState({ title: '', sourceText: '' })
+      const [attachFiles, setAttachFiles] = useState([])
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState('')
       const all = reqs.data ? reqs.data.requirements || [] : []
@@ -7856,9 +8215,14 @@ window.__ModuleLoader__.load({
         try {
           const body = await api('/projects/' + projectId + '/requirements', {
             method: 'POST',
-            body: { title: draft.title.trim(), sourceText: draft.sourceText },
+            body: {
+              title: draft.title.trim(),
+              sourceText: draft.sourceText,
+              attachments: attachFiles.map((entry) => ({ name: entry.file.name, contentBase64: entry.base64 })),
+            },
           })
           setDraft({ title: '', sourceText: '' })
+          setAttachFiles([])
           setNotice({ text: '已登记，进入需求管理页继续澄清。', tone: 'ok' })
           onManage(body.requirement.id)
         } catch (error) {
@@ -7917,6 +8281,8 @@ window.__ModuleLoader__.load({
               onChange: (event) => setDraft((prev) => ({ ...prev, sourceText: event.target.value })),
               style: Object.assign({ width: '100%', resize: 'vertical' }, inputCss),
             })),
+            h(Field, { key: 'at', label: '附件（可选）' },
+              h(AttachmentPicker, { key: 'p', files: attachFiles, setFiles: setAttachFiles })),
             h('div', { key: 'b', style: { display: 'flex', justifyContent: 'flex-end', marginTop: T.space.sm } }, [
               h(Btn, { tone: 'primary', busy: busy === 'create', onClick: submit }, '澄清需求'),
             ]),
@@ -7936,6 +8302,7 @@ window.__ModuleLoader__.load({
       const [ownerId, setOwnerId] = useState('')
       const [creating, setCreating] = useState(false)
       const [draft, setDraft] = useState({ title: '', sourceText: '' })
+      const [attachFiles, setAttachFiles] = useState([])
       const [notice, setNotice] = useState(null)
       const [busy, setBusy] = useState('')
       const [poolPage, setPoolPage] = useState(1)
@@ -7955,8 +8322,16 @@ window.__ModuleLoader__.load({
         if (!draft.title.trim()) { setNotice({ text: '标题不能为空', tone: 'error' }); return }
         setBusy('create')
         try {
-          await api('/projects/' + projectId + '/requirements', { method: 'POST', body: { title: draft.title.trim(), sourceText: draft.sourceText } })
+          await api('/projects/' + projectId + '/requirements', {
+            method: 'POST',
+            body: {
+              title: draft.title.trim(),
+              sourceText: draft.sourceText,
+              attachments: attachFiles.map((entry) => ({ name: entry.file.name, contentBase64: entry.base64 })),
+            },
+          })
           setDraft({ title: '', sourceText: '' })
+          setAttachFiles([])
           setCreating(false)
           reqs.reload()
           setNotice({ text: '已新增，可在待澄清箱继续处理。', tone: 'ok' })
@@ -8072,6 +8447,8 @@ window.__ModuleLoader__.load({
                 onChange: (event) => setDraft((prev) => ({ ...prev, sourceText: event.target.value })),
                 style: Object.assign({ width: '100%' }, inputCss),
               })),
+              h(Field, { key: 'at', label: '附件（可选）' },
+                h(AttachmentPicker, { key: 'p', files: attachFiles, setFiles: setAttachFiles })),
             ])
           : null,
       ])
@@ -8657,8 +9034,8 @@ window.__ModuleLoader__.load({
                   body: flow ? '生成于 ' + fmt(flow.createdAt) : '还没有流程图。',
                   preview: flow ? {
                     label: '预览',
-                    onClick: () => openPreview(previewPathOf('flowchart', { id: flow.id })),
-                    annotated: { label: '标注版', onClick: () => openPreview(previewPathOf('flowchart', { id: flow.id, annotated: true })) },
+                    onClick: () => openPreview(previewPathOf('flowchart', { id: flow.id, annotated: true })),
+                    annotated: { label: '原版', onClick: () => openPreview(previewPathOf('flowchart', { id: flow.id })), title: '打开原始页面（不带标注）' },
                   } : null,
                   actions: [],
                   generate: canEdit ? { label: '去会话生成', onClick: generateFlowchart, disabled: flowDisabled, hint: flowHint } : null,
@@ -8672,8 +9049,8 @@ window.__ModuleLoader__.load({
                   body: prototype ? pages.length + ' 页 · ' + fmt(prototype.createdAt) : '还没有界面原型。',
                   preview: prototype && pages.length ? {
                     label: '预览',
-                    onClick: () => openPreview(previewPathOf('prototype', { id: prototype.id, page: 0 })),
-                    annotated: { label: '标注版', onClick: () => openPreview(previewPathOf('prototype', { id: prototype.id, page: 0, annotated: true })) },
+                    onClick: () => openPreview(previewPathOf('prototype', { id: prototype.id, page: 0, annotated: true })),
+                    annotated: { label: '原版', onClick: () => openPreview(previewPathOf('prototype', { id: prototype.id, page: 0 })), title: '打开原始页面（不带标注）' },
                   } : null,
                   actions: [],
                   generate: canEdit && onManage
@@ -8693,8 +9070,8 @@ window.__ModuleLoader__.load({
                     : '还没有需求说明书。',
                   preview: spec ? {
                     label: '预览',
-                    onClick: () => openPreview(previewPathOf('spec', { id: spec.id })),
-                    annotated: { label: '标注版', onClick: () => openPreview(previewPathOf('spec', { id: spec.id, annotated: true })) },
+                    onClick: () => openPreview(previewPathOf('spec', { id: spec.id, annotated: true })),
+                    annotated: { label: '原版', onClick: () => openPreview(previewPathOf('spec', { id: spec.id })), title: '打开原始页面（不带标注）' },
                   } : null,
                   actions: [],
                   generate: canEdit ? { label: '去会话生成', onClick: generateSpec, disabled: specDisabled, hint: specHint } : null,
@@ -8708,8 +9085,8 @@ window.__ModuleLoader__.load({
                   body: iterationSpec ? '生成于 ' + fmt(iterationSpec.createdAt) : (iteration ? '该迭代尚未生成说明书。' : '需求尚未排入迭代。'),
                   preview: iterationSpec ? {
                     label: '预览',
-                    onClick: () => openPreview(previewPathOf('iteration-spec', { id: iterationSpec.id })),
-                    annotated: { label: '标注版', onClick: () => openPreview(previewPathOf('iteration-spec', { id: iterationSpec.id, annotated: true })) },
+                    onClick: () => openPreview(previewPathOf('iteration-spec', { id: iterationSpec.id, annotated: true })),
+                    annotated: { label: '原版', onClick: () => openPreview(previewPathOf('iteration-spec', { id: iterationSpec.id })), title: '打开原始页面（不带标注）' },
                   } : null,
                   actions: [],
                   generate: canEdit ? {
@@ -8720,6 +9097,39 @@ window.__ModuleLoader__.load({
                   hint: !canEdit ? '当前角色只可查看。' : (!iteration ? '先在工作台把需求排入迭代。' : ''),
                 }),
               ]),
+            ]),
+            h('section', { key: 'attachments', style: cardStyle }, [
+              h('div', { key: 'h', style: { display: 'flex', alignItems: 'baseline', gap: T.space.sm, flexWrap: 'wrap', marginBottom: T.space.xs } }, [
+                h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: 0 } }, '需求附件'),
+                h('span', { key: 'm', style: { fontSize: T.font.meta, color: C.sub } }, '登记 / 澄清时上传的原始材料'),
+              ]),
+              (() => {
+                const attachments = d.attachments || []
+                const projectId = (d.project && d.project.id) || r.project_id
+                if (!attachments.length) return h('div', { key: 'e', style: { fontSize: T.font.small, color: C.sub, padding: '4px 0' } }, '尚无上传附件。')
+                return h('div', {
+                  key: 'list',
+                  style: { display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 },
+                }, attachments.map((item, index) => h('div', {
+                  key: item.id || index,
+                  style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '6px 0', borderBottom: '1px solid ' + C.border },
+                }, [
+                  h('div', { key: 'top', style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', minWidth: 0 } }, [
+                    h('span', { key: 'n', style: { fontSize: T.font.small, fontWeight: 500, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.name),
+                    h(Chip, { key: 's', tone: C.idle }, item.sectionLabel || item.section || '需求原始材料'),
+                    h(Chip, { key: 'x', tone: item.extractable ? C.ok : C.warn }, item.extractable ? '可提取正文' : '截图或不可提取'),
+                  ]),
+                  h('div', { key: 'meta', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
+                    h('span', { key: 't', style: { fontSize: T.font.meta, color: C.sub } }, item.createdAt ? fmt(item.createdAt) : ''),
+                    h('span', { key: 'sp', style: { flex: 1 } }),
+                    h(Btn, { key: 'v', small: true, onClick: () => openSourceFile(projectId, item.relPath) }, '原文'),
+                    h(Btn, {
+                      key: 'd', small: true,
+                      onClick: () => downloadFile('/projects/' + projectId + '/docs/file?path=' + encodeURIComponent(item.relPath), item.name),
+                    }, '下载'),
+                  ]),
+                ])))
+              })(),
             ]),
             h('section', { key: 'owners', style: cardStyle }, [
               h('h3', { key: 't', style: { fontSize: T.font.sub, fontWeight: 600, margin: '0 0 ' + T.space.xs + 'px' } }, '负责人'),

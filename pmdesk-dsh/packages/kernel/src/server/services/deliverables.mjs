@@ -125,8 +125,13 @@ const DOC_KIND = {
   design: 'other',
 }
 
-function docDeliverable(row) {
+function docDeliverable(projectId, row) {
   const kind = DOC_KIND[row.section] || 'other'
+  const products = all(
+    `SELECT a.name FROM doc_products dp JOIN applications a ON a.id = dp.application_id
+      WHERE dp.project_id = ? AND dp.rel_path = ? ORDER BY dp.created_at ASC`,
+    projectId, row.relPath,
+  )
   return {
     id: 'doc:' + row.relPath,
     kind,
@@ -150,12 +155,14 @@ function docDeliverable(row) {
     updatedAt: row.updatedAt,
     productManager: '',
     doc: {
+      name: row.name,
       applicationId: row.applicationId,
       applicationName: row.applicationName,
       relPath: row.relPath,
       section: row.section,
       sectionLabel: row.sectionLabel,
       previewable: row.previewable,
+      productNames: products.map((entry) => entry.name),
     },
   }
 }
@@ -235,7 +242,7 @@ export function listDeliverables(projectId, {
   if (wants('feature-list') || wants('manual') || wants('spec') || wants('other')) {
     for (const row of listUploadedDocs(projectId)) {
       const docKind = DOC_KIND[row.section] || 'other'
-      if (wants(docKind)) items.push(docDeliverable(row))
+      if (wants(docKind)) items.push(docDeliverable(projectId, row))
     }
   }
 

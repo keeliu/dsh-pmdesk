@@ -74,6 +74,10 @@ export function apply(ctx) {
     ctx.webServer.register({
       kind: 'prefix',
       path: '/pmdesk/api',
+      // Preview pages, document views and exports open in browser windows that
+      // carry no session credentials; the host would otherwise reject them as
+      // "unauthorized". The kernel keeps enforcing its own role checks on writes.
+      auth: 'anonymous',
       handler: async (req, res) => {
         try {
           const kernel = await ready

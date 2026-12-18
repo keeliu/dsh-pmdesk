@@ -119,12 +119,21 @@ export function featureView(row) {
   }
 }
 
-export function listFeatures(projectId, { applicationId = null, status = '', keyword = '' } = {}) {
+export function listFeatures(projectId, { applicationId = null, module = '', status = '', keyword = '' } = {}) {
+  return queryFeatures(projectId, { applicationId, module, status, keyword, limit: 500 }).items
+}
+
+/** Paginated feature query with the shared envelope used by the tools. */
+export function queryFeatures(projectId, { applicationId = null, module = '', status = '', keyword = '', limit = 100, offset = 0 } = {}) {
   const where = ['project_id = ?']
   const args = [projectId]
   if (applicationId) {
     where.push('application_id = ?')
     args.push(applicationId)
+  }
+  if (module) {
+    where.push('module = ?')
+    args.push(module)
   }
   if (status) {
     where.push('status = ?')
@@ -135,8 +144,15 @@ export function listFeatures(projectId, { applicationId = null, status = '', key
     const like = `%${String(keyword).slice(0, 40)}%`
     args.push(like, like, like)
   }
-  return all(`SELECT * FROM application_features WHERE ${where.join(' AND ')} ORDER BY application_id, module, name`, ...args)
-    .map(featureView)
+  const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500)
+  const safeOffset = Math.min(Math.max(Number(offset) || 0, 0), 100000)
+  const total = get(`SELECT COUNT(*) AS c FROM application_features WHERE ${where.join(' AND ')}`, ...args)?.c || 0
+  const items = all(
+    `SELECT * FROM application_features WHERE ${where.join(' AND ')} ORDER BY application_id, module, name LIMIT ? OFFSET ?`,
+    ...args, safeLimit, safeOffset,
+  ).map(featureView)
+  const nextOffset = safeOffset + items.length < total ? safeOffset + items.length : null
+  return { items, total, limit: safeLimit, offset: safeOffset, nextOffset, truncated: nextOffset !== null }
 }
 
 export function getFeature(projectId, featureId) {

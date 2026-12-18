@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -477,7 +478,7 @@ for (const ddl of [
   'ALTER TABLE specs ADD COLUMN skill_binding_id TEXT',
   'ALTER TABLE specs ADD COLUMN skill_slug TEXT',
   'ALTER TABLE specs ADD COLUMN skill_version TEXT',
-  'ALTER TABLE specs ADD COLUMN template_hash TEXT'
+  'ALTER TABLE specs ADD COLUMN template_hash TEXT',
 ]) {
   try { db.exec(ddl) } catch { /* 已存在 */ }
 }
@@ -502,14 +503,24 @@ export function run(sql, ...params) {
   return db.prepare(sql).run(...params)
 }
 
+let txDepth = 0
 export function tx(fn) {
-  db.exec('BEGIN IMMEDIATE')
+  if (txDepth === 0) db.exec('BEGIN IMMEDIATE')
+  txDepth += 1
   try {
     const result = fn()
-    db.exec('COMMIT')
+    txDepth -= 1
+    if (txDepth === 0) db.exec('COMMIT')
     return result
   } catch (err) {
-    db.exec('ROLLBACK')
+    txDepth -= 1
+    if (txDepth === 0) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // no transaction left to roll back
+      }
+    }
     throw err
   }
 }
@@ -1016,6 +1027,95 @@ try {
   // migration table is created with the kernel tables above; ignore races
 }
 
+// 2026-12-15-memory-docs-out-of-kb: memory-generated documents stay out of the
+// knowledge base. The actual cleanup runs at the end of this file, after the
+// knowledge tables exist (see enforceMemoryKnowledgeBoundary); this marker only
+// records that the migration has been applied.
+try {
+  db.exec("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('2026-12-15-memory-docs-out-of-kb', datetime('now'))")
+} catch {
+  // migration table is created with the kernel tables above; ignore races
+}
+
+// 2026-12-15-memory-docs-backfill-legacy: files the memory system wrote before
+// project_memory_docs existed have no rows, so the cleanup above could not see
+// them. Canonical memory file names (项目画像.md, 产品基线-*.md, 设计规范.md)
+// identify them without swallowing user uploads that share the design folder.
+// Register them (newest per scope active); the knowledge boundary at the end of
+// this file then drops their registrations.
+export function backfillLegacyMemoryDocs() {
+  // Only canonical memory file names qualify: the design folder also holds
+  // user-uploaded design materials, so a bare folder match would swallow them.
+  const MEMORY_FOLDERS = [
+    { folder: '项目画像', kind: 'profile', match: (name) => name === '项目画像.md' },
+    { folder: '产品基线', kind: 'baseline', match: (name) => name.startsWith('产品基线-') && name.endsWith('.md') },
+    { folder: '设计规范', kind: 'design-spec', match: (name) => name === '设计规范.md' },
+  ]
+  const stamp = now()
+  let inserted = 0
+  for (const project of all("SELECT id, workspace_path FROM projects WHERE IFNULL(workspace_path, '') <> ''")) {
+    if (!project.workspace_path || !fs.existsSync(project.workspace_path)) continue
+    const appIdByCode = new Map(
+      all('SELECT id, code FROM applications WHERE project_id = ?', project.id).map((row) => [row.code, row.id]),
+    )
+    const groups = new Map()
+    const collect = (absDir, kind, applicationId, relPrefix, match) => {
+      if (!fs.existsSync(absDir)) return
+      for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+        if (!entry.isFile() || entry.name.startsWith('.') || !match(entry.name)) continue
+        const abs = path.join(absDir, entry.name)
+        let mtimeMs = 0
+        try { mtimeMs = fs.statSync(abs).mtimeMs } catch { continue }
+        const key = `${kind}|${applicationId || ''}`
+        if (!groups.has(key)) groups.set(key, [])
+        groups.get(key).push({ kind, applicationId, relPath: relPrefix + entry.name, abs, mtimeMs })
+      }
+    }
+    const root = project.workspace_path
+    for (const { folder, kind, match } of MEMORY_FOLDERS) collect(path.join(root, folder), kind, null, `${folder}/`, match)
+    const appsDir = path.join(root, '应用管理')
+    if (fs.existsSync(appsDir)) {
+      for (const app of fs.readdirSync(appsDir, { withFileTypes: true })) {
+        if (!app.isDirectory() || app.name.startsWith('.')) continue
+        const applicationId = appIdByCode.get(app.name)
+        if (!applicationId) continue
+        for (const { folder, kind, match } of MEMORY_FOLDERS) {
+          collect(path.join(appsDir, app.name, folder), kind, applicationId, `应用管理/${app.name}/${folder}/`, match)
+        }
+      }
+    }
+    for (const candidates of groups.values()) {
+      candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || a.relPath.localeCompare(b.relPath))
+      candidates.forEach((candidate, index) => {
+        if (get('SELECT 1 AS one FROM project_memory_docs WHERE project_id = ? AND rel_path = ?', project.id, candidate.relPath)) return
+        let contentHash = null
+        try {
+          contentHash = createHash('sha256').update(fs.readFileSync(candidate.abs, 'utf8'), 'utf8').digest('hex')
+        } catch {
+          // unreadable file: register without a hash, revision will fail closed
+        }
+        run(
+          `INSERT INTO project_memory_docs (id, project_id, application_id, kind, title, rel_path, status, version, summary, content_hash, source_json, confirmed_at, confirmed_by, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          uid('MEM-LEG-'), project.id, candidate.applicationId || null, candidate.kind,
+          candidate.relPath.split('/').pop().replace(/\.md$/i, ''),
+          candidate.relPath, index === candidates.length - 1 ? 'active' : 'superseded', index + 1,
+          null, contentHash, null, stamp, null, stamp, stamp,
+        )
+        inserted += 1
+      })
+    }
+  }
+  return inserted
+}
+
+try {
+  db.exec("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('2026-12-15-memory-docs-backfill-legacy', datetime('now'))")
+  backfillLegacyMemoryDocs()
+} catch {
+  // memory tables are created with the kernel tables above; ignore races
+}
+
 // 2026-12-11-mem-p1p2: launch write-back proposals (P1) and explicitly
 // published org/team memory with dual approval (P2).
 db.exec(`
@@ -1287,6 +1387,25 @@ const qaColumns = tableColumns('knowledge_qa')
 if (!qaColumns.includes('conversation_id')) {
   db.exec('ALTER TABLE knowledge_qa ADD COLUMN conversation_id TEXT')
 }
+const kbColumns = tableColumns('knowledge_sources')
+if (!kbColumns.includes('extractor_version')) {
+  db.exec('ALTER TABLE knowledge_sources ADD COLUMN extractor_version INTEGER DEFAULT 1')
+}
+
+// 2026-12-15-memory-materials-preview-attachments-home: files attached while
+// registering or clarifying a requirement, stored in the 需求原始材料 section.
+db.exec(`
+CREATE TABLE IF NOT EXISTS requirement_docs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  requirement_id TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  section TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_requirement_docs_req ON requirement_docs(requirement_id, created_at);
+`)
 // Preset PM-domain ontology: entity types (mapped to the twelve wiki page
 // types where applicable) and controlled relation types for the knowledge graph.
 const ONTOLOGY_ENTITIES = [
@@ -1311,6 +1430,23 @@ try {
   db.exec("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('2026-12-14-kb-ux-qa-ontology', datetime('now'))")
 } catch {
   // ignore races
+}
+
+// Memory-generated documents never stay registered in the knowledge base.
+// Runs after every table exists (earlier migration blocks cannot touch the
+// knowledge tables created above) and is idempotent, so it also covers rows
+// left behind by versions that predate the 2026-12-15 migrations. The rel_path
+// condition is correlated per project so equal paths in other projects are
+// never touched.
+try {
+  db.exec(`
+    DELETE FROM knowledge_sources WHERE origin = 'memory'
+      OR rel_path IN (SELECT rel_path FROM project_memory_docs WHERE project_memory_docs.project_id = knowledge_sources.project_id)
+  `)
+  db.exec('DELETE FROM knowledge_chunks WHERE source_id NOT IN (SELECT id FROM knowledge_sources)')
+  db.exec('DELETE FROM knowledge_chunks_fts WHERE source_id NOT IN (SELECT id FROM knowledge_sources)')
+} catch {
+  // knowledge tables are created above; ignore races
 }
 
 export function tableColumns(table) {

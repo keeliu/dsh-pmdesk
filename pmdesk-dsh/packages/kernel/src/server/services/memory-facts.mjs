@@ -182,6 +182,49 @@ export function factView(row) {
   }
 }
 
+/**
+ * A confirmed, non-stale fact with a valid source counts as citable evidence;
+ * assumptions and pending items stay in their own partition. Facts whose
+ * source file has gone missing (`source-missing`) are no longer evidence.
+ */
+export function isCitableFact(view) {
+  if (!view || view.status !== 'confirmed') return false
+  if (view.freshness === 'stale' || view.freshness === 'source-missing') return false
+  if (!view.source) return false
+  if (view.factType === 'implemented' && !view.source.evidence) return false
+  if (view.factType === 'assumption' || view.factType === 'pending') return false
+  return true
+}
+
+/**
+ * The single partition rule behind the context pack and the memory snapshot:
+ * citable confirmed facts on one side, proposed/stale/assumption bookkeeping
+ * on the other. Citable entries carry `citable: true`.
+ */
+export function factPartition(projectId, { scope = '', applicationId = '' } = {}) {
+  const filters = { status: 'confirmed', limit: 500, offset: 0 }
+  if (scope) filters.scope = scope
+  if (applicationId) filters.applicationId = applicationId
+  const confirmed = listFacts(projectId, filters).items
+  const citable = confirmed.filter(isCitableFact).map((fact) => ({ ...fact, citable: true }))
+  const staleFactIds = confirmed
+    .filter((fact) => fact.freshness === 'stale' || fact.freshness === 'source-missing')
+    .map((fact) => fact.id)
+  const assumptionCount = confirmed.filter((fact) => fact.factType === 'assumption' || fact.factType === 'pending').length
+  const where = ["project_id = ?", "status = 'proposed'"]
+  const args = [projectId]
+  if (scope) {
+    where.push('scope = ?')
+    args.push(scope)
+  }
+  if (applicationId) {
+    where.push('application_id = ?')
+    args.push(applicationId)
+  }
+  const pendingCount = get(`SELECT COUNT(*) AS c FROM memory_facts WHERE ${where.join(' AND ')}`, ...args)?.c || 0
+  return { citable, pendingCount, staleFactIds, assumptionCount }
+}
+
 export function writeHistory(factId, field, before, after, actorId) {
   run(
     'INSERT INTO memory_fact_history (id, fact_id, field, before, after, actor_id, created_at) VALUES (?,?,?,?,?,?,?)',
@@ -284,7 +327,7 @@ export function proposeFacts(projectId, userId, role, facts) {
   return { inserted: inserted.length, duplicates: duplicates.length, conflicts, items: inserted }
 }
 
-export function listFacts(projectId, { scope = '', applicationId = '', kind = '', factType = '', status = '', limit = 100, offset = 0 } = {}) {
+export function listFacts(projectId, { scope = '', applicationId = '', kind = '', factType = '', status = '', keyword = '', limit = 100, offset = 0 } = {}) {
   const where = ['project_id = ?']
   const args = [projectId]
   if (scope) {
@@ -311,6 +354,11 @@ export function listFacts(projectId, { scope = '', applicationId = '', kind = ''
       args.push(status)
     }
   }
+  if (keyword) {
+    where.push('(statement LIKE ? OR subject LIKE ? OR predicate LIKE ? OR object LIKE ?)')
+    const like = `%${String(keyword).slice(0, 40)}%`
+    args.push(like, like, like, like)
+  }
   const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500)
   const safeOffset = Math.min(Math.max(Number(offset) || 0, 0), 100000)
   const total = get(`SELECT COUNT(*) AS c FROM memory_facts WHERE ${where.join(' AND ')}`, ...args)?.c || 0
@@ -318,7 +366,9 @@ export function listFacts(projectId, { scope = '', applicationId = '', kind = ''
     `SELECT * FROM memory_facts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
     ...args, safeLimit, safeOffset,
   )
-  return { total, limit: safeLimit, offset: safeOffset, items: rows.map(factView) }
+  const items = rows.map(factView)
+  const nextOffset = safeOffset + items.length < total ? safeOffset + items.length : null
+  return { items, total, limit: safeLimit, offset: safeOffset, nextOffset, truncated: nextOffset !== null }
 }
 
 export function listConflicts(projectId) {
